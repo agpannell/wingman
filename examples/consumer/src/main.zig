@@ -18,6 +18,7 @@ const lpcm = wingman.lpcm;
 const g711 = wingman.g711;
 const adpcm = wingman.adpcm;
 const png = wingman.png;
+const radiance = wingman.radiance;
 const exif = wingman.exif;
 const icc = wingman.icc;
 const ktx2 = wingman.ktx2;
@@ -29,6 +30,54 @@ const bvh = wingman.bvh;
 const acclaim = wingman.acclaim;
 const RigidTransform = wingman.RigidTransform;
 const ImageRegion = wingman.ImageRegion;
+
+test "Radiance package decodes a padded crop from an independently framed XYZE picture" {
+    const header =
+        "#?RADIANCE\r\nFORMAT=32-bit_rle_xyze\r\nVIEW= -vtv\r\nEXPOSURE=2\r\n\r\n-X 3 +Y 2\r\n";
+    // Columns are right to left. Within each column the bottom pixel comes first.
+    const words = [_]u8{
+        133, 64, 32, 129, 130, 64, 32, 129, 132, 64, 32, 129, 129, 64, 32, 129, 128, 64, 32, 129,
+        128, 64, 32, 129,
+    };
+    const source = try radiance.Source.open(header ++ words, .{});
+    try std.testing.expectEqual(.xyze, source.header.format);
+    try std.testing.expectEqual(2, source.header.metadata.exposure);
+    const region: ImageRegion = .{ .x = 1, .y = 0, .width = 2, .height = 2 };
+    const sizes = try radiance.decode.requirements(source, region, 3);
+    try std.testing.expectEqual(5, sizes.destination_pixels);
+    try std.testing.expectEqual(2, sizes.scanline_pixels);
+
+    const guard: [3]f32 = @splat(-1);
+    var pixels: [6][3]f32 = @splat(guard);
+    var scanline: [2][4]u8 = undefined;
+    const view = try radiance.decode.regionInto(
+        source,
+        region,
+        &pixels,
+        &scanline,
+        .{ .stride = 3, .interpretation = .{ .corrections = .original } },
+    );
+    try std.testing.expectEqual(.xyz, view.color.basis);
+    try std.testing.expectEqual(.photometric, view.color.units);
+    try std.testing.expectEqualSlices(
+        [3]f32,
+        &.{
+            .{ 129.5 / 256.0, 64.5 / 256.0, 32.5 / 256.0 },
+            .{ 130.5 / 256.0, 64.5 / 256.0, 32.5 / 256.0 },
+        },
+        view.row(0).?,
+    );
+    try std.testing.expectEqualSlices(
+        [3]f32,
+        &.{
+            .{ 132.5 / 256.0, 64.5 / 256.0, 32.5 / 256.0 },
+            .{ 133.5 / 256.0, 64.5 / 256.0, 32.5 / 256.0 },
+        },
+        view.row(1).?,
+    );
+    try std.testing.expectEqual(guard, pixels[2]);
+    try std.testing.expectEqual(guard, pixels[5]);
+}
 
 test "PNG package decodes independently framed pixels and writes a PNG" {
     // Python zlib 1.3.2 compressed these RGBA8 rows; chunk lengths and CRCs were framed separately.

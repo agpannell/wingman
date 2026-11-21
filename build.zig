@@ -84,6 +84,12 @@ pub fn build(b: *std.Build) void {
             .description = "Write, decode and compose two APNG frames",
         },
         .{
+            .step = "radiance-example",
+            .source = "examples/radiance.zig",
+            .executable = "radiance-decode",
+            .description = "Decode a Radiance HDR picture and verify its stored bin midpoints",
+        },
+        .{
             .step = "wav-example",
             .source = "examples/wav.zig",
             .executable = "wave-audio",

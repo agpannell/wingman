@@ -16,6 +16,8 @@
 //! blocks when the layout is already known; playback and resampling stay with callers.
 //!
 //! png reads and writes PNG images and APNG animations with explicit storage and sample policy.
+//! radiance inspects and decodes Radiance HDR pictures with explicit color and storage.
+//!
 //! exif borrows classic TIFF attributes and thumbnail storage, including supported RGB/YCbCr
 //! thumbnail samples. icc inspects bounded uncompressed color-profile headers and opaque tag
 //! bodies. Orientation transforms, complete profile validation and color transforms stay with
@@ -58,6 +60,7 @@ pub const g711 = @import("g711.zig");
 pub const adpcm = @import("adpcm.zig");
 
 pub const png = @import("png.zig");
+pub const radiance = @import("radiance.zig");
 pub const ImageRegion = @import("common/ImageRegion.zig");
 
 pub const exif = @import("exif.zig");
@@ -93,6 +96,7 @@ test {
     _ = adpcm;
 
     _ = png;
+    _ = radiance;
     _ = ImageRegion;
     _ = exif;
     _ = icc;

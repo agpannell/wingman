@@ -75,10 +75,12 @@ resampling and speaker placement. The linked guides state supported layouts and 
 
 Use `png` to inspect and encode PNG images, recover RGBA samples, or work with APNG animation.
 It reports metadata without applying color or orientation transforms.
+Use `radiance` for high-dynamic-range RGBE or XYZE pictures and explicit color interpretation.
 
 | Library and guide | Purpose | Example step |
 | --- | --- | --- |
 | [`png`](docs/png.md) | PNG/APNG inspection, decoding, encoding and animation playback | `png-example`, `png-animation-example` |
+| [`radiance`](docs/radiance.md) | Radiance HDR inspection, complete rasters, crops and decoded rows | `radiance-example` |
 
 ### Image metadata
 
@@ -202,6 +204,9 @@ Input byte slices need no padding or extra alignment. Storage and lifetimes are 
 - Raw audio decoders write caller-provided storage. WAVE decoding offers either caller samples
   or an allocated `wav.Audio` owner independent of encoded input. Release that owner exactly once
   with the original allocator, after all sample views retire.
+- A Radiance `Source` borrows the encoded picture. Owned rasters use the caller's allocator.
+  Row readers lend workspace until the next advance. Caller-buffer decodes preserve the
+  destination on failure.
 - KTX2 `Container` and derived views borrow immutable file bytes; descriptors and their block
   iterators also borrow their encoded backing. Supplied-level and basic-descriptor writers produce
   independent bytes in caller storage. Allocating KTX2 writes return bytes released with the same
