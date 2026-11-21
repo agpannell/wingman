@@ -6,8 +6,8 @@ layout for CIE XYZ. Both use one exponent byte shared by the three components. T
 record describes dimensions and which rows or columns the file stores first.
 [Radiance picture format](https://radsite.lbl.gov/radiance/refer/filefmts.pdf#page=28).
 
-Run `zig build radiance-example` to open a small RGBE picture and verify the decoded pixels.
-[Executable example](../examples/radiance.zig).
+Run `zig build radiance-example` to write a small RGBE picture, open its header and verify the
+decoded pixels. [Executable example](../examples/radiance.zig).
 
 | Task | Public API |
 | --- | --- |
@@ -15,6 +15,9 @@ Run `zig build radiance-example` to open a small RGBE picture and verify the dec
 | Recover exact four-byte samples in file order | `Source.scanlines` |
 | Decode a whole image or a crop | `decode.alloc`, `decode.into`, `decode.regionInto` |
 | Consume rows from complete or incremental input | `decode.RowReader`, `decode.StreamDecoder` |
+| Write floating-point pixels as a picture | `ImageInput`, `encode.alloc`, `encode.into` |
+| Write one file-order scanline at a time | `encode.StreamEncoder` |
+| Re-encode packets while preserving the header and words | `encode.repackAlloc`, `encode.repackInto` |
 
 ## Inspect and decode
 
@@ -84,9 +87,36 @@ header line, including its terminator. Call `step` and retire the accepted prefi
 backing through `setStorage`. A final fragment can include data or be empty. Continue through
 row events to `complete` to verify physical EOF. Row views expire at the next advance.
 
+## Write or repack
+
+Describe top-left row-major samples with `ImageInput`. Its layout selects file order and its
+basis selects RGBE or XYZE. Float input must be finite and nonnegative, with each value below 2^127.
+Metadata declares the color and brightness the supplied samples already have. The default
+black cutoff is the Radiance cutoff at 1e-32. Use `encode.Quantization.full_range` to preserve
+greatest components down to 2^-128.
+
+The default traversal is `-Y +X`. Automatic packet selection uses component RLE for scanlines
+17 through 32767 pixels long and flat storage elsewhere. Explicit component RLE also supports
+lengths from 8 through 16. Flat and legacy RLE can write wider scanlines under the selected
+limits. The packet mode stays uniform throughout the picture.
+
+Use `encode.scratchBytes` to size workspace and `encode.encodedSize` for the exact byte count.
+`encode.alloc` returns an exact-length allocation after encoding into a bounded reservation.
+Free the returned bytes with the original allocator. `encode.into` preserves the destination
+on failure and returns the used prefix on success.
+
+`encode.StreamEncoder` sends complete rows or columns in file order to a caller's
+`std.Io.Writer`. It validates each scanline before writing it. An I/O failure can leave a prefix
+and ends the session. `finish` checks that the declared number of scanlines was supplied. The
+caller flushes the writer.
+
+Use repacking to change packet coding while keeping the original header, record order and exact
+stored words. When a flat or legacy literal would be interpreted as a packet marker, the repack
+reports `ReservedPacketMarker`. Component RLE can represent those words at supported lengths.
+
 ## Resource limits
 
 `Limits` bounds dimensions, encoded and decoded sizes, header bytes and record count, scratch and
 work. Stage scratch separately from immutable input and caller output. Work counts bytes and
-codec passes, including packet verification before a caller-buffer decode. Header inspection can succeed
+codec passes, including verification before a transactional write. Header inspection can succeed
 before a later packet or color failure. [Limit fields](../src/radiance/Limits.zig).

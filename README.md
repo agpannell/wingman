@@ -80,7 +80,7 @@ Use `radiance` for high-dynamic-range RGBE or XYZE pictures and explicit color i
 | Library and guide | Purpose | Example step |
 | --- | --- | --- |
 | [`png`](docs/png.md) | PNG/APNG inspection, decoding, encoding and animation playback | `png-example`, `png-animation-example` |
-| [`radiance`](docs/radiance.md) | Radiance HDR inspection, complete rasters, crops and decoded rows | `radiance-example` |
+| [`radiance`](docs/radiance.md) | Radiance HDR inspection, floating-point rasters and rows, writing and exact repacking | `radiance-example` |
 
 ### Image metadata
 
@@ -204,9 +204,9 @@ Input byte slices need no padding or extra alignment. Storage and lifetimes are 
 - Raw audio decoders write caller-provided storage. WAVE decoding offers either caller samples
   or an allocated `wav.Audio` owner independent of encoded input. Release that owner exactly once
   with the original allocator, after all sample views retire.
-- A Radiance `Source` borrows the encoded picture. Owned rasters use the caller's allocator.
-  Row readers lend workspace until the next advance. Caller-buffer decodes preserve the
-  destination on failure.
+- A Radiance `Source` borrows the encoded picture. Owned rasters and encoded bytes use the caller's
+  allocator. Row readers lend workspace until the next advance. Complete caller-buffer reads
+  and writes preserve the destination on failure.
 - KTX2 `Container` and derived views borrow immutable file bytes; descriptors and their block
   iterators also borrow their encoded backing. Supplied-level and basic-descriptor writers produce
   independent bytes in caller storage. Allocating KTX2 writes return bytes released with the same

@@ -31,7 +31,7 @@ const acclaim = wingman.acclaim;
 const RigidTransform = wingman.RigidTransform;
 const ImageRegion = wingman.ImageRegion;
 
-test "Radiance package decodes a padded crop from an independently framed XYZE picture" {
+test "Radiance package crops an independently framed XYZE picture and repacks its words" {
     const header =
         "#?RADIANCE\r\nFORMAT=32-bit_rle_xyze\r\nVIEW= -vtv\r\nEXPOSURE=2\r\n\r\n-X 3 +Y 2\r\n";
     // Columns are right to left. Within each column the bottom pixel comes first.
@@ -77,6 +77,94 @@ test "Radiance package decodes a padded crop from an independently framed XYZE p
     );
     try std.testing.expectEqual(guard, pixels[2]);
     try std.testing.expectEqual(guard, pixels[5]);
+
+    const allocator = std.testing.allocator;
+    const repacked = try radiance.encode.repackAlloc(
+        allocator,
+        source,
+        .{ .packets = .legacy_rle },
+    );
+    defer allocator.free(repacked);
+    const expected_words = words[0..20].* ++ [_]u8{ 1, 1, 1, 1 };
+    try std.testing.expectEqualSlices(u8, header ++ expected_words, repacked);
+    const reopened = try radiance.Source.open(repacked, .{});
+    var walk = try reopened.scanlines(&scanline);
+    var offset: usize = 0;
+    while (try walk.next()) |line| {
+        try std.testing.expectEqualSlices(
+            u8,
+            words[offset..][0..8],
+            std.mem.sliceAsBytes(line.pixels),
+        );
+        offset += 8;
+    }
+    try std.testing.expectEqual(words.len, offset);
+}
+
+test "Radiance package composes a scanline writer and disposable fragments" {
+    const layout: radiance.ScanLayout = .{ .width = 2, .height = 1 };
+    const options: radiance.encode.Options = .{ .packets = .flat };
+    var wire: [96]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&wire);
+    var encode_scratch: [8]u8 = undefined;
+    var encoder = try radiance.encode.StreamEncoder.init(
+        &writer,
+        layout,
+        .xyz,
+        &encode_scratch,
+        options,
+    );
+    try encoder.writeStoredScanline(&.{ .{ 128, 64, 32, 129 }, .{ 0, 0, 0, 0 } });
+    try encoder.finish();
+    const header = "#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 2\n";
+    try std.testing.expectEqualSlices(
+        u8,
+        header ++ [_]u8{ 128, 64, 32, 129, 0, 0, 0, 0 },
+        writer.buffered(),
+    );
+
+    var header_scratch: [32]u8 = undefined;
+    var decoder: radiance.decode.StreamDecoder = undefined;
+    try decoder.reset(&header_scratch, .{});
+    var scanline: [2][4]u8 = undefined;
+    var pixels: [2][3]f32 = undefined;
+    const input = writer.buffered();
+    var position: usize = 0;
+    var offered_end: usize = 5;
+    var saw_row = false;
+    while (true) {
+        const progress = try decoder.step(.{
+            .bytes = input[position..offered_end],
+            .final = offered_end == input.len,
+        });
+        position += progress.consumed;
+        switch (progress.event) {
+            .need_input => {
+                try std.testing.expect(offered_end < input.len);
+                offered_end = @min(offered_end + 5, input.len);
+            },
+            .need_storage => |sizes| {
+                try std.testing.expectEqual(layout, decoder.header().?.layout);
+                try std.testing.expectEqual(2, sizes.scanline_pixels);
+                try std.testing.expectEqual(2, sizes.row_storage_pixels);
+                try decoder.setStorage(.{ .scanline = &scanline, .pixels = &pixels });
+            },
+            .row => |row| {
+                try std.testing.expect(!saw_row and row.provisional);
+                try std.testing.expectEqual(0, row.y);
+                try std.testing.expectEqualSlices(
+                    [3]f32,
+                    &.{ .{ 128.5 / 128.0, 64.5 / 128.0, 32.5 / 128.0 }, .{ 0, 0, 0 } },
+                    row.pixels,
+                );
+                saw_row = true;
+            },
+            .complete => break,
+            .canceled => return error.UnexpectedCancellation,
+        }
+    }
+    try std.testing.expect(saw_row);
+    try std.testing.expectEqual(input.len, position);
 }
 
 test "PNG package decodes independently framed pixels and writes a PNG" {

@@ -86,8 +86,8 @@ pub fn build(b: *std.Build) void {
         .{
             .step = "radiance-example",
             .source = "examples/radiance.zig",
-            .executable = "radiance-decode",
-            .description = "Decode a Radiance HDR picture and verify its stored bin midpoints",
+            .executable = "radiance-roundtrip",
+            .description = "Write a Radiance HDR picture and verify decoded bin midpoints",
         },
         .{
             .step = "wav-example",
