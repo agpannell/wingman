@@ -84,6 +84,12 @@ pub fn build(b: *std.Build) void {
             .description = "Write, decode and compose two APNG frames",
         },
         .{
+            .step = "jpeg-example",
+            .source = "examples/jpeg.zig",
+            .executable = "jpeg-roundtrip",
+            .description = "Decode a JPEG crop and verify its pixels",
+        },
+        .{
             .step = "radiance-example",
             .source = "examples/radiance.zig",
             .executable = "radiance-roundtrip",

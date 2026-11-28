@@ -1,5 +1,5 @@
-//! Independent libraries for checksums, hashing, compression, containers, audio, image metadata,
-//! font containers, texture containers and motion capture.
+//! Independent libraries for checksums, hashing, compression, containers, audio, images, font
+//! containers, texture containers and motion capture.
 //!
 //! adler32 and crc provide format-specific checksums; xxhash provides classic and XXH3 seeded
 //! hashes. Each supports complete input and caller-owned streaming state, and the checksum
@@ -16,7 +16,8 @@
 //! blocks when the layout is already known; playback and resampling stay with callers.
 //!
 //! png reads and writes PNG images and APNG animations with explicit storage and sample policy.
-//! radiance inspects, decodes and writes Radiance HDR pictures with explicit color and storage.
+//! jpeg inspects JPEG-1 metadata and decodes native planes, RGBA crops and borrowed rows. radiance
+//! reads and writes Radiance HDR pictures with explicit color and storage.
 //!
 //! exif borrows classic TIFF attributes and thumbnail storage, including supported RGB/YCbCr
 //! thumbnail samples. icc inspects bounded uncompressed color-profile headers and opaque tag
@@ -60,6 +61,7 @@ pub const g711 = @import("g711.zig");
 pub const adpcm = @import("adpcm.zig");
 
 pub const png = @import("png.zig");
+pub const jpeg = @import("jpeg.zig");
 pub const radiance = @import("radiance.zig");
 pub const ImageRegion = @import("common/ImageRegion.zig");
 
@@ -96,6 +98,7 @@ test {
     _ = adpcm;
 
     _ = png;
+    _ = jpeg;
     _ = radiance;
     _ = ImageRegion;
     _ = exif;

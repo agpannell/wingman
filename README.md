@@ -76,10 +76,13 @@ resampling and speaker placement. The linked guides state supported layouts and 
 Use `png` to inspect and encode PNG images, recover RGBA samples, or work with APNG animation.
 It reports metadata without applying color or orientation transforms.
 Use `radiance` for high-dynamic-range RGBE or XYZE pictures and explicit color interpretation.
+Use `jpeg` to inspect JPEG-1 files and decode native planes, RGBA crops and borrowed rows.
+The guide covers metadata, fragmented input and embedded pictures.
 
 | Library and guide | Purpose | Example step |
 | --- | --- | --- |
 | [`png`](docs/png.md) | PNG/APNG inspection, decoding, encoding and animation playback | `png-example`, `png-animation-example` |
+| [`jpeg`](docs/jpeg.md) | JPEG-1 inspection, native and RGBA decoding, and borrowed rows | `jpeg-example` |
 | [`radiance`](docs/radiance.md) | Radiance HDR inspection, floating-point rasters and rows, writing and exact repacking | `radiance-example` |
 
 ### Image metadata
@@ -207,6 +210,11 @@ Input byte slices need no padding or extra alignment. Storage and lifetimes are 
 - A Radiance `Source` borrows the encoded picture. Owned rasters and encoded bytes use the caller's
   allocator. Row readers lend workspace until the next advance. Complete caller-buffer reads
   and writes preserve the destination on failure.
+- A JPEG `Source` and its selected metadata borrow the encoded picture. Copied geometry and
+  component declarations can outlive it. ICC assembly uses caller storage or returns an allocated
+  byte slice released with the same allocator. Allocating decoders return owned samples.
+  Caller-buffer decoders return a view of the written pixels. They write pixels and update
+  reusable coding tables only after verification.
 - KTX2 `Container` and derived views borrow immutable file bytes; descriptors and their block
   iterators also borrow their encoded backing. Supplied-level and basic-descriptor writers produce
   independent bytes in caller storage. Allocating KTX2 writes return bytes released with the same

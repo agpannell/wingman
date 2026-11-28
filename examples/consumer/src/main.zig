@@ -18,6 +18,7 @@ const lpcm = wingman.lpcm;
 const g711 = wingman.g711;
 const adpcm = wingman.adpcm;
 const png = wingman.png;
+const jpeg = wingman.jpeg;
 const radiance = wingman.radiance;
 const exif = wingman.exif;
 const icc = wingman.icc;
@@ -30,6 +31,146 @@ const bvh = wingman.bvh;
 const acclaim = wingman.acclaim;
 const RigidTransform = wingman.RigidTransform;
 const ImageRegion = wingman.ImageRegion;
+
+test "JPEG package selects metadata, a thumbnail and rows from an abbreviated picture" {
+    const tiff = [_]u8{
+        'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    };
+    const exif_segment = [_]u8{ 0xff, 0xe1, 0, 34 } ++ "Exif\x00\x00".* ++ tiff;
+    var profile_bytes: [132]u8 = @splat(0);
+    profile_bytes[3] = 132;
+    profile_bytes[8] = 4;
+    profile_bytes[12..24].* = "mntrRGB XYZ ".*;
+    profile_bytes[36..40].* = "acsp".*;
+    const icc_header = [_]u8{ 0xff, 0xe2, 0, 82 } ++ "ICC_PROFILE\x00".*;
+    const app2 = icc_header ++
+        [_]u8{ 2, 2 } ++
+        profile_bytes[66..132].* ++
+        icc_header ++
+        [_]u8{ 1, 2 } ++
+        profile_bytes[0..66].*;
+    // The abbreviated picture carries one grayscale scan and refers to external coding tables.
+    const jfif = [_]u8{ 0xff, 0xe0, 0, 19 } ++
+        "JFIF\x00".* ++
+        [_]u8{ 1, 2, 0, 0, 1, 0, 1, 1, 1, 25, 50, 75 };
+    const picture_body = [_]u8{
+        0xff, 0xc0, 0, 11, 8, 0, 2, 0, 3, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f,
+        0xff, 0xd9,
+    };
+    const picture = [_]u8{ 0xff, 0xd8 } ++ jfif ++ exif_segment ++ app2 ++ picture_body;
+    const source = try jpeg.Source.open(&picture, .{});
+    try std.testing.expectEqual(3, source.header.width);
+    try std.testing.expectEqual(.baseline, source.header.first_process);
+    const attributes = (try source.exif(.{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.right_top, (try attributes.orientation()).?);
+
+    const chunks = (try source.icc(profile_bytes.len)) orelse return error.TestUnexpectedResult;
+    var storage: [profile_bytes.len]u8 = undefined;
+    const assembled = try chunks.assembleInto(&storage);
+    const profile = try icc.Profile.open(assembled, .{ .tags = 0 });
+    try std.testing.expectEqualStrings("RGB ", &profile.color_space);
+    try std.testing.expectEqualSlices(u8, &profile_bytes, profile.source);
+
+    const allocator = std.testing.allocator;
+    var thumbnails = source.thumbnails(.{});
+    const thumbnail = (try thumbnails.next()).?;
+    var thumbnail_pixels: [1][4]u8 = undefined;
+    const preview = try jpeg.decode.thumbnailInto(
+        u8,
+        allocator,
+        thumbnail,
+        &thumbnail_pixels,
+        0,
+        .{},
+    );
+    try std.testing.expectEqual(1, preview.stride);
+    try std.testing.expectEqual([4]u8{ 25, 50, 75, 255 }, preview.row(0).?[0]);
+
+    // The tables-only stream assigns code zero to a zero DC difference and an AC end-of-block.
+    const quantization = [_]u8{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 } ++ @as([64]u8, @splat(1));
+    const one_symbol = [_]u8{1} ++ @as([16]u8, @splat(0));
+    const huffman = [_]u8{ 0xff, 0xc4, 0, 38, 0 } ++ one_symbol ++ [_]u8{0x10} ++ one_symbol;
+    const table_bytes = quantization ++ huffman ++ [_]u8{ 0xff, 0xd9 };
+    var tables = try jpeg.decode.Tables.open(&table_bytes, .{});
+    const options: jpeg.decode.RgbaOptions = .{
+        .decode = .{ .tables = &tables },
+        .region = .{ .x = 1, .y = 1, .width = 2, .height = 1 },
+    };
+    var decoded = try jpeg.decode.rgbaAlloc(u16, allocator, source, options);
+    defer decoded.deinit(allocator);
+    const gray: [4]u16 = .{ 32896, 32896, 32896, 65535 };
+    try std.testing.expectEqualSlices([4]u16, &.{ gray, gray }, decoded.pixels);
+    var caller_pixels: [3][4]u16 = @splat(.{ 0, 0, 0, 0 });
+    const crop = try jpeg.decode.rgbaInto(u16, allocator, source, &caller_pixels, 3, options);
+    try std.testing.expectEqual(3, crop.stride);
+    try std.testing.expectEqualSlices([4]u16, decoded.pixels, crop.row(0).?);
+    try std.testing.expectEqual(2, crop.pixels.len);
+    try std.testing.expectEqual([4]u16{ 0, 0, 0, 0 }, caller_pixels[2]);
+
+    var rows = try jpeg.decode.RowReader.open(allocator, source, .rgba16, options);
+    defer rows.deinit(allocator);
+    const row = rows.next().?;
+    try std.testing.expectEqual(1, row.x);
+    try std.testing.expectEqual(1, row.y);
+    try std.testing.expectEqualSlices([4]u16, decoded.pixels, row.pixels.rgba16);
+    try std.testing.expect(rows.next() == null);
+
+    var stream: jpeg.decode.StreamDecoder = .{};
+    defer stream.deinit(allocator);
+    try stream.reset(allocator, .{ .format = .rgba16, .rgba = options });
+    var saw_row = false;
+    for (picture) |byte| {
+        var fragment = [1]u8{byte};
+        const progress = try stream.step(allocator, .{ .bytes = &fragment });
+        @memset(&fragment, 0xa5);
+        try std.testing.expectEqual(1, progress.consumed);
+        switch (progress.event) {
+            .need_input => {},
+            .row => |borrowed| {
+                try std.testing.expect(!saw_row);
+                try std.testing.expectEqual(1, borrowed.y);
+                try std.testing.expectEqualSlices([4]u16, decoded.pixels, borrowed.pixels.rgba16);
+                saw_row = true;
+            },
+            .complete, .canceled => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(saw_row);
+    const finished = try stream.step(allocator, .{ .final = true });
+    try std.testing.expectEqual(.complete, finished.event);
+}
+
+test "JPEG package retains sixteen-bit hierarchical predictive samples" {
+    const layout = [_]u8{ 0xff, 0xde, 0, 11, 16, 0, 1, 0, 1, 1, 1, 0x11, 0 };
+    const huffman = [_]u8{ 0xff, 0xc4, 0, 20, 0, 1 } ++ @as([16]u8, @splat(0));
+    const initial = [_]u8{
+        0xff, 0xc3, 0, 11, 16, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 1, 0, 0, 0x7f,
+    };
+    // Zero correction preserves the initial sample, which is the sixteen-bit midpoint.
+    const correction = [_]u8{
+        0xff, 0xc7, 0, 11, 16, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 0, 0, 0x7f,
+    };
+    const bytes = [_]u8{ 0xff, 0xd8 } ++
+        layout ++
+        huffman ++
+        initial ++
+        correction ++
+        [_]u8{ 0xff, 0xd9 };
+    const source = try jpeg.Source.open(&bytes, .{});
+    try std.testing.expect(source.header.hierarchical);
+    try std.testing.expectEqual(2, source.header.frame_count);
+    const allocator = std.testing.allocator;
+    var native = try jpeg.decode.nativeAlloc(u16, allocator, source, .{});
+    defer native.deinit(allocator);
+    try std.testing.expectEqual(16, native.precision);
+    try std.testing.expectEqualSlices(u16, &.{32768}, native.plane(0).?.samples);
+    var rows = try jpeg.decode.RowReader.open(allocator, source, .rgba16, .{});
+    defer rows.deinit(allocator);
+    try std.testing.expectEqual(
+        [4]u16{ 32768, 32768, 32768, 65535 },
+        rows.next().?.pixels.rgba16[0],
+    );
+}
 
 test "Radiance package crops an independently framed XYZE picture and repacks its words" {
     const header =

@@ -1,0 +1,33 @@
+//! Inspect and decode JPEG-1 pictures. `Source.open` borrows one complete picture and reports its
+//! stored geometry, components and frame declarations. Frames describe the component layout, while
+//! scans carry coded data for selected components. Use `Source.openPrefix` when a containing format
+//! supplies bytes after the first picture's end marker.
+//!
+//! Read display density from JFIF, color declarations from Adobe markers, and camera attributes
+//! such as orientation from Exif. Assemble ICC color profile fragments before calling
+//! `wingman.icc.Profile.open`. Use `Source.thumbnails` to find previews and `decode` to recover
+//! their pixels. `MultiPicture` selects complete JPEGs from a Multi-Picture Format index, as in an
+//! MPO file. Keep the encoded bytes alive and unchanged while using borrowed views.
+//!
+//! Inspection checks marker, frame and scan structure and leaves table and coded-sample
+//! interpretation to pixel decoders. JFIF follows ITU-T T.871 and ICC fragmentation follows ICC.1.
+//! See [ITU-T T.81](https://www.w3.org/Graphics/JPEG/itu-t81.pdf) for the picture framing.
+//!
+//! `decode` reads baseline Huffman JPEG and both Huffman and arithmetic variants of sequential and
+//! progressive DCT at eight or twelve bits and predictive coding at two through sixteen bits. A
+//! hierarchical picture can refine its component planes over several frames. Choose native planes,
+//! opaque RGBA or an RGBA crop on the stored grid. The complete-source row reader verifies the
+//! picture before lending rows. The fragment decoder lends rows after the end-of-image marker. Wait
+//! for its completion event before publishing those rows.
+//! [RowReader](#wingman.jpeg.decode.RowReader) and
+//! [StreamDecoder](#wingman.jpeg.decode.StreamDecoder).
+
+pub const MultiPicture = @import("jpeg/MultiPicture.zig");
+pub const Source = @import("jpeg/Source.zig");
+pub const decode = @import("jpeg/decode.zig");
+
+test {
+    _ = Source;
+    _ = MultiPicture;
+    _ = decode;
+}
