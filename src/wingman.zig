@@ -16,8 +16,8 @@
 //! blocks when the layout is already known; playback and resampling stay with callers.
 //!
 //! png reads and writes PNG images and APNG animations with explicit storage and sample policy.
-//! jpeg inspects JPEG-1 metadata and decodes native planes, RGBA crops and borrowed rows. radiance
-//! reads and writes Radiance HDR pictures with explicit color and storage.
+//! jpeg inspects JPEG-1 metadata, decodes native planes or RGBA, and writes DCT or predictive
+//! pictures. radiance reads and writes Radiance HDR pictures with explicit color and storage.
 //!
 //! exif borrows classic TIFF attributes and thumbnail storage, including supported RGB/YCbCr
 //! thumbnail samples. icc inspects bounded uncompressed color-profile headers and opaque tag

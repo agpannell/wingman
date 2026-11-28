@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const MarkerReader = @import("MarkerReader.zig");
+const PictureWriter = @import("PictureWriter.zig");
 
 pub const Context = packed struct(u8) { index: u7 = 0, most_likely: bool = false };
 
@@ -269,15 +270,159 @@ pub const RestartInterval = struct {
     }
 };
 
-test "fixed decisions finish at a restart or scan marker" {
-    // The restart supplies implicit zeroes for false. 0xc000 lies in true's final interval.
-    const wire = [_]u8{ 0xff, 0xd0, 0xc0, 0xff, 0xd9 };
+pub const Encoder = struct {
+    writer: *PictureWriter,
+    width: u32 = initial_width,
+    code: u32 = 0,
+    until_byte: u4 = 11,
+    delayed_byte: ?u8 = null,
+    delayed_ff: usize = 0,
+    final_zeroes: usize = 0,
+
+    pub inline fn decision(
+        self: *Encoder,
+        context: *Context,
+        value: bool,
+    ) PictureWriter.Error!void {
+        const next = transitions[context.index];
+        const majority = self.width - next.minority_width;
+        const minority = value != context.most_likely;
+        const upper = minority != (majority < next.minority_width);
+        if (upper) self.code += majority;
+        self.width = if (upper) next.minority_width else majority;
+        if (self.width >= normalized) return;
+
+        adapt(context, next, minority);
+        const shift: u4 = @intCast(@clz(self.width) - 16);
+        self.width <<= shift;
+        if (shift < self.until_byte) {
+            self.code <<= shift;
+            self.until_byte -= shift;
+            return;
+        }
+        try self.emitShift(shift);
+    }
+
+    noinline fn emitShift(self: *Encoder, shift_count: u4) PictureWriter.Error!void {
+        var needed = shift_count;
+        while (needed != 0) {
+            const shift = @min(needed, self.until_byte);
+            self.code <<= shift;
+            self.until_byte -= shift;
+            needed -= shift;
+            if (self.until_byte == 0) {
+                try self.releaseByte();
+                self.until_byte = 8;
+            }
+        }
+    }
+
+    fn releaseByte(self: *Encoder) PictureWriter.Error!void {
+        const candidate = self.code >> 19;
+        self.code &= 0x7ffff;
+        if (candidate == 0xff) {
+            // A subsequent carry can turn this entire suffix into zeroes.
+            self.delayed_ff = try addCount(self.delayed_ff, 1);
+            return;
+        }
+        try self.resolveSuffix(candidate > 0xff);
+        self.delayed_byte = @truncate(candidate);
+    }
+
+    fn resolveSuffix(self: *Encoder, carry: bool) PictureWriter.Error!void {
+        if (self.delayed_byte) |byte| try self.writeResolved(byte + @as(u8, @intFromBool(carry)));
+        if (carry) {
+            self.final_zeroes = try addCount(self.final_zeroes, self.delayed_ff);
+        } else {
+            for (0..self.delayed_ff) |_|
+                try self.writeResolved(0xff);
+        }
+        self.delayed_ff = 0;
+    }
+
+    fn writeResolved(self: *Encoder, byte: u8) PictureWriter.Error!void {
+        if (byte == 0) {
+            self.final_zeroes = try addCount(self.final_zeroes, 1);
+            return;
+        }
+        for (0..self.final_zeroes) |_|
+            try self.writer.byte(0);
+        self.final_zeroes = 0;
+        try self.writer.entropyByte(byte);
+    }
+
+    fn addCount(count: usize, extra: usize) PictureWriter.Error!usize {
+        return std.math.add(usize, count, extra) catch error.OutputBudgetExceeded;
+    }
+
+    /// Selects an in-range code with a zero suffix, then discards unneeded final zero bytes.
+    pub fn finish(self: *Encoder) PictureWriter.Error!void {
+        const boundary = (self.code + self.width - 1) & ~@as(u32, 0xffff);
+        self.code = if (boundary < self.code) boundary + normalized else boundary;
+        self.code <<= self.until_byte;
+        try self.releaseByte();
+        self.code <<= 8;
+        try self.releaseByte();
+        try self.resolveSuffix(false);
+    }
+
+    pub fn restart(self: *Encoder, index: u3) PictureWriter.Error!void {
+        try self.finish();
+        try self.writer.marker(0xd0 + @as(u8, index));
+        self.* = .{ .writer = self.writer };
+    }
+};
+
+test "fixed decision interval can terminate with no bytes or a single byte" {
+    const testing = std.testing;
+    var wire: [32]u8 = undefined;
+    var writer = PictureWriter.fixed(&wire);
+    var encoder: Encoder = .{ .writer = &writer };
     var fixed = fixed_context;
+    try encoder.decision(&fixed, false);
+    try encoder.restart(0);
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xd0 }, wire[0..writer.size]);
+    try encoder.decision(&fixed, true);
+    try encoder.finish();
+    try writer.marker(0xd9);
+    // 0xc000 is the shortest binary fraction in the final interval [0xa5e3, 0x10000).
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xd0, 0xc0, 0xff, 0xd9 }, wire[0..writer.size]);
+
     var state: Decoder.State = .{};
-    var decoder: Decoder = .{ .bytes = &wire, .offset = 0, .state = &state };
-    try std.testing.expect(!try decoder.decision(&fixed));
+    var decoder: Decoder = .{ .bytes = wire[0..writer.size], .offset = 0, .state = &state };
+    try testing.expect(!try decoder.decision(&fixed));
     try decoder.restart(0);
-    try std.testing.expect(try decoder.decision(&fixed));
-    try std.testing.expectEqual(3, try decoder.scanEnd());
-    try std.testing.expectEqual(fixed_context, fixed);
+    try testing.expect(try decoder.decision(&fixed));
+    try testing.expectEqual(3, try decoder.scanEnd());
+    try testing.expectEqual(fixed_context, fixed);
+}
+
+test "adaptive decisions replay across carries and restarts" {
+    const testing = std.testing;
+    var wire: [4096]u8 = undefined;
+    var writer = PictureWriter.fixed(&wire);
+    var encoder: Encoder = .{ .writer = &writer };
+    var prng = std.Random.DefaultPrng.init(0x81);
+    const random = prng.random();
+    var values: [3][4096]bool = undefined;
+    for (&values, 0..) |*interval, i| {
+        var bins: [7]Context = @splat(.{});
+        for (interval, 0..) |*value, index| {
+            value.* = random.int(u3) < index % bins.len;
+            try encoder.decision(&bins[index % bins.len], value.*);
+        }
+        if (i < values.len - 1) try encoder.restart(@intCast(i));
+    }
+    try encoder.finish();
+    try writer.marker(0xd9);
+
+    var state: Decoder.State = .{};
+    var decoder: Decoder = .{ .bytes = wire[0..writer.size], .offset = 0, .state = &state };
+    for (&values, 0..) |interval, i| {
+        var bins: [7]Context = @splat(.{});
+        for (interval, 0..) |value, index|
+            try testing.expectEqual(value, try decoder.decision(&bins[index % bins.len]));
+        if (i < values.len - 1) try decoder.restart(@intCast(i));
+    }
+    try testing.expectEqual(writer.size - 2, try decoder.scanEnd());
 }

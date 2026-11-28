@@ -87,7 +87,7 @@ pub fn build(b: *std.Build) void {
             .step = "jpeg-example",
             .source = "examples/jpeg.zig",
             .executable = "jpeg-roundtrip",
-            .description = "Decode a JPEG crop and verify its pixels",
+            .description = "Write a predictive JPEG and verify its native sample codes",
         },
         .{
             .step = "radiance-example",

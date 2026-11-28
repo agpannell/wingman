@@ -76,13 +76,14 @@ resampling and speaker placement. The linked guides state supported layouts and 
 Use `png` to inspect and encode PNG images, recover RGBA samples, or work with APNG animation.
 It reports metadata without applying color or orientation transforms.
 Use `radiance` for high-dynamic-range RGBE or XYZE pictures and explicit color interpretation.
-Use `jpeg` to inspect JPEG-1 files and decode native planes, RGBA crops and borrowed rows.
-The guide covers metadata, fragmented input and embedded pictures.
+Use `jpeg` to inspect JPEG-1 files, decode native planes or RGBA, and encode sequential,
+progressive or predictive pictures. The guide covers metadata, crops, fragmented input and
+embedded pictures.
 
 | Library and guide | Purpose | Example step |
 | --- | --- | --- |
 | [`png`](docs/png.md) | PNG/APNG inspection, decoding, encoding and animation playback | `png-example`, `png-animation-example` |
-| [`jpeg`](docs/jpeg.md) | JPEG-1 inspection, native and RGBA decoding, and borrowed rows | `jpeg-example` |
+| [`jpeg`](docs/jpeg.md) | JPEG-1 inspection, native and RGBA decoding, and Huffman or arithmetic writing | `jpeg-example` |
 | [`radiance`](docs/radiance.md) | Radiance HDR inspection, floating-point rasters and rows, writing and exact repacking | `radiance-example` |
 
 ### Image metadata

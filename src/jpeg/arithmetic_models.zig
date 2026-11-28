@@ -6,8 +6,10 @@ const std = @import("std");
 const Conditioning = @import("ArithmeticConditioning.zig");
 const coder = @import("arithmetic_coder.zig");
 const dct = @import("dct.zig");
+const PictureWriter = @import("PictureWriter.zig");
 
 pub const ReadError = coder.Decoder.Error;
+pub const WriteError = PictureWriter.Error || error{InvalidSample};
 
 pub const DifferenceClass = enum(u8) {
     zero,
@@ -60,6 +62,34 @@ const Magnitude = struct {
         }
         return @as(i32, value) + 1;
     }
+
+    fn write(
+        self: Magnitude,
+        writer: *coder.Encoder,
+        bins: []coder.Context,
+        magnitude: u32,
+    ) WriteError!void {
+        if (magnitude > 32768) return error.InvalidSample;
+        const value = magnitude - 1;
+        try writer.decision(&bins[self.first], value != 0);
+        if (value == 0) return;
+        var bound: u32 = 2;
+        var context = self.second;
+        if (value >= bound) {
+            try writer.decision(&bins[context], true);
+            bound = 4;
+            context = self.higher;
+            while (value >= bound) : (bound <<= 1) {
+                try writer.decision(&bins[context], true);
+                context += 1;
+            }
+        }
+        try writer.decision(&bins[context], false);
+        var bit = bound >> 2;
+        while (bit != 0) : (bit >>= 1) {
+            try writer.decision(&bins[context + 14], (value & bit) != 0);
+        }
+    }
 };
 
 fn readDifference(
@@ -77,6 +107,25 @@ fn readDifference(
     };
     const magnitude = try layout.read(reader, bins);
     return if (negative) -magnitude else magnitude;
+}
+
+fn writeDifference(
+    writer: *coder.Encoder,
+    bins: []coder.Context,
+    group: usize,
+    category: usize,
+    value: i32,
+) WriteError!void {
+    try writer.decision(&bins[group], value != 0);
+    if (value == 0) return;
+    const negative = value < 0;
+    try writer.decision(&bins[group + 1], negative);
+    const layout: Magnitude = .{
+        .first = group + 2 + @as(usize, @intFromBool(negative)),
+        .second = category,
+        .higher = category + 1,
+    };
+    try layout.write(writer, bins, @abs(value));
 }
 
 pub const Dct = struct {
@@ -100,6 +149,25 @@ pub const Dct = struct {
         );
         previous.* = classify(value, tables.dc[slot]);
         return value;
+    }
+
+    pub fn writeDc(
+        self: *Dct,
+        writer: *coder.Encoder,
+        tables: Conditioning,
+        component: u8,
+        slot: u2,
+        value: i32,
+    ) WriteError!void {
+        const previous = &self.previous_difference[component];
+        try writeDifference(
+            writer,
+            &self.dc[slot],
+            4 * @as(usize, @backingInt(previous.*)),
+            20,
+            value,
+        );
+        previous.* = classify(value, tables.dc[slot]);
     }
 
     fn acMagnitude(position: usize, first: usize, limit: u6) Magnitude {
@@ -163,6 +231,62 @@ pub const Dct = struct {
             position += 1;
         }
     }
+
+    pub fn writeAc(
+        self: *Dct,
+        writer: *coder.Encoder,
+        slot: u2,
+        limit: u6,
+        band: Band,
+        comptime refinement: bool,
+        coefficients: []const i16,
+    ) WriteError!void {
+        // The encoder stores blocks in zigzag order and omits known zeroes beyond the slice.
+        const bins = &self.ac[slot];
+        const present = @max(band.first, @min(band.end, coefficients.len));
+        var end = band.first;
+        var previous_end = band.first;
+        var tail = present;
+        while (tail > band.first) {
+            const magnitude = @abs(coefficients[tail - 1]) >> band.point;
+            if (end == band.first and magnitude != 0) end = tail;
+            if (refinement and magnitude > 1) {
+                previous_end = tail;
+                break;
+            }
+            if (!refinement and end != band.first) break;
+            tail -= 1;
+        }
+        var fixed = coder.fixed_context;
+        var position = band.first;
+        while (position < band.end) {
+            const end_of_band = position == end;
+            if (position >= previous_end) try writer.decision(
+                &bins[3 * (position - 1)],
+                end_of_band,
+            );
+            if (end_of_band) return;
+            while (position < end) : (position += 1) {
+                const context = 3 * (position - 1);
+                const value = coefficients[position];
+                const magnitude = @abs(value) >> band.point;
+                if (refinement and magnitude > 1) {
+                    try writer.decision(&bins[context + 2], magnitude & 1 != 0);
+                    break;
+                }
+                try writer.decision(&bins[context + 1], magnitude != 0);
+                if (magnitude == 0) continue;
+                try writer.decision(&fixed, value < 0);
+                if (!refinement) try acMagnitude(
+                    position,
+                    context + 2,
+                    limit,
+                ).write(writer, bins, magnitude);
+                break;
+            }
+            position += 1;
+        }
+    }
 };
 
 pub const Band = struct { first: usize, end: usize, point: u4 };
@@ -187,6 +311,24 @@ pub const Predictive = struct {
             &self.differences[slot],
             neighborGroup(left, above),
             category,
+        );
+    }
+
+    pub fn write(
+        self: *Predictive,
+        writer: *coder.Encoder,
+        slot: u2,
+        left: DifferenceClass,
+        above: DifferenceClass,
+        value: i16,
+    ) WriteError!void {
+        const category: usize = if (above.isLarge()) 129 else 100;
+        try writeDifference(
+            writer,
+            &self.differences[slot],
+            neighborGroup(left, above),
+            category,
+            value,
         );
     }
 };

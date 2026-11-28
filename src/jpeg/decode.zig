@@ -15,7 +15,9 @@ const byte_ranges = @import("../common/byte_ranges.zig");
 const ImageRegion = @import("../common/ImageRegion.zig");
 const CodingTables = @import("CodingTables.zig");
 const DctScanDecoder = @import("DctScanDecoder.zig");
+const encode = @import("encode.zig");
 const FrameLayout = @import("FrameLayout.zig");
+const ImageInput = @import("ImageInput.zig");
 const PictureDecoder = @import("PictureDecoder.zig");
 const RgbaBands = @import("RgbaBands.zig");
 const RgbaDecoder = @import("RgbaDecoder.zig");
@@ -993,6 +995,118 @@ test "source, raster and row ceilings count their own geometry" {
     try testing.expectEqual(null, rows.next());
 }
 
+test "sequential row bands preserve crop phase, padding and publication on failure" {
+    const allocator = testing.allocator;
+    const width = 97;
+    const height = 99;
+    const chroma_width = (width + 1) / 2;
+    const chroma_height = (height + 1) / 2;
+    var luma: [width * height]u8 = undefined;
+    var blue: [chroma_width * chroma_height]u8 = undefined;
+    var red: [chroma_width * chroma_height]u8 = undefined;
+    for (&luma, 0..) |*sample, i| sample.* = @truncate(13 * i + 17 * (i / width));
+    for (&blue, &red, 0..) |*cb, *cr, i| {
+        cb.* = @truncate(41 * i + 29 * (i / chroma_width));
+        cr.* = @truncate(97 * i + 23 * (i / chroma_width));
+    }
+    const input: ImageInput = .{
+        .width = width,
+        .height = height,
+        .color = .ycbcr,
+        .components = &.{
+            .{
+                .id = 1,
+                .horizontal_sampling = 2,
+                .vertical_sampling = 2,
+                .samples = .{ .bytes = &luma },
+            },
+            .{ .id = 2, .samples = .{ .bytes = &blue } },
+            .{ .id = 3, .samples = .{ .bytes = &red } },
+        },
+    };
+    const bytes = try encode.alloc(allocator, input, .{ .restart_interval = 2 });
+    defer allocator.free(bytes);
+    const source = try Source.open(bytes, .{});
+
+    const region: ImageRegion = .{ .x = 37, .y = 45, .width = 19, .height = 9 };
+    const stride = region.width + 3;
+    const layout = try FrameLayout.fromSource(source);
+    const pixel_bytes = @sizeOf([4]u8) * region.width * region.height;
+    const guard = [4]u8{ 9, 8, 7, 6 };
+    var full: [width * height][4]u8 = undefined;
+    var pixels: [stride * region.height][4]u8 = @splat(guard);
+    for ([_]Upsampling{ .linear_extent, .linear_sampling, .nearest }) |sampling| {
+        const converter = try RgbaRenderer.prepare(source, layout, .automatic, sampling);
+        const window = RgbaBands.Plan.init(&converter, region);
+        try testing.expect(window.first_column > 0);
+        try testing.expect(window.sample_count < width * 16 + 2 * chroma_width * 8);
+        const window_bytes = window.sample_count + converter.tapCount(
+            region.width,
+        ) * @sizeOf(RgbaRenderer.Tap);
+        _ = try rgbaInto(u8, allocator, source, &full, 0, .{ .upsampling = sampling });
+        var options: RgbaOptions = .{
+            .upsampling = sampling,
+            .region = region,
+            .decode = .{ .limits = .{ .maximum_scratch_bytes = window_bytes } },
+        };
+        var owned = try rgbaAlloc(u8, allocator, source, options);
+        defer owned.deinit(allocator);
+        for ([_]usize{ window_bytes + pixel_bytes, window_bytes }) |scratch| {
+            options.decode.limits.maximum_scratch_bytes = scratch;
+            _ = try rgbaInto(u8, allocator, source, &pixels, stride, options);
+            for (0..region.height) |y| {
+                const expected = full[(region.y + y) * width + region.x ..][0..region.width];
+                try testing.expectEqualSlices([4]u8, expected, owned.row(y).?);
+                try testing.expectEqualSlices(
+                    [4]u8,
+                    expected,
+                    pixels[y * stride ..][0..region.width],
+                );
+                try testing.expectEqual(
+                    @as([3][4]u8, @splat(guard)),
+                    pixels[y * stride + region.width ..][0..3].*,
+                );
+            }
+        }
+    }
+
+    const converter = try RgbaRenderer.prepare(source, layout, .automatic, .linear_extent);
+    const window_bytes = RgbaBands.Plan.init(
+        &converter,
+        region,
+    ).sample_count + converter.tapCount(region.width) * @sizeOf(RgbaRenderer.Tap);
+    // The last restart is beyond the crop. Both caller paths must validate it before publishing.
+    var last_restart: ?usize = null;
+    for (bytes[0 .. bytes.len - 1], 0..) |byte, i| {
+        if (byte == 0xff and bytes[i + 1] >= 0xd0 and bytes[i + 1] <= 0xd7) last_restart = i + 1;
+    }
+    bytes[last_restart.?] ^= 1;
+    const invalid = try Source.open(bytes, .{});
+    const prior = pixels;
+    var tables: Tables = .{};
+    for ([_]usize{ window_bytes + pixel_bytes, window_bytes }) |scratch| {
+        try testing.expectError(
+            error.InvalidJpeg,
+            rgbaInto(
+                u8,
+                allocator,
+                invalid,
+                &pixels,
+                stride,
+                .{
+                    .region = region,
+                    .decode = .{
+                        .limits = .{ .maximum_scratch_bytes = scratch },
+                        .tables = &tables,
+                    },
+                },
+            ),
+        );
+        try testing.expectEqual(prior, pixels);
+        try testing.expectEqualDeep(Tables{}, tables);
+    }
+}
+
 test "a tight scratch budget validates the entire scan before replaying into caller rows" {
     const allocator = testing.allocator;
     const width = 8;
@@ -1431,6 +1545,131 @@ test "compact sample staging resumes at a restart within a band" {
     );
     for (pixels) |pixel|
         try testing.expectEqual(guard, pixel);
+}
+
+test "retained sample bands publish only after the scan and trailing tables succeed" {
+    const allocator = testing.allocator;
+    const width = 512;
+    const height = 256;
+    const stride = width + 3;
+    const scratch = 100_000;
+    const blocks_per_band = width / 16 * 6;
+    const blocks = height / 16 * blocks_per_band;
+    const native = try allocator.alloc(u8, width * height * 3 / 2);
+    defer allocator.free(native);
+    var random = std.Random.DefaultPrng.init(601);
+    random.random().bytes(native);
+    const luma = native[0 .. width * height];
+    const blue = native[luma.len..][0 .. luma.len / 4];
+    const red = native[luma.len + blue.len ..];
+    const input: ImageInput = .{
+        .width = width,
+        .height = height,
+        .color = .ycbcr,
+        .components = &.{
+            .{
+                .id = 1,
+                .horizontal_sampling = 2,
+                .vertical_sampling = 2,
+                .samples = .{ .bytes = luma },
+            },
+            .{ .id = 2, .samples = .{ .bytes = blue } },
+            .{ .id = 3, .samples = .{ .bytes = red } },
+        },
+    };
+    const encoded = try encode.alloc(
+        allocator,
+        input,
+        .{ .coding = .{ .dct = .{ .quantization_tables = &.{@splat(1)} } }, .restart_interval = 7 },
+    );
+    defer allocator.free(encoded);
+    const expected = try allocator.alloc([4]u8, stride * height);
+    defer allocator.free(expected);
+    const pixels = try allocator.alloc([4]u8, stride * height);
+    defer allocator.free(pixels);
+    const guard = [4]u8{ 9, 8, 7, 6 };
+    @memset(expected, guard);
+    _ = try rgbaInto(u8, allocator, try Source.open(encoded, .{}), expected, stride, .{});
+
+    const trailing = TestPicture.quantizer(2) ++ TestPicture.end;
+    const tail_start = encoded.len - TestPicture.end.len;
+    const wire = try allocator.alloc(u8, tail_start + trailing.len);
+    defer allocator.free(wire);
+    @memcpy(wire[0..tail_start], encoded[0..tail_start]);
+    @memcpy(wire[tail_start..], &trailing);
+    // Cover a coefficient prefix, a sample prefix, and the first band in the working window.
+    for ([_]struct {
+        scratch_bytes: usize,
+        visits: usize,
+        allocations: usize,
+    }{
+        .{ .scratch_bytes = scratch, .visits = 2 * blocks - blocks_per_band, .allocations = 3 },
+        .{ .scratch_bytes = scratch, .visits = 2 * blocks, .allocations = 2 },
+        .{ .scratch_bytes = 26 * width, .visits = 2 * blocks - blocks_per_band, .allocations = 1 },
+    }) |route| {
+        var tables: Tables = .{};
+        const options: RgbaOptions = .{
+            .decode = .{
+                .tables = &tables,
+                .limits = .{
+                    .maximum_scratch_bytes = route.scratch_bytes,
+                    .maximum_unit_visits = route.visits,
+                },
+            },
+        };
+        @memset(pixels, guard);
+        wire[tail_start + 5] = 0;
+        var allocations = testing.FailingAllocator.init(allocator, .{});
+        try testing.expectError(
+            error.InvalidJpeg,
+            rgbaInto(
+                u8,
+                allocations.allocator(),
+                try Source.open(wire, .{}),
+                pixels,
+                stride,
+                options,
+            ),
+        );
+        try testing.expectEqual(route.allocations, allocations.allocations);
+        try testing.expect(allocations.allocated_bytes <= route.scratch_bytes);
+        try testing.expectEqual(allocations.allocated_bytes, allocations.freed_bytes);
+        for (pixels) |pixel|
+            try testing.expectEqual(guard, pixel);
+        try testing.expectEqualDeep(Tables{}, tables);
+
+        wire[tail_start + 5] = 2;
+        const source = try Source.open(wire, .{});
+        _ = try rgbaInto(u8, allocator, source, pixels, stride, options);
+        try testing.expectEqualSlices([4]u8, expected, pixels);
+        try testing.expectEqual(2, tables.quantizers[0].?.values[0]);
+
+        if (route.allocations != 1) {
+            // An unavailable private-band allocation keeps the checked coefficient replay
+            // available.
+            var replay = testing.FailingAllocator.init(
+                allocator,
+                .{ .fail_index = route.allocations - 1 },
+            );
+            @memset(pixels, guard);
+            _ = try rgbaInto(u8, replay.allocator(), source, pixels, stride, options);
+            try testing.expect(replay.has_induced_failure);
+            try testing.expectEqualSlices([4]u8, expected, pixels);
+        } else {
+            // The opening band reduces replay by exactly one band of block visits.
+            var rejected = options;
+            rejected.decode.limits.maximum_unit_visits -= 1;
+            @memset(pixels, guard);
+            tables = .{};
+            try testing.expectError(
+                error.WorkBudgetExceeded,
+                rgbaInto(u8, allocator, source, pixels, stride, rejected),
+            );
+            for (pixels) |pixel|
+                try testing.expectEqual(guard, pixel);
+            try testing.expectEqualDeep(Tables{}, tables);
+        }
+    }
 }
 
 test "sample staging can use the budget when complete coefficient records fit" {

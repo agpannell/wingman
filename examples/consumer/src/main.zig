@@ -172,6 +172,49 @@ test "JPEG package retains sixteen-bit hierarchical predictive samples" {
     );
 }
 
+test "JPEG package prepares a predictive picture and writes caller storage" {
+    const samples = [_]u16{ 0, 65535, 32768, 32899, 15, 1024 };
+    const components = [_]jpeg.ImageInput.Component{
+        .{ .id = 1, .samples = .{ .words = &samples } },
+    };
+    const input: jpeg.ImageInput = .{
+        .width = 3,
+        .height = 2,
+        .precision = 16,
+        .color = .grayscale,
+        .components = &components,
+    };
+    const allocator = std.testing.allocator;
+    const coding = [_]jpeg.encode.Entropy{
+        .{ .huffman = .optimized },
+        .{ .arithmetic = .{ .dc = .{ .{ .upper = 3 }, .{}, .{}, .{} } } },
+    };
+    for (coding) |entropy| {
+        var prepared = try jpeg.encode.Prepared.init(
+            allocator,
+            input,
+            .{
+                .coding = .{ .predictive = .{ .predictor = 7 } },
+                .entropy = entropy,
+                .restart_interval = 3,
+            },
+        );
+        defer prepared.deinit(allocator);
+        const destination = try allocator.alloc(u8, prepared.encodedSize() + 1);
+        defer allocator.free(destination);
+        destination[prepared.encodedSize()] = 0xa5;
+        const wire = try prepared.writeInto(destination);
+        try std.testing.expectEqual(prepared.encodedSize(), wire.len);
+        try std.testing.expectEqual(0xa5, destination[wire.len]);
+
+        const source = try jpeg.Source.open(wire, .{});
+        var image = try jpeg.decode.nativeAlloc(u16, allocator, source, .{});
+        defer image.deinit(allocator);
+        try std.testing.expectEqual(16, image.precision);
+        try std.testing.expectEqualSlices(u16, &samples, image.plane(0).?.samples);
+    }
+}
+
 test "Radiance package crops an independently framed XYZE picture and repacks its words" {
     const header =
         "#?RADIANCE\r\nFORMAT=32-bit_rle_xyze\r\nVIEW= -vtv\r\nEXPOSURE=2\r\n\r\n-X 3 +Y 2\r\n";

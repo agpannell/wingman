@@ -1,7 +1,8 @@
-//! The inverse discrete cosine transform reconstructs an 8×8 JPEG block from its frequency
-//! coefficients. It restores each coefficient's scale and evaluates one axis at a time. For
-//! sequential eight-bit blocks, it can use only the occupied frequencies or one axis. The direct
-//! and packed paths preserve both rounding steps of the full transform.
+//! JPEG's 8×8 discrete cosine transform maps a block of sample levels to spatial frequencies. The
+//! forward transform divides each coefficient by its quantizer. The inverse restores the
+//! coefficient scale before reconstructing sample levels. Both transforms evaluate one axis at a
+//! time. For sequential eight-bit blocks, the inverse can use only the occupied frequencies or one
+//! axis. The direct and packed paths preserve both rounding steps of the full transform.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1735,6 +1736,344 @@ test "the full byte inverse preserves one-axis replay rounding and clipping" {
                 .natural,
             );
             try std.testing.expectEqual(expected, actual);
+        }
+    }
+}
+
+const NarrowLanes = @Vector(8, u16);
+
+const NarrowDivisor = struct {
+    bias: NarrowLanes,
+    reciprocal: NarrowLanes,
+    scale: NarrowLanes,
+
+    fn init(quantizers: NarrowLanes) NarrowDivisor {
+        var result: NarrowDivisor = undefined;
+        inline for (0..8) |x| {
+            const step = @as(u32, quantizers[x]) * 2;
+            const shift: u5 = @intCast(31 - @clz(step));
+            const unit = @as(u32, 1) << (16 + shift);
+            // Round the reciprocal up. The error in the product is less than one step's fraction
+            // because the numerator is below 32768 and step is below 2^(shift + 1).
+            const reciprocal = (unit + step - 1) / step;
+            const power_of_two = reciprocal == 65536;
+            // With a power of two the reciprocal needs one more bit. Adding one to the input makes
+            // multiplication by 65535 and taking the high half recover the original value.
+            result.bias[x] = quantizers[x] + @intFromBool(power_of_two);
+            result.reciprocal[x] = @intCast(@min(reciprocal, 65535));
+            result.scale[x] = @as(u16, 1) << @as(u4, @intCast(16 - shift));
+        }
+        return result;
+    }
+
+    inline fn divide(self: NarrowDivisor, magnitude: NarrowLanes) NarrowLanes {
+        const product = multiplyHigh(magnitude + self.bias, self.reciprocal);
+        return multiplyHigh(product, self.scale);
+    }
+
+    inline fn widerZeroThreshold(self: NarrowDivisor) NarrowLanes {
+        // Only power-of-two steps use the extra bias to compensate for a saturated reciprocal.
+        const powers_of_two = self.reciprocal == @as(NarrowLanes, @splat(65535));
+        const step = self.bias - @select(
+            u16,
+            powers_of_two,
+            @as(NarrowLanes, @splat(1)),
+            @as(NarrowLanes, @splat(0)),
+        );
+        return step + (step + @as(NarrowLanes, @splat(3))) / @as(NarrowLanes, @splat(4));
+    }
+
+    inline fn multiplyHigh(a: NarrowLanes, b: NarrowLanes) NarrowLanes {
+        const Products = @Vector(8, u32);
+        const product = @as(Products, a) * @as(Products, b);
+        return @truncate(product >> @splat(16));
+    }
+};
+
+const WideDivisor = struct {
+    step: u32,
+    reciprocal: u32,
+
+    inline fn coefficient(self: WideDivisor, value: i64, wider_zero_bin: bool) i16 {
+        const magnitude_in_halves: u32 = @intCast(@abs(value) >> 16);
+        const step = self.step / 2;
+        if (wider_zero_bin and magnitude_in_halves < step + (step + 3) / 4) return 0;
+        const numerator = magnitude_in_halves + step;
+        var magnitude: u32 = @intCast((@as(u64, numerator) * self.reciprocal) >> 32);
+        magnitude += @intFromBool(numerator - magnitude * self.step >= self.step);
+        const signed: i16 = @intCast(magnitude);
+        return if (value < 0) -signed else signed;
+    }
+};
+
+// The two axes leave seventeen fractional bits. Shift the magnitude by sixteen before dividing by
+// twice the quantizer so that signed halfway cases round away from zero.
+pub const ForwardQuantizer = union(enum) {
+    eight_bit: [8]NarrowDivisor,
+    twelve_bit: [64]WideDivisor,
+
+    pub fn init(values: *const Quantization, precision: u8) ForwardQuantizer {
+        if (precision == 8) {
+            var rows: [8]NarrowDivisor = undefined;
+            for (&rows, 0..) |*row, y| {
+                row.* = NarrowDivisor.init(values[y * 8 ..][0..8].*);
+            }
+            return .{ .eight_bit = rows };
+        }
+
+        std.debug.assert(precision == 12);
+        var entries: [64]WideDivisor = undefined;
+        for (&entries, values) |*entry, value| {
+            const step = @as(u32, value) * 2;
+            entry.* = .{ .step = step, .reciprocal = @intCast((@as(u64, 1) << 32) / step) };
+        }
+        return .{ .twelve_bit = entries };
+    }
+};
+
+/// Applies the separable T.81 A.3.3 forward transform to a level-shifted block. Opposite sample
+/// positions share the even terms and negate the odd terms. Eight lanes transform independent rows
+/// or columns. Twelve-bit input widens the second axis before the sum can exceed i32. Stores the
+/// quantized coefficients in JPEG zigzag order and returns the occupied AC positions.
+pub fn forwardZigzag(
+    samples: *const [64]u16,
+    quantizer: *const ForwardQuantizer,
+    destination: *Block,
+    comptime wider_zero_bin: bool,
+) u64 {
+    if (prefer_word_products and quantizer.* == .eight_bit) {
+        var rows: [8]Words = undefined;
+        for (&rows, 0..) |*row, y| {
+            const values: Words = @bitCast(samples[y * 8 ..][0..8].*);
+            row.* = values - @as(Words, @splat(128));
+        }
+        const horizontal = forwardWordAxis(transpose(i16, rows));
+        for (&rows, horizontal) |*row, values| row.* = @truncate(rounded(Lanes, values, 10));
+        var natural: Block = undefined;
+        quantizeNarrow(
+            forwardWordAxis(transpose(i16, rows)),
+            &quantizer.eight_bit,
+            &natural,
+            wider_zero_bin,
+        );
+        return storeSpectral(natural, destination);
+    }
+    const center: i32 = if (quantizer.* == .eight_bit) 128 else 2048;
+    var rows: [8]Lanes = undefined;
+    for (&rows, 0..) |*row, y| {
+        const values: @Vector(8, u16) = samples[y * 8 ..][0..8].*;
+        row.* = @as(Lanes, @intCast(values)) - @as(Lanes, @splat(center));
+    }
+    var horizontal = forwardAxis(Lanes, transpose(i32, rows));
+    for (&horizontal) |*value| value.* = rounded(Lanes, value.*, 10);
+    const columns = transpose(i32, horizontal);
+    var natural: Block = undefined;
+    switch (quantizer.*) {
+        .eight_bit => |*divisors| quantizeNarrow(
+            forwardAxis(Lanes, columns),
+            divisors,
+            &natural,
+            wider_zero_bin,
+        ),
+        .twelve_bit => |*divisors| {
+            const Wide = @Vector(8, i64);
+            var widened: [8]Wide = undefined;
+            for (&widened, columns) |*result, column| result.* = @intCast(column);
+            const transformed = forwardAxis(Wide, widened);
+            for (transformed, 0..) |row, y| {
+                inline for (0..8) |x| {
+                    const index = y * 8 + x;
+                    natural[index] = divisors[index].coefficient(
+                        row[x],
+                        wider_zero_bin and index != 0,
+                    );
+                }
+            }
+        },
+    }
+    return storeSpectral(natural, destination);
+}
+
+inline fn storeSpectral(natural: CoefficientLanes, destination: *Block) u64 {
+    if (prefer_word_products) {
+        // A sparse block can avoid the full cross-register shuffle on SSE2.
+        const prefix_size = 8;
+        const mask: u64 = comptime initial: {
+            var positions: u64 = 0;
+            for (zigzag[0..prefix_size]) |index| positions |= @as(u64, 1) << @intCast(index);
+            break :initial positions;
+        };
+        if (occupiedPositions(natural) & ~mask == 0) {
+            const prefix = @shuffle(i16, natural, undefined, spectral_order[0..prefix_size].*);
+            destination[0..prefix_size].* = prefix;
+            @memset(destination[prefix_size..], 0);
+            return @as(u8, @bitCast(prefix != @as(Words, @splat(0)))) & ~@as(u8, 1);
+        }
+    }
+    const spectral = inSpectralOrder(natural);
+    destination.* = spectral;
+    return occupiedPositions(spectral) & ~@as(u64, 1);
+}
+
+fn quantizeNarrow(
+    rows: [8]Lanes,
+    divisors: *const [8]NarrowDivisor,
+    destination: *Block,
+    comptime wider_zero_bin: bool,
+) void {
+    const Coefficients = @Vector(8, i16);
+    for (rows, divisors, 0..) |row, divisor, y| {
+        // The first axis rounds to at most basis_maximum. The second sums four pairs with weights
+        // bounded by basis_maximum. After shifting, the magnitude is at most 4096.
+        const magnitude: NarrowLanes = @truncate(@abs(row) >> @splat(16));
+        var quotient: Coefficients = @intCast(divisor.divide(magnitude));
+        if (wider_zero_bin) {
+            var round_to_zero = magnitude < divisor.widerZeroThreshold();
+            if (y == 0) round_to_zero[0] = false;
+            quotient = @select(i16, round_to_zero, @as(Coefficients, @splat(0)), quotient);
+        }
+        destination[y * 8 ..][0..8].* = @select(
+            i16,
+            row < @as(Lanes, @splat(0)),
+            -quotient,
+            quotient,
+        );
+    }
+}
+
+fn forwardAxis(comptime V: type, samples: [8]V) [8]V {
+    const symmetric = [4]V{
+        samples[0] + samples[7],
+        samples[1] + samples[6],
+        samples[2] + samples[5],
+        samples[3] + samples[4],
+    };
+    const skew = [4]V{
+        samples[0] - samples[7],
+        samples[1] - samples[6],
+        samples[2] - samples[5],
+        samples[3] - samples[4],
+    };
+    var transformed: [8]V = undefined;
+    inline for (0..8) |frequency| {
+        const terms = if (frequency % 2 == 0) symmetric else skew;
+        var sum: V = @splat(0);
+        inline for (0..4) |position| {
+            const weight: V = @splat(basis(position, frequency));
+            sum += terms[position] * weight;
+        }
+        transformed[frequency] = sum;
+    }
+    return transformed;
+}
+
+fn forwardWordAxis(samples: [8]Words) [8]Lanes {
+    // Eight-bit sample pairs fit in signed words on both axes. Rounding the first axis leaves at
+    // most basis_maximum in each lane, so even a difference of four terms fits.
+    const outer_sum = samples[0] + samples[7];
+    const middle_left_sum = samples[1] + samples[6];
+    const middle_right_sum = samples[2] + samples[5];
+    const inner_sum = samples[3] + samples[4];
+    const even_sums = interleaveWords(outer_sum + inner_sum, middle_left_sum + middle_right_sum);
+    const even_differences = interleaveWords(
+        outer_sum - inner_sum,
+        middle_left_sum - middle_right_sum,
+    );
+    const odd_first = interleaveWords(samples[0] - samples[7], samples[1] - samples[6]);
+    const odd_second = interleaveWords(samples[2] - samples[5], samples[3] - samples[4]);
+
+    var frequencies: [8]Lanes = undefined;
+    frequencies[0] = dotPair(even_sums, basis_scale, basis_scale);
+    frequencies[2] = dotPair(even_differences, basis(0, 2), basis(1, 2));
+    frequencies[4] = dotPair(even_sums, basis_scale, -basis_scale);
+    frequencies[6] = dotPair(even_differences, basis(0, 6), basis(1, 6));
+    inline for (.{ 1, 3, 5, 7 }) |f| {
+        frequencies[f] = dotPair(
+            odd_first,
+            basis(0, f),
+            basis(1, f),
+        ) + dotPair(odd_second, basis(2, f), basis(3, f));
+    }
+    return frequencies;
+}
+
+test "packed forward products agree with the full-width transform on both axes" {
+    var random: std.Random.DefaultPrng = .init(0x819a70);
+    for (0..64) |_| {
+        var words: [8]Words = undefined;
+        var wide: [8]Lanes = undefined;
+        for (&words, &wide) |*row, *expanded| {
+            var samples: [8]i16 = undefined;
+            for (
+                &samples,
+            ) |*sample| sample.* = random.random().intRangeAtMost(
+                i16,
+                -basis_maximum,
+                basis_maximum,
+            );
+            row.* = samples;
+            expanded.* = @intCast(row.*);
+        }
+        try std.testing.expectEqual(forwardAxis(Lanes, wide), forwardWordAxis(words));
+    }
+}
+
+test "forward DCT leaves a constant in DC and rounds a signed half away from zero" {
+    const quantization: Quantization = @splat(16);
+    const eight_bit = ForwardQuantizer.init(&quantization, 8);
+    const twelve_bit = ForwardQuantizer.init(&quantization, 12);
+    var block: Block = undefined;
+    const byte_ac = forwardZigzag(&@as([64]u16, @splat(127)), &eight_bit, &block, false);
+    try std.testing.expectEqual(0, byte_ac);
+    try std.testing.expectEqual(-1, block[0]);
+    try std.testing.expectEqualSlices(i16, &@as([63]i16, @splat(0)), block[1..]);
+    const word_ac = forwardZigzag(&@as([64]u16, @splat(4095)), &twelve_bit, &block, false);
+    try std.testing.expectEqual(0, word_ac);
+    try std.testing.expectEqual(1024, block[0]);
+    try std.testing.expectEqualSlices(i16, &@as([63]i16, @splat(0)), block[1..]);
+}
+
+test "a wider zero bin suppresses small signed AC values while preserving DC" {
+    const byte_steps: Quantization = @splat(17);
+    const bytes = ForwardQuantizer.init(&byte_steps, 8);
+    const half_coefficient = 1 << 16;
+    var rows: [8]Lanes = @splat(@splat(0));
+    rows[0] = .{
+        21 * half_coefficient,
+        -21 * half_coefficient,
+        22 * half_coefficient,
+        -22 * half_coefficient,
+        0,
+        0,
+        0,
+        0,
+    };
+    var block: Block = undefined;
+    quantizeNarrow(rows, &bytes.eight_bit, &block, false);
+    try std.testing.expectEqual([4]i16{ 1, -1, 1, -1 }, block[0..4].*);
+    quantizeNarrow(rows, &bytes.eight_bit, &block, true);
+    try std.testing.expectEqual([4]i16{ 1, 0, 1, -1 }, block[0..4].*);
+
+    const word_steps: Quantization = @splat(513);
+    const words = ForwardQuantizer.init(&word_steps, 12);
+    const divisor = words.twelve_bit[1];
+    try std.testing.expectEqual(1, divisor.coefficient(641 * half_coefficient, false));
+    try std.testing.expectEqual(0, divisor.coefficient(641 * half_coefficient, true));
+    try std.testing.expectEqual(-1, divisor.coefficient(-642 * half_coefficient, true));
+}
+
+test "packed forward quantization rounds every eight-bit magnitude exactly" {
+    for (1..256) |value| {
+        const quantizer: u16 = @intCast(value);
+        const step = 2 * quantizer;
+        const divisor = NarrowDivisor.init(@splat(quantizer));
+        for (0..4096 / 8 + 1) |group| {
+            const first: u16 = @intCast(group * 8);
+            const magnitude = @as(NarrowLanes, @splat(first)) + std.simd.iota(u16, 8);
+            const quotient = divisor.divide(magnitude);
+            inline for (0..8) |lane| {
+                try std.testing.expectEqual((magnitude[lane] + quantizer) / step, quotient[lane]);
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
-//! Inspect and decode JPEG-1 pictures. `Source.open` borrows one complete picture and reports its
-//! stored geometry, components and frame declarations. Frames describe the component layout, while
-//! scans carry coded data for selected components. Use `Source.openPrefix` when a containing format
-//! supplies bytes after the first picture's end marker.
+//! Inspect, decode and write JPEG-1 pictures. `Source.open` borrows one complete picture and
+//! reports its stored geometry, components and frame declarations. Frames describe the component
+//! layout, while scans carry coded data for selected components. Use `Source.openPrefix` when a
+//! containing format supplies bytes after the first picture's end marker.
 //!
 //! Read display density from JFIF, color declarations from Adobe markers, and camera attributes
 //! such as orientation from Exif. Assemble ICC color profile fragments before calling
@@ -21,13 +21,22 @@
 //! for its completion event before publishing those rows.
 //! [RowReader](#wingman.jpeg.decode.RowReader) and
 //! [StreamDecoder](#wingman.jpeg.decode.StreamDecoder).
+//!
+//! `ImageInput` describes native samples for `encode` to write as one JPEG frame. Choose sequential
+//! or progressive DCT, or predictive coding with a point transform. Select Huffman tables or
+//! arithmetic conditioning and set sampling, color, restarts and application metadata. Preparation
+//! reports the exact byte count for repeated writes into caller storage.
 
+pub const ImageInput = @import("jpeg/ImageInput.zig");
 pub const MultiPicture = @import("jpeg/MultiPicture.zig");
 pub const Source = @import("jpeg/Source.zig");
 pub const decode = @import("jpeg/decode.zig");
+pub const encode = @import("jpeg/encode.zig");
 
 test {
     _ = Source;
+    _ = ImageInput;
     _ = MultiPicture;
     _ = decode;
+    _ = encode;
 }
