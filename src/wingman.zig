@@ -28,10 +28,9 @@
 //! SFNT table directories and TTC/OTC collection members. Table payloads remain opaque, with
 //! explicit checksums; glyph interpretation, shaping and rendering stay with callers.
 //!
-//! dds inspects DDS texture containers and borrows stored mips. ktx2 inspects and writes KTX2
-//! containers with caller-supplied texture data. KhronosDataFormatDescriptor inspects and writes
-//! independent texel-format descriptors. etc encodes and decodes ETC1 color and unsigned EAC
-//! component blocks.
+//! dds and ktx2 inspect and write texture containers with caller-supplied encoded data.
+//! KhronosDataFormatDescriptor inspects and writes independent texel-format descriptors. etc
+//! encodes and decodes ETC1 color and unsigned EAC component blocks.
 //!
 //! bvh owns a skeleton and its recorded frames; acclaim shares a reusable ASF skeleton among AMC
 //! clips and prepared pose evaluators. A skeleton supplies geometry/channel meanings, a frame holds

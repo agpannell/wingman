@@ -1,6 +1,7 @@
 //! Validated texture declarations and DDS byte ranges. Use [inspect](#wingman.dds.Layout.inspect)
-//! with the header or read the layout from an open [Container](#wingman.dds.Container). Keep the
-//! fields intact while selecting ranges.
+//! with the header, read the layout from an open [Container](#wingman.dds.Container), or use the
+//! layout of a [TextureOutput](#wingman.dds.TextureOutput) plan. Keep the fields intact while using
+//! the layout to select ranges.
 //!
 //! Prepare a [MipTable](#wingman.dds.MipTable) to reuse the geometry for repeated lookups.
 
@@ -248,7 +249,7 @@ pub const MipIterator = struct {
     pub inline fn next(self: *MipIterator) ?Entry {
         const state = &self.internal;
         if (state.layer == state.texture.array_count) return null;
-        // Header admission proved that every mip measurement fits.
+        // Reader admission or output sizing proved that every mip measurement fits.
         const mip = state.rows.measureAdmitted(state.extent);
         const entry: Entry = .{
             .mip = state.mip,
@@ -334,11 +335,11 @@ test "DDS single-mip spans can use a row pitch beyond u32" {
 }
 
 fn mipSpan(self: Layout, index: u32, chain_start: usize, depth_slice: ?u32) ?MipSpan {
-    // Header admission proved that each chain and its mips fit.
+    // Reader admission or output sizing proved that each chain and its mips fit.
     const rows: RowLayout = .init(self.texture.format, self.row_alignment);
     var extent: RowLayout.Extent = .base(self.texture);
     var offset = chain_start;
-    // The entire chain is this mip. Header admission may have retained its pitch.
+    // The entire chain is this mip. Admission or output sizing may have retained its pitch.
     if (self.texture.mip_count == 1) {
         const cached_pitch = self.internal.single_plane_pitch;
         const pitch = if (cached_pitch != 0) cached_pitch else (rows.row(

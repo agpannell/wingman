@@ -1,5 +1,6 @@
 //! DDS wire fields. The common prefix identifies a legacy header or a DX10 extension. Parsed
-//! declarations supply the geometry for admission.
+//! declarations supply the geometry for admission. Output carries the fields needed to serialize a
+//! concrete header.
 
 const std = @import("std");
 const dds = @import("../dds.zig");
@@ -22,6 +23,7 @@ const Field = enum(usize) {
     flags = 8,
     height = 12,
     width = 16,
+    pitch_or_linear_size = 20,
     depth = 24,
     mip_count = 28,
     pixel_format_size = 76,
@@ -32,6 +34,7 @@ const Field = enum(usize) {
     green_mask = 96,
     blue_mask = 100,
     alpha_mask = 104,
+    caps = 108,
     caps2 = 112,
     dxgi_format = 128,
     resource_dimension = 132,
@@ -43,7 +46,14 @@ const Field = enum(usize) {
 const ResourceDimension = enum(u32) { texture_1d = 2, texture_2d = 3, texture_3d = 4 };
 
 const height_flag = 0x2;
+const pitch_flag = 0x8;
+const mip_count_flag = 0x20000;
+const linear_size_flag = 0x80000;
 const depth_flag = 0x800000;
+const required_flags = 0x1007;
+const texture_cap = 0x1000;
+const complex_cap = 0x8;
+const mip_cap = 0x400000;
 const cube_cap = 0x200;
 const cube_face_shift = 10;
 const volume_cap = 0x200000;
@@ -232,8 +242,109 @@ inline fn readDx10TextureDeclaration(
     };
 }
 
+const OutputFormat = union(enum) { legacy: *const PixelFormatFields, dxgi: u32 };
+
+/// Selected wire declaration. Output sizing supplies the pitch word before serialization.
+pub const Output = struct {
+    declaration: OutputFormat,
+    // Zero until the writer supplies the base mip's row pitch or compressed plane size.
+    pitch_or_linear_size: u32 = 0,
+
+    pub fn byteCount(self: Output) usize {
+        return if (self.isDx10()) extended_size else legacy_size;
+    }
+
+    pub fn isDx10(self: Output) bool {
+        return self.declaration == .dxgi;
+    }
+
+    /// Writes into a buffer of byteCount() bytes using the checked texture measured by the writer.
+    /// Requires the base mip's checked pitch word.
+    pub inline fn write(self: Output, texture: TextureInfo, bytes: []u8) void {
+        std.debug.assert(self.pitch_or_linear_size != 0);
+        const cube = texture.face_mask != 0;
+        const volume = texture.dimension == .three;
+        const mipmapped = texture.mip_count > 1;
+        var flags: u32 = required_flags | mip_count_flag;
+        flags |= if (texture.format.isBlockCompressed()) linear_size_flag else pitch_flag;
+        if (volume) flags |= depth_flag;
+        var caps: u32 = texture_cap;
+        if (mipmapped) caps |= mip_cap;
+        if (mipmapped or cube or volume or texture.array_count > 1) caps |= complex_cap;
+        const face_bits: u32 = texture.face_mask;
+        const cube_caps = cube_cap | (face_bits << cube_face_shift);
+        const resource_caps = if (volume) volume_cap else if (cube) cube_caps else 0;
+        const pixels = switch (self.declaration) {
+            .legacy => |pixel| pixel,
+            .dxgi => &PixelFormatFields.dx10,
+        };
+        // Reserved words before the pixel format and after the capabilities.
+        @memset(bytes[32..76], 0);
+        @memset(bytes[116..128], 0);
+        @memcpy(bytes[0..4], magic);
+        writeU32(bytes, .header_size, main_header_size);
+        writeU32(bytes, .flags, flags);
+        writeU32(bytes, .height, texture.height);
+        writeU32(bytes, .width, texture.width);
+        writeU32(bytes, .pitch_or_linear_size, self.pitch_or_linear_size);
+        writeU32(bytes, .depth, texture.depth);
+        writeU32(bytes, .mip_count, texture.mip_count);
+        writeU32(bytes, .pixel_format_size, pixel_format_size);
+        writeU32(bytes, .pixel_flags, pixels.flags);
+        writeU32(bytes, .four_cc, pixels.four_cc);
+        writeU32(bytes, .pixel_bit_count, pixels.bit_count);
+        const mask_fields = [_]Field{ .red_mask, .green_mask, .blue_mask, .alpha_mask };
+        inline for (mask_fields, 0..) |field, index| writeU32(bytes, field, pixels.masks[index]);
+        writeU32(bytes, .caps, caps);
+        writeU32(bytes, .caps2, resource_caps);
+        if (self.declaration == .dxgi) {
+            writeU32(bytes, .dxgi_format, self.declaration.dxgi);
+            const dimension: ResourceDimension = switch (texture.dimension) {
+                .one => .texture_1d,
+                .two => .texture_2d,
+                .three => .texture_3d,
+            };
+            writeU32(bytes, .resource_dimension, @backingInt(dimension));
+            writeU32(bytes, .misc_flags, if (cube) dx10_cube_flag else 0);
+            writeU32(bytes, .array_size, texture.array_count);
+            writeU32(bytes, .alpha_mode, @backingInt(texture.alpha_mode));
+        }
+    }
+};
+
+/// Chooses a concrete header declaration for a checked texture and its output policy.
+pub fn selectOutput(texture: TextureInfo, policy: dds.WriteOptions.HeaderPolicy) dds.Error!Output {
+    // Prefer DXGI for BC4/5 aliases and the historically ambiguous 10:10:10:2 legacy masks.
+    const prefer_dx10 = switch (texture.format) {
+        .bc4, .bc4_snorm, .bc5, .bc5_snorm, .rgba10a2 => true,
+        else => false,
+    };
+    const partial_cube = texture.face_mask != 0 and texture.face_mask != TextureInfo.all_faces;
+    const try_legacy = switch (policy) {
+        .legacy => true,
+        .automatic => partial_cube or !prefer_dx10,
+        .dx10 => false,
+    };
+    const legacy_topology = texture.dimension != .one and texture.array_count == 1;
+    if (try_legacy and legacy_topology and texture.transfer == .unspecified) {
+        if (pixel_format.legacyPixelFields(texture.format, texture.alpha_mode)) |pixel| {
+            return .{ .declaration = .{ .legacy = pixel } };
+        }
+    }
+    if (policy == .legacy or partial_cube) return error.UnsupportedFormat;
+    const dxgi = pixel_format.encodeDxgi(
+        texture.format,
+        texture.transfer,
+    ) orelse return error.UnsupportedFormat;
+    return .{ .declaration = .{ .dxgi = dxgi } };
+}
+
 fn readU32(bytes: []const u8, field: Field) u32 {
     return std.mem.readInt(u32, bytes[@backingInt(field)..][0..4], .little);
+}
+
+fn writeU32(bytes: []u8, field: Field, value: u32) void {
+    std.mem.writeInt(u32, bytes[@backingInt(field)..][0..4], value, .little);
 }
 
 // Read after validating the common prefix. These words may be normalized during decoding.

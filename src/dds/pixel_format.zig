@@ -63,6 +63,7 @@ const dxgi_declarations = [_]DxgiDeclaration{
     .{ .code = 115, .format = .argb4444 },
 };
 
+// The wire declarations above supply both directions of lookup.
 const DxgiEntry = packed struct(u16) {
     format_index: u7,
     srgb: bool,
@@ -84,6 +85,18 @@ const dxgi_by_code = blk: {
         };
     }
     break :blk by_code;
+};
+
+const dxgi_by_format = blk: {
+    const TransferCodes = std.enums.EnumArray(TextureInfo.Transfer, ?u32);
+    const FormatCodes = std.enums.EnumArray(Format, TransferCodes);
+    var by_format: FormatCodes = .initFill(.initFill(null));
+    for (dxgi_declarations) |layout| {
+        const transfer_codes = by_format.getPtr(layout.format);
+        std.debug.assert(transfer_codes.get(layout.transfer) == null);
+        transfer_codes.set(layout.transfer, layout.code);
+    }
+    break :blk by_format;
 };
 
 pub fn decodeDxgi(code: u32) ?DxgiLayout {
@@ -121,7 +134,12 @@ test "DDS DXGI declarations match independent format and transfer codes" {
         const decoded = decodeDxgi(entry.code).?;
         try std.testing.expectEqual(entry.format, decoded.format);
         try std.testing.expectEqual(entry.transfer, decoded.transfer);
+        try std.testing.expectEqual(entry.code, encodeDxgi(entry.format, entry.transfer).?);
     }
+}
+
+pub fn encodeDxgi(format: Format, transfer: TextureInfo.Transfer) ?u32 {
+    return dxgi_by_format.get(format).get(transfer);
 }
 
 pub fn compatibleTypeless(code: u32, format: Format) bool {
@@ -282,9 +300,49 @@ inline fn matchLegacyMasks(comptime flags: u32, pixel: PixelFormatFields) ?Forma
     return null;
 }
 
-test "DDS legacy masks select the declared storage formats" {
-    for (mask_layouts) |entry|
-        try std.testing.expectEqual(entry.format, try decodeLegacyMasks(entry.pixel_fields));
+const LegacyEncodings = struct {
+    unknown_alpha: ?*const PixelFormatFields = null,
+    premultiplied_alpha: ?*const PixelFormatFields = null,
+};
+
+// Point to immutable declarations so sizing and writing can share the same wire fields.
+const legacy_encodings = encodings: {
+    var result: std.enums.EnumArray(Format, LegacyEncodings) = .initFill(.{});
+    for (four_cc_layouts) |entry| {
+        const encodings = result.getPtr(entry.layout.format);
+        const selected = switch (entry.layout.alpha_mode) {
+            .unknown => &encodings.unknown_alpha,
+            .premultiplied => &encodings.premultiplied_alpha,
+            else => unreachable,
+        };
+        if (selected.* == null) {
+            selected.* = &PixelFormatFields{
+                .flags = PixelFormatFields.four_cc_flag,
+                .four_cc = entry.code,
+            };
+        }
+    }
+    for (&mask_layouts) |*entry| {
+        const encodings = result.getPtr(entry.format);
+        if (encodings.unknown_alpha == null) encodings.unknown_alpha = &entry.pixel_fields;
+    }
+    break :encodings result;
+};
+
+pub fn legacyPixelFields(format: Format, alpha: TextureInfo.AlphaMode) ?*const PixelFormatFields {
+    const encodings = legacy_encodings.get(format);
+    return switch (alpha) {
+        .unknown => encodings.unknown_alpha,
+        .premultiplied => encodings.premultiplied_alpha,
+        else => null,
+    };
+}
+
+test "DDS legacy mask declarations round trip through their storage flags" {
+    for (mask_layouts) |entry| {
+        const pixel = legacyPixelFields(entry.format, .unknown).?;
+        try std.testing.expectEqual(entry.format, try decodeLegacyMasks(pixel.*));
+    }
 }
 
 test "DDS alpha-only masks ignore unrelated flags and require the alpha-only layout bits" {
@@ -299,4 +357,12 @@ test "DDS alpha-only masks ignore unrelated flags and require the alpha-only lay
     try std.testing.expectError(error.UnsupportedFormat, decodeLegacyMasks(conflicting));
     conflicting.flags = pixel.flags | 0x1;
     try std.testing.expectError(error.UnsupportedFormat, decodeLegacyMasks(conflicting));
+}
+
+test "DDS legacy FourCC writer selects the first alias for a layout" {
+    try std.testing.expectEqual(fourCc("BC4U"), legacyPixelFields(.bc4, .unknown).?.four_cc);
+    try std.testing.expectEqual(fourCc("ATI2"), legacyPixelFields(.bc5, .unknown).?.four_cc);
+    try std.testing.expectEqual(fourCc("DXT2"), legacyPixelFields(.bc2, .premultiplied).?.four_cc);
+    try std.testing.expectEqual(fourCc("DXT4"), legacyPixelFields(.bc3, .premultiplied).?.four_cc);
+    try std.testing.expectEqual(null, legacyPixelFields(.bc1, .premultiplied));
 }

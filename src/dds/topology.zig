@@ -6,10 +6,19 @@ const TextureInfo = dds.TextureInfo;
 
 pub const maximum_mip_count = @bitSizeOf(u32);
 
+/// Checks caller-supplied dimensions and mip levels before measuring their storage.
+pub fn checkOutputShape(texture: TextureInfo, limits: dds.Limits) dds.Error!void {
+    if (texture.mip_count == 0) return error.InvalidDds;
+    if (texture.dimension == .one and texture.height != 1) return error.InvalidDds;
+    if (texture.dimension != .three and texture.depth != 1) return error.InvalidDds;
+    _ = try checkShape(texture, limits);
+}
+
 /// Checks geometry and caller bounds and returns the number of stored chains per array element. The
 /// header reader normalizes unused dimensions to one and supplies a positive mip count.
 pub fn checkShape(texture: TextureInfo, limits: dds.Limits) dds.Error!u3 {
     if (texture.width == 0 or texture.array_count == 0) return error.InvalidDds;
+    // Decoding normalizes unused dimensions. Writing checks that they are one before sizing.
     var chains_per_element: u3 = 1;
     const largest = if (texture.face_mask != 0) cube: {
         if (texture.dimension != .two or texture.width != texture.height) return error.InvalidDds;
@@ -44,6 +53,15 @@ pub fn storedFaceIndex(faces: u6, face: TextureInfo.Face) ?usize {
     const bit = face.bit();
     if (faces & bit == 0) return null;
     return @popCount(faces & (bit - 1));
+}
+
+/// Counts one stored chain per non-cube element or per present face of each cube.
+pub fn chainCount(texture: TextureInfo) error{SizeOverflow}!usize {
+    return std.math.mul(
+        usize,
+        texture.array_count,
+        chainsPerElement(texture.face_mask),
+    ) catch error.SizeOverflow;
 }
 
 /// Removes the next present face in file order. An ordinary texture has no face.

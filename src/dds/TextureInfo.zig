@@ -1,4 +1,5 @@
-//! DDS texture geometry and stored sample declarations from a validated header.
+//! DDS texture geometry and stored sample declarations. Layout supplies the values read from a
+//! file. For writing, supply positive base extents and use one for each unused spatial axis.
 
 const dds = @import("../dds.zig");
 
@@ -15,7 +16,7 @@ array_count: u32 = 1,
 /// Bits in Face order. Zero denotes a texture without cube faces. Nonzero requires a square 2D
 /// texture. DX10 cubes use all six bits, and legacy cubes may omit faces.
 face_mask: u6 = 0,
-/// Number of stored mips including the base, through at most 1×1×1.
+/// Number of stored mips including the base. Count at least one and stop at or before 1×1×1.
 mip_count: u32 = 1,
 /// Concrete storage layout for each texel or compressed block.
 format: dds.Format,
@@ -54,7 +55,7 @@ pub const Transfer = enum {
 };
 
 /// Alpha interpretation from a DX10 header or the implied premultiplication of DXT2 and DXT4.
-/// Reading preserves the stored samples for every mode.
+/// Reading and writing preserve the stored samples for every mode.
 pub const AlphaMode = enum(u3) {
     /// The file leaves alpha interpretation to the caller.
     unknown = 0,

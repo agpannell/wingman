@@ -141,6 +141,43 @@ pub const FileFootprint = struct {
     }
 };
 
+/// Requires positive admitted extents and mip count, a concrete format, and a positive power-of-two
+/// alignment in bytes. Compressed rows use one. Optional geometry storage holds at least one slot
+/// per mip.
+pub fn measureChain(texture: TextureInfo, alignment: u32, mips: ?[]Mip) dds.Error!Chain {
+    const rows: RowLayout = .init(texture.format, alignment);
+    if (mips == null) return measureStoredChain(texture, rows, std.math.maxInt(u32));
+    return measureMips(texture, rows, mips);
+}
+
+/// Measures the chain and retains its base mip for a caller that needs its geometry.
+pub inline fn measureChainAndBase(
+    texture: TextureInfo,
+    rows: RowLayout,
+    limits: dds.Limits,
+    base: *Mip,
+) dds.Error!Chain {
+    if (texture.mip_count == 1) {
+        const bounded_mip = canMeasureBoundedMip(texture, limits);
+        base.* = if (bounded_mip) measureBoundedMip(
+            texture,
+            rows,
+        ) else try rows.measure(.base(texture));
+        return .{ .byte_count = base.mip_bytes, .slice_count = texture.depth };
+    }
+    const bounded_extent = limits.maximum_extent <= bounded_tight_extent;
+    const bounded_tight = @bitSizeOf(usize) >= 64 and bounded_extent and rows.alignment_mask == 0;
+    if (bounded_tight and texture.mip_count <= 3) {
+        var measured: ShortChain = undefined;
+        const chain = measureShortTightChain(.base(texture), texture.mip_count, rows, &measured);
+        base.* = measured.first;
+        return chain;
+    }
+    const chain = try measureStoredChain(texture, rows, limits.maximum_extent);
+    base.* = try rows.measure(.base(texture));
+    return chain;
+}
+
 pub inline fn canMeasureBoundedMip(texture: TextureInfo, limits: dds.Limits) bool {
     const wide_platform = @bitSizeOf(usize) >= 64;
     const within_single_mip_bound = limits.maximum_extent <= std.math.maxInt(u16);

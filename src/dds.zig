@@ -1,13 +1,16 @@
-//! Inspect DirectDraw Surface (DDS) texture containers. DDS stores texels (texture samples) or
-//! compressed blocks for textures, arrays, cube maps and volumes. Mips are smaller resolutions of
-//! the same texture. A depth plane is one 2D layer of samples within a volume mip.
+//! Inspect and write DirectDraw Surface (DDS) texture containers. DDS stores texels (texture
+//! samples) or compressed blocks for textures, arrays, cube maps and volumes. Mips are smaller
+//! resolutions of the same texture. A depth plane is one 2D layer of samples within a volume mip.
 //!
 //! [Container.open](#wingman.dds.Container.open) validates and borrows a complete file.
 //! [Container.openSlice](#wingman.dds.Container.openSlice) borrows one plane after validation.
 //! [Layout.inspect](#wingman.dds.Layout.inspect) derives file ranges from the header alone.
 //! [MipTable.init](#wingman.dds.MipTable.init) prepares shared geometry for repeated lookups.
 //!
-//! Sample interpretation, block reconstruction and GPU upload belong to the caller.
+//! [TextureInput](#wingman.dds.TextureInput) copies supplied bytes to caller storage or one
+//! allocation. [TextureOutput](#wingman.dds.TextureOutput) prepares a DDS for producers that write
+//! directly into the final buffer. Both preserve the stored sample representation. Sample
+//! interpretation, block reconstruction and GPU upload belong to the caller.
 //!
 //! [DDS format guide](https://learn.microsoft.com/windows/win32/direct3ddds/dx-graphics-dds-pguide)
 
@@ -20,6 +23,8 @@ pub const Container = @import("dds/Container.zig");
 pub const Layout = @import("dds/Layout.zig");
 pub const MipTable = @import("dds/MipTable.zig");
 pub const TextureInfo = @import("dds/TextureInfo.zig");
+pub const TextureInput = @import("dds/TextureInput.zig");
+pub const TextureOutput = @import("dds/TextureOutput.zig");
 
 /// Storage of one texel or four-by-four BC block. Unpacked layouts such as `rgba8` name channels in
 /// storage order. Multi-byte components and packed texel words use little-endian byte order.
@@ -172,7 +177,10 @@ pub const Format = enum {
 /// Malformed framing or layout, an unsupported declaration, a caller limit or size overflow.
 pub const Error = error{ InvalidDds, UnsupportedFormat, LimitExceeded, SizeOverflow };
 
-/// Bounds on stored data and its geometry.
+/// The caller buffer is too short or its file prefix overlaps the source or prepared output plan.
+pub const OutputStorageError = error{ DestinationTooSmall, OverlappingStorage };
+
+/// Bounds shared by the reader and writer. They apply to stored data and its geometry.
 pub const Limits = struct {
     /// Maximum complete file size, including header and any row padding.
     maximum_encoded_bytes: usize = 256 * 1024 * 1024,
@@ -199,6 +207,36 @@ pub const OpenOptions = struct {
     interpretation: ?Format = null,
 };
 
+/// Header, output row storage and resource bounds for serialization.
+pub const WriteOptions = struct {
+    /// Header policy. The selected header must express every supplied declaration.
+    header: HeaderPolicy = .automatic,
+    /// Row storage of the resulting file. DWORD padding requires an uncompressed legacy header.
+    row_alignment: RowAlignment = .tight,
+    /// Independent bounds on output geometry and storage, checked before copying or production.
+    limits: Limits = .{},
+
+    /// Which wire header can carry the input's shape and sample declarations.
+    pub const HeaderPolicy = enum {
+        /// Prefer a compatible legacy header. Tight RGBA10A2 and both signed and unsigned BC4/BC5
+        /// prefer DX10. DWORD rows select a compatible legacy header.
+        automatic,
+        /// Require legacy masks or FourCC. Permits partial cubes and legacy-only storage layouts.
+        legacy,
+        /// Require a concrete DXGI format. A cube must include all six faces. Supports arrays, 1D
+        /// textures and sRGB.
+        dx10,
+    };
+
+    /// Row storage in the resulting file.
+    pub const RowAlignment = enum {
+        /// Start each row immediately after the preceding row's sample bytes.
+        tight,
+        /// Align raw legacy rows to four bytes. The slice writer fills padding with zeros.
+        dword,
+    };
+};
+
 test "DDS encoded size includes complete blocks and checks the full extent range" {
     try std.testing.expectEqual(16, try Format.bc1.sliceByteCount(5, 3));
     try std.testing.expectEqual(64, try Format.bc7.sliceByteCount(7, 5));
@@ -218,6 +256,8 @@ test {
     _ = Layout;
     _ = MipTable;
     _ = TextureInfo;
+    _ = TextureInput;
+    _ = TextureOutput;
     _ = pixel_format;
     _ = mip_chain_size;
 }

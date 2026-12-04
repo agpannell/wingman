@@ -146,8 +146,8 @@ pub fn build(b: *std.Build) void {
         .{
             .step = "dds-example",
             .source = "examples/dds.zig",
-            .executable = "dds-inspect",
-            .description = "Inspect the mip levels of a DDS texture in memory",
+            .executable = "dds-roundtrip",
+            .description = "Serialize and inspect a DDS texture in memory",
         },
         .{
             .step = "etc-example",
