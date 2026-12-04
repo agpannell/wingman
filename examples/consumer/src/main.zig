@@ -23,6 +23,7 @@ const radiance = wingman.radiance;
 const exif = wingman.exif;
 const icc = wingman.icc;
 const ktx2 = wingman.ktx2;
+const dds = wingman.dds;
 const KhronosDataFormatDescriptor = wingman.KhronosDataFormatDescriptor;
 const etc = wingman.etc;
 const dfont = wingman.dfont;
@@ -31,6 +32,57 @@ const bvh = wingman.bvh;
 const acclaim = wingman.acclaim;
 const RigidTransform = wingman.RigidTransform;
 const ImageRegion = wingman.ImageRegion;
+
+test "DDS package locates a tail mip in the second element of a 1D array" {
+    // Authored DX10 header for two two-texel chains, each with a one-texel tail.
+    var file: [148 + 6 * 4]u8 = @splat(0);
+    file[0..4].* = "DDS ".*;
+    file[4] = 124;
+    file[8..12].* = .{ 0x0f, 0x10, 0x02, 0 };
+    file[12] = 1;
+    file[16] = 2;
+    file[20] = 8;
+    file[28] = 2;
+    file[76] = 32;
+    file[80] = 4;
+    file[84..88].* = "DX10".*;
+    file[108..112].* = .{ 0x08, 0x10, 0x40, 0 };
+    file[128] = 29; // R8G8B8A8_UNORM_SRGB
+    file[132] = 2; // Texture1D
+    file[140] = 2; // Array elements
+    file[144] = 1; // Straight alpha
+    file[148..].* = .{
+        13,  120, 162, 176, 21,  128, 170, 176, 29, 136, 178, 176, 37, 144, 186, 176, 45, 152, 194,
+        176, 53,  160, 202, 176,
+    };
+
+    const header_size = try dds.Layout.headerSize(file[0..128]);
+    const layout = try dds.Layout.inspect(file[0..header_size], file.len, .{});
+    const selection: dds.Layout.SliceSelection = .{ .layer = 1, .mip = 1 };
+    const span = layout.slice(selection) orelse return error.MissingSlice;
+    try std.testing.expectEqual(168, span.offset);
+    try std.testing.expectEqual(4, span.byte_count);
+    try std.testing.expectEqual(.srgb, layout.texture.transfer);
+    try std.testing.expectEqual(.straight, layout.texture.alpha_mode);
+    const table = dds.MipTable.init(layout);
+    try std.testing.expectEqual(layout, table.layout());
+    try std.testing.expectEqual(span, table.slice(selection).?);
+    const second_chain = table.chain(1, null) orelse return error.MissingChain;
+    try std.testing.expectEqual(span, second_chain.mip(1).?);
+    try std.testing.expectEqual(span, second_chain.slice(1, 0).?);
+    const container = try dds.Container.open(&file, .{});
+    const plane = container.slice(selection) orelse return error.MissingSlice;
+    try std.testing.expectEqual(span, plane.span);
+    try std.testing.expectEqualSlices(u8, &.{ 53, 160, 202, 176 }, plane.data);
+    const borrowed = try dds.Container.openSlice(
+        &file,
+        selection,
+        .{},
+    ) orelse return error.MissingSlice;
+    try std.testing.expectEqual(plane.span, borrowed.span);
+    try std.testing.expectEqual(plane.data.ptr, borrowed.data.ptr);
+    try std.testing.expectEqual(null, try dds.Container.openSlice(&file, .{ .layer = 2 }, .{}));
+}
 
 test "JPEG package selects metadata, a thumbnail and rows from an abbreviated picture" {
     const tiff = [_]u8{

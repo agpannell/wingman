@@ -144,6 +144,12 @@ pub fn build(b: *std.Build) void {
             .description = "Inspect and write supplied KTX2 texture levels",
         },
         .{
+            .step = "dds-example",
+            .source = "examples/dds.zig",
+            .executable = "dds-inspect",
+            .description = "Inspect the mip levels of a DDS texture in memory",
+        },
+        .{
             .step = "etc-example",
             .source = "examples/etc.zig",
             .executable = "etc-blocks",

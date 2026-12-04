@@ -100,8 +100,10 @@ orientation or color transforms; inspection alone does not validate a complete c
 ### Textures
 
 Use `ktx2` to inspect or write texture containers carrying supplied mip levels, metadata and
-format descriptors. Use `etc` to encode or decode individual ETC1 color and unsigned EAC
-component blocks. Applications assemble image tiles and handle GPU upload.
+format descriptors. Use `dds` to inspect DirectDraw Surface textures and borrow their stored
+mip levels, including arrays, cube maps and volumes. Use `etc` to encode or decode
+individual ETC1 color and unsigned EAC component blocks. Applications assemble image tiles and
+handle GPU upload.
 
 [`KhronosDataFormatDescriptor`](docs/ktx2.md#inspect-or-construct-a-format-descriptor) inspects and
 writes the texel-format descriptions used by KTX2.
@@ -113,6 +115,7 @@ metadata and BasisLZ queries in `Metadata` and `BasisLz`.
 | Library and guide | Purpose | Example step |
 | --- | --- | --- |
 | [`ktx2`](docs/ktx2.md) | Borrowed texture levels, metadata, descriptors and supplied-level writing | `ktx2-example` |
+| [`dds`](docs/dds.md) | DDS header ranges and borrowed mips | `dds-example` |
 | [`etc`](docs/etc.md) | ETC1 color and unsigned EAC alpha8/R11 block encoding and decoding | `etc-example` |
 
 ### Font containers

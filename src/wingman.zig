@@ -28,9 +28,10 @@
 //! SFNT table directories and TTC/OTC collection members. Table payloads remain opaque, with
 //! explicit checksums; glyph interpretation, shaping and rendering stay with callers.
 //!
-//! KhronosDataFormatDescriptor inspects and writes independent texel-format descriptors. ktx2
-//! inspects and writes texture containers with caller-supplied encoded mip levels. etc encodes and
-//! decodes ETC1 color and unsigned EAC component blocks.
+//! dds inspects DDS texture containers and borrows stored mips. ktx2 inspects and writes KTX2
+//! containers with caller-supplied texture data. KhronosDataFormatDescriptor inspects and writes
+//! independent texel-format descriptors. etc encodes and decodes ETC1 color and unsigned EAC
+//! component blocks.
 //!
 //! bvh owns a skeleton and its recorded frames; acclaim shares a reusable ASF skeleton among AMC
 //! clips and prepared pose evaluators. A skeleton supplies geometry/channel meanings, a frame holds
@@ -70,6 +71,7 @@ pub const icc = @import("icc.zig");
 
 pub const KhronosDataFormatDescriptor = @import("common/KhronosDataFormatDescriptor.zig");
 pub const ktx2 = @import("ktx2.zig");
+pub const dds = @import("dds.zig");
 pub const etc = @import("etc.zig");
 
 pub const dfont = @import("dfont.zig");
@@ -106,6 +108,7 @@ test {
 
     _ = KhronosDataFormatDescriptor;
     _ = ktx2;
+    _ = dds;
     _ = etc;
 
     _ = dfont;
