@@ -1,6 +1,6 @@
-//! Styles the generated API reference's source pane so long lines scroll within the code column.
-//! Read the compiler's index.html from stdin and write the styled HTML to stdout. The docs build
-//! installs all other reference assets directly from the compiler output.
+//! Styles code in the generated API reference for desktop and narrow viewports. Read the compiler's
+//! index.html from stdin and write the styled HTML to stdout. The docs build installs all other
+//! reference assets directly from the compiler output.
 
 const std = @import("std");
 
@@ -15,7 +15,16 @@ pub fn main(init: std.process.Init) !void {
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
     try output.interface.writeAll(html[0..head_end]);
     try output.interface.writeAll(
-        "<style>.source-code { grid-template-columns: auto minmax(0, 1fr); }</style>\n",
+        \\<style>
+        \\.source-code { grid-template-columns: auto minmax(0, 1fr); }
+        \\@media (max-width: 640px) {
+        \\  :is(#fnProto, #tldDocs, #sectDocTests) pre {
+        \\    white-space: pre-wrap;
+        \\    overflow-wrap: anywhere;
+        \\  }
+        \\}
+        \\</style>
+        \\
     );
     try output.interface.writeAll(html[head_end..]);
     try output.interface.flush();
