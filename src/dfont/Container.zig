@@ -1,9 +1,9 @@
-//! A borrowed Macintosh data-fork resource container. Opening admits resource framing, names and
-//! each SFNT directory extent. Selecting a face borrows its exact payload; the SFNT facade then
-//! admits that font's table ranges separately.
+//! A view of the resource map and data in one DFONT file. Use [open](#wingman.dfont.Container.open)
+//! to check the map and count the fonts. [faceBytes](#wingman.dfont.Container.faceBytes) borrows
+//! one font from the original file.
 //!
-//! Keep complete immutable source alive through the last container or selected-payload borrow. A
-//! selected slice can outlive this descriptor. Construct with open and preserve admitted fields.
+//! Leave the fields unchanged. A selected font can outlive this view as long as the complete file
+//! stays alive and unchanged.
 
 const std = @import("std");
 const binary = @import("../common/font_binary.zig");
@@ -16,7 +16,7 @@ const Container = @This();
 source: []const u8,
 /// Resource-data region, including each payload's four-byte length prefix.
 resource_data: []const u8,
-/// Twelve-byte SFNT reference records in encoded face order, including compressed resources.
+/// Twelve bytes per `sfnt` reference in face order. Compressed resources also occupy a slot.
 font_references: []const u8,
 
 /// Malformed resource framing or a container without SFNT resources.
@@ -25,9 +25,10 @@ pub const OpenError = binary.Error || error{UnsupportedFormat};
 /// Invalid resource bytes, an unavailable face index, or an unsupported compressed resource.
 pub const FaceError = OpenError || error{InvalidFace};
 
-/// Admits the data-fork resource map and each uncompressed SFNT directory extent. Other resource
-/// payloads and font table contents remain uninterpreted. Redundant zero or copied map headers are
-/// accepted. No SFNT resources returns UnsupportedFormat; failures leave source unchanged.
+/// Checks the data and map ranges, type and reference lists, and each font resource name and
+/// payload range. For uncompressed fonts, the directory records must fit. The SFNT reader checks
+/// each table range later, so a bad table in one face need not prevent reading another. Returns
+/// UnsupportedFormat if there are no `sfnt` references.
 pub fn open(bytes: []const u8) OpenError!Container {
     const regions = try readRegions(bytes);
     const data = regions.data;
@@ -103,9 +104,9 @@ test open {
     try std.testing.expectEqual(.truetype, directory.flavor);
 }
 
-/// Checks fixed resource framing and disjoint data/map ranges without visiting resources. Success
-/// is only a preflight; `open` admits the type/reference lists. The leading word is a resource-data
-/// offset, so this check does not identify a format.
+/// Checks the fixed header, the separate data and map ranges and the header copy in the map. A true
+/// result leaves the resource lists unchecked. The first word is a data offset that can coincide
+/// with a font signature, so use the file context to choose a reader.
 pub fn hasHeader(bytes: []const u8) bool {
     _ = readRegions(bytes) catch return false;
     return true;
@@ -118,16 +119,17 @@ test "DFONT header preflight leaves reference admission to open" {
     try std.testing.expectError(error.InvalidFont, Container.open(&bytes));
 }
 
-/// Number of SFNT references in resource-list order, including compressed resources. Always
-/// nonzero; a compressed reference counts here even though `faceBytes` cannot select its payload.
+/// Number of `sfnt` references, always at least one after open. A compressed face keeps its index
+/// even though faceBytes cannot read it.
 pub fn faceCount(self: Container) u32 {
     return @intCast(self.font_references.len / 12);
 }
 
-/// Borrows one complete SFNT payload, preserving resource-relative table offsets. An index outside
-/// faceCount returns InvalidFace; a compressed resource returns UnsupportedFormat. This checks no
-/// table contents and changes neither the container nor its other faces. The returned slice borrows
-/// only the source bytes and can outlive the Container value.
+/// Borrows one font, excluding its length prefix. The zero-based index follows the reference list,
+/// independently of resource IDs. An out-of-range index gives InvalidFace. A compressed resource
+/// gives UnsupportedFormat. Pass the result to [Directory.open](#wingman.sfnt.Directory.open) to
+/// check the selected font and locate its tables. The first byte of this slice is the starting
+/// point for every table offset in the font.
 pub fn faceBytes(self: Container, face_index: u32) FaceError![]const u8 {
     if (face_index >= self.faceCount()) return error.InvalidFace;
     const reference = self.font_references[@as(usize, face_index) * 12 ..][0..12];

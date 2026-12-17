@@ -1,140 +1,360 @@
 # SFNT font tables and collections
 
-SFNT is the table directory around TrueType and OpenType fonts. Each four-byte tag names an
-opaque byte range, such as a character map, metrics or glyph outlines. TTC/OTC collections place
-several directories in one file and can share their table storage.
+A font stores different kinds of information in separate
+**tables**. For example, `cmap` maps character codes to glyphs
+(the shapes used to draw text), and `name` holds names such as
+the font family. A **directory** lists each table's four-byte
+name, or **tag**, along with its location, length and checksum.
 
-Use `wingman.sfnt` to inspect these containers before handing a table to a format-specific reader.
-It opens borrowed directories and collections, enumerates records, finds unique tags and computes
-explicit checksums without allocating. It does not decode glyphs, shape text, render a font or
-establish complete OpenType conformance.
+SFNT is the directory format used by TrueType and OpenType fonts.
+`wingman.sfnt` locates the bytes of each table. You can then
+pass those bytes to a reader that understands that table.
 
-Use [Zig 0.17.0 and the package setup](../README.md#use-it-in-a-project). Run
-`zig build sfnt-example` for the complete [authored collection example](../examples/sfnt.zig).
-The example checks two different directory flavors sharing one table at an absolute offset.
+| What you have | Where to start |
+| --- | --- |
+| One standalone font | [`Directory.open`](#open-and-inspect-a-directory) on the file |
+| A Macintosh DFONT file | [Select a resource](dfont.md) and pass its bytes to `Directory.open` |
+| Several fonts in a TTC or OTC file | [`Collection.open`](#select-a-collection-face) on the file, then `face` |
+| A known directory position in a collection | `Collection.open` on the file, then `faceAtOffset` |
+
+Use the [Zig 0.17.0 package setup](../README.md#use-it-in-a-project).
+The examples build small directories with invented table data.
+They demonstrate file layout without requiring installed fonts.
 
 ## Open and inspect a directory
 
+Start with the complete font bytes. `Directory.open` checks the
+signature, the directory records and every table range. Ask
+`directory.find` for a tag if you want exactly one matching
+table. Ask `directory.table` for a zero-based record number to
+see the tables in file order.
+
+The example puts a table called `DATA` immediately after the
+directory. The header occupies twelve bytes and one record adds
+sixteen, so the table begins at byte 28.
+
 ```zig
+const std = @import("std");
 const Directory = @import("wingman").sfnt.Directory;
 
-pub const SelectionError = Directory.OpenError || Directory.LookupError;
+const SelectionError = Directory.OpenError || Directory.LookupError;
 
-pub fn selectedTable(bytes: []const u8, tag: Directory.Tag) SelectionError!?Directory.Table {
+fn selectedTable(bytes: []const u8, tag: Directory.Tag) SelectionError!?Directory.Table {
     const directory = try Directory.open(bytes);
     return directory.find(tag);
 }
-```
 
-`Directory.open(bytes)` reads a standalone directory at byte zero. `Directory.openAt(bytes, offset)`
-opens one at an absolute position in the complete source. Both check the whole record array and
-every table's range before returning. Empty directories and zero-length tables at the source end
-are admitted for raw inspection. No table bytes are swept or interpreted while opening.
+test "find a table and keep its bytes after the helper returns" {
+    var bytes: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], 0x00010000, .big);
+    std.mem.writeInt(u16, bytes[4..6], 1, .big);
+    @memcpy(bytes[12..16], "DATA");
+    std.mem.writeInt(u32, bytes[16..20], 0x01020304, .big);
+    std.mem.writeInt(u32, bytes[20..24], 28, .big);
+    std.mem.writeInt(u32, bytes[24..28], 4, .big);
+    @memcpy(bytes[28..32], &[_]u8{ 1, 2, 3, 4 });
 
-A directory's `Directory.Flavor` recognizes `truetype`, `apple_truetype`, `opentype_cff` and
-`apple_type1` signatures. The signature identifies a declared container technology; it does not establish that the expected
-outlines exist or can be decoded. Unsupported signatures return `UnsupportedFormat`.
-
-`Directory.Tag` is an exact four-byte array with significant case and spaces; `"CFF "` differs from
-`"CFF2"`. Raw inspection also preserves nonprintable tags. `directory.table(index)` returns a copied record
-with a borrowed payload, or `null` out of range. Indexed enumeration preserves encoded order and
-all duplicates. Maximum-size indices are refused before record arithmetic.
-
-`directory.find(tag)` returns the unique matching table, `null` when absent or `AmbiguousTag` when
-more than one record matches. Identical shared payloads do not remove that ambiguity. Opening
-observes the actual record order: nondecreasing tags use lower-bound binary search, while unordered
-records use a linear scan. Encoded search accelerator fields are ignored.
-
-## Select a collection face
-
-```zig
-const sfnt = @import("wingman").sfnt;
-
-pub fn collectionFace(bytes: []const u8, index: u32) sfnt.Collection.FaceError!sfnt.Directory {
-    const collection = try sfnt.Collection.open(bytes);
-    return collection.face(index);
+    const table = (try selectedTable(&bytes, "DATA".*)) orelse return error.MissingTable;
+    try std.testing.expectEqual(28, table.offset);
+    try std.testing.expect(table.data.ptr == bytes[28..].ptr);
+    try std.testing.expect(table.checksumMatches());
+    try std.testing.expectEqual(null, try selectedTable(&bytes, "name".*));
 }
 ```
 
-`Collection.open` admits version-one or version-two framing, a nonzero face count, the complete
-offset array and every member directory's extent. Version two always has a twelve-byte DSIG
-descriptor after its offset array. All three descriptor fields must be zero when no signature is
-present; otherwise `collection.signature` borrows its checked byte range. No cryptographic
-signature is authenticated.
+`Directory.Tag` is a `[4]u8`. The Zig expression `"DATA".*` gives
+the four bytes by value. Case and spaces matter. For example,
+`"CFF "` ends in a space and differs from `"CFF2"`. You can also
+inspect tags containing nonprintable bytes.
 
-Opening the collection does not select every member or validate its payload ranges. A structurally
-present member may have an unsupported flavor or a malformed table payload. `collection.face(index)`
-checks the selected directory and its tables, returning `InvalidFace` outside the recorded count.
-Failure on one member leaves the collection available for selecting another.
+`Directory.Table` copies the `tag`, the declared `checksum` and
+the byte `offset`. Its `data` slice borrows exactly the table
+bytes, excluding any padding after the table. Use `data.len`
+for the size. The directory in the helper can go out of scope
+because the caller still owns `bytes`.
 
-**Table offsets remain absolute in the complete collection.** Keep the whole collection as the
-source when opening a directory at a nonzero position. In the example, both directories point to
-byte 96 of the complete collection. Passing only a suffix beginning at a directory would change
-the meaning of its encoded offsets. Different face records may name the
-same directory, and different tables may borrow the same bytes. Pass each selected `Table.data` to
-its table reader; a collection member is not a separate self-contained font slice.
+### Read the directory fields
+
+| Field | Meaning |
+| --- | --- |
+| `source` | All bytes used as the starting point for table offsets |
+| `offset` | Position of the directory itself in `source` |
+| `flavor` | The font technology declared by the first four bytes of the directory |
+| `table_count` | Number of records, including repeated tags |
+| `table_records` | The borrowed sixteen-byte records in file order |
+| `tags_ordered` | Whether each tag is greater than or equal to the previous one |
+
+`Directory.Flavor` recognizes `.truetype` (0x00010000),
+`.apple_truetype` (`true`), `.opentype_cff` (`OTTO`) and
+`.apple_type1` (`typ1`). A recognized signature alone says
+nothing about which glyph outlines are actually present.
+
+## Handle a missing or repeated tag
+
+`find` returns `null` for a missing tag. Two matches give
+`AmbiguousTag` even if both point to the same bytes. Use
+`table(index)` to examine each record in that case. It returns
+`null` after the last record.
+
+```zig
+const std = @import("std");
+const Directory = @import("wingman").sfnt.Directory;
+
+test "enumerate duplicate records that share one byte" {
+    var bytes: [45]u8 = @splat(0);
+    @memcpy(bytes[0..4], "OTTO");
+    std.mem.writeInt(u16, bytes[4..6], 2, .big);
+    for ([_]usize{ 12, 28 }) |start| {
+        const record = bytes[start..][0..16];
+        @memcpy(record[0..4], "DATA");
+        std.mem.writeInt(u32, record[8..12], 44, .big);
+        std.mem.writeInt(u32, record[12..16], 1, .big);
+    }
+    bytes[44] = 7;
+
+    const directory = try Directory.open(&bytes);
+    try std.testing.expectError(error.AmbiguousTag, directory.find("DATA".*));
+    for (0..directory.table_count) |index| {
+        const entry = directory.table(index) orelse return error.MissingTable;
+        try std.testing.expectEqualSlices(u8, "DATA", &entry.tag);
+        try std.testing.expectEqualSlices(u8, &.{7}, entry.data);
+    }
+    try std.testing.expectEqual(null, directory.table(directory.table_count));
+}
+```
+
+Opening checks the actual order of the records and ignores the
+file's search hints. With ordered tags, `find` uses binary search
+to narrow the range of possible matches. With unordered tags it
+scans the records. Indexing a record takes constant time.
+
+## Select a collection face
+
+A TrueType collection (TTC) or OpenType collection (OTC) stores
+several fonts in one file. Each **face** is an entry pointing to
+a directory. Faces can use the same table bytes or even point
+to the same directory.
+
+Pass the entire file to `Collection.open` once. There are two ways
+to select a face. Both keep table offsets relative to the beginning
+of the complete file.
+
+- Use `collection.face(index)` to select by position in the face
+  list. Index 0 gives the first face. This is the fastest way to
+  visit each face in order.
+- Use `collection.faceAtOffset(offset)` if you already have the byte
+  position of a directory in this file. It searches the list for
+  that position. If no face starts there, you get `InvalidFace`
+  even if the position falls inside the file.
+
+This version-two collection has two directories at bytes 32 and
+60. Both records say 96. Both refer to the same five bytes at
+position 96 in the file.
+
+```zig
+const std = @import("std");
+const sfnt = @import("wingman").sfnt;
+
+test "two faces share one table in the collection" {
+    const bytes = sampleCollection();
+    const collection = try sfnt.Collection.open(&bytes);
+    const first = try collection.face(0);
+    const second = try collection.face(1);
+    const at_offset = try collection.faceAtOffset(60);
+    try std.testing.expectEqual(32, first.offset);
+    try std.testing.expectEqual(at_offset.offset, second.offset);
+
+    const a = first.table(0).?;
+    const b = second.table(0).?;
+    try std.testing.expectEqual(96, a.offset);
+    try std.testing.expectEqual(96, b.offset);
+    try std.testing.expect(a.data.ptr == bytes[96..].ptr);
+    try std.testing.expect(a.data.ptr == b.data.ptr);
+    try std.testing.expectError(error.InvalidFace, collection.face(2));
+    // Byte 96 starts a table. Neither directory starts there.
+    try std.testing.expectError(error.InvalidFace, collection.faceAtOffset(96));
+
+    // The second directory fits in this slice, but its shared table does not.
+    try std.testing.expectError(error.InvalidFont, sfnt.Directory.open(bytes[60..]));
+}
+
+test "keep a table after reusing the collection buffer" {
+    var bytes = sampleCollection();
+    const collection = try sfnt.Collection.open(&bytes);
+    const directory = try collection.face(1);
+    const table = (try directory.find("DATA".*)) orelse return error.MissingTable;
+    if (!table.checksumMatches()) return error.BadChecksum;
+
+    const allocator = std.testing.allocator;
+    const saved = try allocator.dupe(u8, table.data);
+    defer allocator.free(saved);
+    @memset(&bytes, 0);
+
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, saved);
+}
+
+test "a bad table in the second face leaves the first face available" {
+    var bytes = sampleCollection();
+    std.mem.writeInt(u32, bytes[80..84], 104, .big);
+    const collection = try sfnt.Collection.open(&bytes);
+    try std.testing.expectEqual(2, collection.face_count);
+    try std.testing.expectEqual(null, collection.signature);
+    try std.testing.expectError(error.InvalidFont, collection.face(1));
+    const first = try collection.face(0);
+    try std.testing.expect(first.table(0).?.checksumMatches());
+}
+
+fn sampleCollection() [104]u8 {
+    var bytes: [104]u8 = @splat(0);
+    @memcpy(bytes[0..4], "ttcf");
+    std.mem.writeInt(u32, bytes[4..8], 0x00020000, .big);
+    std.mem.writeInt(u32, bytes[8..12], 2, .big);
+    std.mem.writeInt(u32, bytes[12..16], 32, .big);
+    std.mem.writeInt(u32, bytes[16..20], 60, .big);
+    for ([_]usize{ 32, 60 }, [_]u32{ 0x00010000, 0x4f54544f }) |directory_offset, signature| {
+        std.mem.writeInt(u32, bytes[directory_offset..][0..4], signature, .big);
+        std.mem.writeInt(u16, bytes[directory_offset + 4 ..][0..2], 1, .big);
+        @memcpy(bytes[directory_offset + 12 ..][0..4], "DATA");
+        std.mem.writeInt(u32, bytes[directory_offset + 16 ..][0..4], 0x06020304, .big);
+        std.mem.writeInt(u32, bytes[directory_offset + 20 ..][0..4], 96, .big);
+        std.mem.writeInt(u32, bytes[directory_offset + 24 ..][0..4], 5, .big);
+    }
+    @memcpy(bytes[96..101], &[_]u8{ 1, 2, 3, 4, 5 });
+    return bytes;
+}
+```
+
+### Where does the table start?
+
+An offset tells you how far to count from a starting point. In both
+examples, `table.offset` counts from the start of `directory.source`.
+The file format tells you which bytes to use as that source.
+
+| Example | First byte of `directory.source` in the file | `directory.offset` | `table.offset` | First table byte in the file |
+| --- | ---: | ---: | ---: | ---: |
+| [DFONT resource](dfont.md#where-does-the-table-start) | 20 | 0 | 28 | 20 + 28 = 48 |
+| First collection face | 0 | 32 | 96 | 0 + 96 = 96 |
+| Second collection face | 0 | 60 | 96 | 0 + 96 = 96 |
+
+The collection is 104 bytes long. Starting a slice at byte 60 leaves
+44 bytes. The directory fits, but its table at offset 96 is out of
+reach. Pass the whole collection to `Collection.open`. Once you have
+the table, `table.data` already selects the right bytes.
+
+If you need the bytes beyond the lifetime of the file buffer, copy
+`table.data` before reusing the buffer. The second test keeps just
+five bytes. Copying the `Table` record alone would leave its data
+slice pointing into the original collection.
+
+### What does opening a collection check?
+
+`Collection.open` checks the `ttcf` signature, `version`, a
+positive `face_count` and the complete `face_offsets` array.
+That array borrows four bytes per entry from `source`, the
+complete collection. Each entry gives a directory position
+in big-endian order. Repeated positions count separately.
+
+Every directory header and record array must fit. The reader
+checks the flavor and table ranges only when you select a face.
+A bad table range in one face still lets you read the other face.
+
+`Collection.Version` determines what follows the offset array.
+
+- `.v1` has no digital signature descriptor. `signature` is `null`.
+- `.v2` includes twelve bytes describing a possible digital
+  signature. Three zero fields mean no signature. Otherwise,
+  Wingman checks the `DSIG` tag, a positive length and the byte
+  range. `signature` borrows those bytes. The reader does not
+  authenticate the signature.
+
+Run `zig build sfnt-example` from the checkout for a
+[complete collection example](../examples/sfnt.zig).
 
 ## Verify checksums explicitly
 
-`sfnt.checksum(bytes)` adds big-endian 32-bit words with unsigned wrap. A final partial word is
-virtually padded with zero bytes; the input needs neither stored padding nor pointer alignment.
-The empty checksum is zero. No source bytes are changed.
+A checksum is a number calculated from the bytes. Compare it
+with the stored number to detect accidental changes. Opening a
+directory leaves this work to you.
 
-`table.computedChecksum()` follows that rule with one exception: for the exact `"head"` tag, bytes
-8–11 of its payload are treated as zero. `table.checksumMatches()` compares this result with the
-stored directory checksum. Opening a directory does not call either method or reject a mismatch.
-Even short opaque `head` bodies are range-inspectable; that does not make them valid font headers.
+`sfnt.checksum(bytes)` adds four-byte words, reading the most
+significant byte first. It keeps the low 32 bits of the sum.
+A short final word gets zeros on the right for the calculation.
+The input may be unaligned and stays unchanged.
 
-A complete standalone font's checksum, including its stored `head.checkSumAdjustment`, has target
-`sfnt.checksum_target` (`0xb1b0afba`). This whole-file rule does not apply to TTC/OTC collections.
-Checksums detect accidental corruption; they do not authenticate a font or prove table semantics.
+```zig
+const std = @import("std");
+const sfnt = @import("wingman").sfnt;
+
+test "check a short final word and the special head adjustment" {
+    // The fifth byte contributes 0x05000000 to the sum.
+    try std.testing.expectEqual(0x06020304, sfnt.checksum(&.{ 1, 2, 3, 4, 5 }));
+    try std.testing.expectEqual(0, sfnt.checksum(&.{}));
+
+    var bytes: [40]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], 0x00010000, .big);
+    std.mem.writeInt(u16, bytes[4..6], 1, .big);
+    @memcpy(bytes[12..16], "head");
+    std.mem.writeInt(u32, bytes[20..24], 28, .big);
+    std.mem.writeInt(u32, bytes[24..28], 12, .big);
+    std.mem.writeInt(u32, bytes[36..40], 7, .big);
+
+    const directory = try sfnt.Directory.open(&bytes);
+    const head = (try directory.find("head".*)) orelse return error.MissingTable;
+    try std.testing.expectEqual(7, sfnt.checksum(head.data));
+    try std.testing.expectEqual(0, head.computedChecksum());
+    try std.testing.expect(head.checksumMatches());
+}
+```
+
+For a table, prefer `table.computedChecksum()`. In the exact
+`head` table, bytes 8 through 11 hold `checkSumAdjustment`, a
+correction for the whole file. The table calculation treats
+those bytes as zero. The short example isolates this rule.
+A usable font header would contain more fields.
+
+`table.checksumMatches()` compares the calculated value with
+`table.checksum`. For a complete standalone font, include the
+stored adjustment when comparing `sfnt.checksum(bytes)` with
+`sfnt.checksum_target` (`0xb1b0afba`). This whole-file check
+does not apply to collections. A match cannot establish who
+created the font or whether it will render correctly.
 
 ## Borrowing, failures and work
 
-Directories, collections, table payloads, record arrays and optional DSIG bytes borrow complete
-immutable source through their last use. A selected directory, table or body can outlive its parent
-descriptor; keep the complete source alive. Copying a view keeps that borrow. Tags, checksums,
-flavors, counts, offsets and versions are copied values. Construct views through their opening
-operations and preserve the admitted fields; changing source, record spans, counts or ordering
-flags can invalidate later access. There is no allocator, retained mutable cache or cleanup.
+Keep the original bytes alive and unchanged through the last
+use of a directory, collection, table or signature. Copying a
+view shares its bytes. A table can outlive the directory that
+found it. Leave the fields of opened views unchanged. No
+operation needs an allocator or cleanup.
 
-| Result | Meaning |
+| Error set | Possible failures |
 | --- | --- |
-| `InvalidFont` | A required header, array, signature descriptor or selected table range is incomplete, malformed or arithmetically unrepresentable |
-| `UnsupportedFormat` | The directory flavor or collection version/signature is outside the supported set |
-| `InvalidFace` | The requested collection index is outside the admitted count |
-| `AmbiguousTag` | Unique lookup found multiple matching records |
-| `null` | A table index or selected tag is absent |
+| `Directory.OpenError` | `InvalidFont` for malformed ranges or `UnsupportedFormat` for an unknown flavor |
+| `Directory.LookupError` | `AmbiguousTag` when a tag occurs more than once |
+| `Collection.OpenError` | `InvalidFont` for malformed framing or `UnsupportedFormat` for an unknown collection signature or version |
+| `Collection.FaceError` | Directory failures or `InvalidFace` for an unknown index or offset |
 
-Errors belong to the operation's type: `Directory.OpenError` covers opening,
-`Directory.LookupError` covers unique lookup, `Collection.OpenError` covers collection framing and
-`Collection.FaceError` includes selected-directory failures and an invalid face index. No opening
-operation can report tag ambiguity; indexed table access and checksums are infallible after admission.
-
-Opening and selection leave input unchanged and publish no view on failure. Arithmetic is checked
-before loads and slices. Count fields and admitted source extents bound traversal: a directory
-has at most 65,535 records, while a collection uses its encoded 32-bit face count. These are wire
-limits, not application resource allowances. Callers bound input storage and decide whether to
-inspect a large collection; aliases are visited individually rather than deduplicated.
-
-Directory opening is linear in its table count. Indexed access is constant-time. Unique lookup
-is logarithmic for an ordered directory and linear otherwise. Collection opening is linear in
-face count; selecting a face scans that directory's table records. Explicit checksums scan their
-supplied bytes. None of these operations allocates or copies table bodies.
+Opening a directory visits each record once, up to 65,535
+records. Opening a collection visits every entry in its 32-bit
+face count, including aliases. `face` looks up an index directly.
+`faceAtOffset` may visit every face offset. Both then check the
+selected directory's records. Only explicit checksum calls scan table
+contents. Set your own input size and work limits.
 
 ## Raw inspection and format policy
 
-The reader deliberately admits shared or overlapping payloads, unaligned table offsets, raw tags,
-unsorted records, duplicates and directories without the required tables of a complete font. It
-does not check canonical padding, glyphs, character maps, metrics, table-specific offsets or
-cross-table agreement. Signature bytes are only opaque ranges. Consumers select the policies and
-table decoders needed for their use; successful container admission alone is not a font sanitizer.
+Wingman accepts empty directories, zero-length tables at the end
+of the file, unaligned offsets, overlapping tables, duplicate
+tags and unsorted records. It checks byte ranges without requiring
+the tables a renderer would need. A missing character map, invalid
+glyph data, bad padding or inconsistent metrics can still prevent
+a font from working. Use a suitable font reader for interpreting
+tables, shaping text and rendering.
 
-The [SFNT facade](../src/sfnt.zig) presents the independent
-[Directory](../src/sfnt/Directory.zig) and [Collection](../src/sfnt/Collection.zig) types. Each owns its
-operations, related types and inline tests. Checked binary reads and encoded ranges share
-[common support](../src/common/font_binary.zig). The format references are the
-[OpenType file organization](https://learn.microsoft.com/en-us/typography/opentype/spec/otff),
+[Directory source](../src/sfnt/Directory.zig) ·
+[Collection source](../src/sfnt/Collection.zig) ·
+[Checksum source](../src/sfnt/checksums.zig)
+
+See [OpenType file organization](https://learn.microsoft.com/en-us/typography/opentype/spec/otff),
 [font-header checksum adjustment](https://learn.microsoft.com/en-us/typography/opentype/spec/head)
 and [Apple font tables](https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6.html).
-Package examples and fixed controls are authored table storage, not bundled third-party fonts.

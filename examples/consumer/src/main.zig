@@ -937,6 +937,9 @@ test "DFONT selected bytes remain resource-relative for the SFNT reader" {
     const table = (try directory.find("DATA".*)).?;
     try std.testing.expectEqual(28, table.offset);
     try std.testing.expectEqual(@intFromPtr(&bytes) + 48, @intFromPtr(table.data.ptr));
+    // The same offset from the outer file also fits, but selects unrelated bytes.
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, bytes[table.offset..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, table.data);
     try std.testing.expect(table.checksumMatches());
     try std.testing.expectError(error.InvalidFace, container.faceBytes(1));
     bytes[94] = 1; // A compressed reference remains countable but cannot be selected.
@@ -988,13 +991,14 @@ test "SFNT collection selection keeps table offsets absolute outside the package
     @memcpy(bytes[61..64], "abc");
     const collection = try sfnt.Collection.open(&bytes);
     const directory = try collection.face(0);
-    const direct = try sfnt.Directory.openAt(&bytes, 20);
+    const by_offset = try collection.faceAtOffset(20);
     const table = (try directory.find("CFF ".*)).?;
     try std.testing.expectEqual(.v1, collection.version);
     try std.testing.expectEqual(.opentype_cff, directory.flavor);
     try std.testing.expectEqual(20, directory.offset);
     try std.testing.expectEqualSlices(u8, "abc", table.data);
-    try std.testing.expectEqual(direct.table(0).?.data.ptr, table.data.ptr);
+    try std.testing.expectEqual(by_offset.table(0).?.data.ptr, table.data.ptr);
+    try std.testing.expectError(error.InvalidFace, collection.faceAtOffset(61));
     try std.testing.expectEqual(@intFromPtr(&bytes) + 61, @intFromPtr(table.data.ptr));
     try std.testing.expect(!table.checksumMatches());
     try std.testing.expectEqual(null, collection.signature);

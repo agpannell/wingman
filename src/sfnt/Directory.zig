@@ -1,10 +1,10 @@
-//! A borrowed SFNT font-table directory. Opening admits the complete record array and each opaque
-//! table range. Tags, table bodies and checksums remain available for explicit inspection; glyph
-//! interpretation and complete-font policy belong to the caller.
+//! The list of tables in one font. [open](#wingman.sfnt.Directory.open) checks the directory and
+//! the byte range of every table. Use [find](#wingman.sfnt.Directory.find) for a known tag or
+//! [table](#wingman.sfnt.Directory.table) to visit all records, including duplicates.
 //!
-//! Keep complete immutable source alive through the last directory or table borrow, including the
-//! whole collection when offsets are collection-absolute. Construct with open/openAt and preserve
-//! the admitted fields.
+//! Each table borrows its data from the original source and can outlive this directory. Leave the
+//! directory fields unchanged. Keep the source alive and unchanged while using any table. For a
+//! collection the source includes the entire file, even for a single face.
 
 const std = @import("std");
 const binary = @import("../common/font_binary.zig");
@@ -14,17 +14,17 @@ const fixtures = @import("fixtures.zig");
 
 const Directory = @This();
 
-/// Complete immutable source, shared by all payload borrows.
+/// All bytes from which table offsets are measured. For DFONT this is the selected font payload.
 source: []const u8,
 /// Absolute position of this directory within source.
 offset: usize,
-/// Recognized container signature, copied independently of source storage.
+/// Font technology declared by the signature. The corresponding outlines may be absent.
 flavor: Flavor,
-/// Number of complete range-admitted table records.
+/// Number of records, counting duplicate tags separately.
 table_count: u16,
-/// Borrowed sixteen-byte records in encoded order; preserve this admitted span.
+/// Borrowed directory entries in file order, sixteen bytes per table.
 table_records: []const u8,
-/// Whether tags are nondecreasing, selecting binary search instead of a linear scan.
+/// True when tags are in ascending order, allowing ties. This lets find use binary search.
 tags_ordered: bool,
 
 /// Truncated or malformed directory/table bounds, or an unsupported directory signature.
@@ -33,8 +33,8 @@ pub const OpenError = binary.Error || error{UnsupportedFormat};
 /// More than one directory record has the requested tag. Missing tags return null.
 pub const LookupError = error{AmbiguousTag};
 
-/// Four exact tag bytes, including significant spaces and case. Payload interpretation belongs to
-/// the table's reader; raw inspection also preserves tags outside the standard printable range.
+/// Four bytes identifying a table. Case and spaces matter. For example, `"CFF "` ends with a space.
+/// Raw tags can also contain nonprintable bytes.
 pub const Tag = [4]u8;
 
 /// Recognized directory signatures. The signature describes the container's declared outline
@@ -53,13 +53,15 @@ pub const Table = struct {
     tag: Tag,
     /// Stored checksum declaration; opening does not verify it.
     checksum: u32,
-    /// Payload position relative to the complete source, including a collection's header.
+    /// Byte position in Directory.source. Count from the selected font for DFONT or the start of
+    /// the entire file for a collection. The data slice already starts at this position.
     offset: u32,
     /// Exact table bytes borrowed from immutable source, excluding any external padding.
     data: []const u8,
 
-    /// Computes this table's padded wrapping checksum, treating head.checkSumAdjustment as zero.
-    /// Contents remain opaque; a short head payload is not admitted as a usable font header.
+    /// Sums the table bytes with [checksum](#wingman.sfnt.checksum). For the `head` table, the
+    /// calculation treats bytes 8 through 11 as zero because they hold the whole-font adjustment.
+    /// This also applies to whichever of those bytes exist in a short table.
     pub fn computedChecksum(self: Table) u32 {
         if (!std.mem.eql(u8, &self.tag, "head")) return checksums.checksum(self.data);
         // The adjustment is the four-byte checksum word at logical offset 8. Excluding it leaves
@@ -71,8 +73,8 @@ pub const Table = struct {
         return checksums.checksum(prefix) +% checksums.checksum(suffix);
     }
 
-    /// Compares the directory's declared checksum with the computed table checksum. This scans the
-    /// table's bytes and provides accidental-corruption detection, not authentication.
+    /// Scans the table and compares its computed checksum with the one stored in the directory. A
+    /// match can help detect accidental changes but cannot establish authenticity.
     pub fn checksumMatches(self: Table) bool {
         return self.checksum == self.computedChecksum();
     }
@@ -112,11 +114,16 @@ pub const Table = struct {
     }
 };
 
-/// Opens a standalone directory at byte zero, checking its signature and every table range. Empty
-/// directories are valid for raw inspection. Encoded search accelerator fields are ignored; record
-/// order is observed directly. This scans records without scanning payloads.
+/// Opens a standalone font or the payload returned by
+/// [faceBytes](#wingman.dfont.Container.faceBytes). Table offsets count from the first byte of this
+/// slice. Select collection members through [Collection.face](#wingman.sfnt.Collection.face) so
+/// shared tables retain their file offsets.
+///
+/// Checks the signature and every table range without reading the table contents or verifying
+/// checksums. An empty directory is inspectable. The reader observes record order directly and
+/// ignores the stored search hints.
 pub fn open(source: []const u8) OpenError!Directory {
-    return openAt(source, 0);
+    return directory_layout.parse(source, 0);
 }
 
 test open {
@@ -144,43 +151,8 @@ test open {
     try std.testing.expectEqual(null, try directory.find("name".*));
 }
 
-/// Opens a directory at an absolute position within complete SFNT/TTC/OTC bytes. Table offsets stay
-/// absolute in source. Caller-supplied enclosing storage defines the allowed ranges. A failure
-/// publishes no view and leaves source unchanged.
-pub fn openAt(source: []const u8, offset: usize) OpenError!Directory {
-    const records_end = try directory_layout.endOffset(source, offset);
-    const signature = try binary.read(u32, source, offset);
-    const flavor = std.enums.fromInt(Flavor, signature) orelse return error.UnsupportedFormat;
-    const table_count = try binary.read(u16, source, offset + 4);
-    const records = source[offset + directory_layout.header_size .. records_end];
-    var ordered_records = true;
-    var previous_tag: u32 = 0;
-
-    // Inspect the actual tag order because the stored search accelerators are not trusted. Admit
-    // every payload range here so indexed access can borrow it without rescanning.
-    for (0..table_count) |index| {
-        const record_start = index * directory_layout.record_size;
-        const record = records[record_start..][0..directory_layout.record_size];
-        const record_tag = std.mem.readInt(u32, record[0..4], .big);
-        if (index != 0 and record_tag < previous_tag) ordered_records = false;
-        previous_tag = record_tag;
-        const table_offset = std.mem.readInt(u32, record[8..12], .big);
-        const table_bytes = std.mem.readInt(u32, record[12..16], .big);
-        _ = try binary.slice(source, table_offset, table_bytes);
-    }
-
-    return .{
-        .source = source,
-        .offset = offset,
-        .flavor = flavor,
-        .table_count = table_count,
-        .table_records = records,
-        .tags_ordered = ordered_records,
-    };
-}
-
-/// Copies one directory record and borrows its prechecked payload. Null means index is outside
-/// table_count. Enumeration preserves file order, including repeated tags.
+/// Returns the record at a zero-based index, or null for an index at or beyond table_count. Records
+/// stay in file order, including duplicate tags. Only the table bytes are borrowed.
 pub fn table(self: Directory, index: usize) ?Table {
     if (index >= self.table_count) return null;
     const record_offset = index * directory_layout.record_size;
@@ -195,9 +167,9 @@ pub fn table(self: Directory, index: usize) ?Table {
     };
 }
 
-/// Selects the sole matching table, returning null for absence or AmbiguousTag for duplicates.
-/// Ordered directories use lower-bound binary search; unordered directories use a bounded scan. No
-/// encoded accelerator fields, allocations or mutable lookup caches are used.
+/// Returns the unique table with this tag, null for no match or AmbiguousTag for multiple matches.
+/// Use table to inspect duplicates. Ordered records allow binary search. Otherwise the reader scans
+/// the records in file order.
 pub fn find(self: Directory, tag: Tag) LookupError!?Table {
     const wanted = std.mem.readInt(u32, &tag, .big);
     if (self.tags_ordered) {
@@ -274,10 +246,6 @@ test "SFNT signature and table range admission handles every truncation and zero
     invalid = source;
     fixtures.write(u32, &invalid, 24, 0xffffffff);
     try std.testing.expectError(error.InvalidFont, Directory.open(&invalid));
-    try std.testing.expectError(
-        error.InvalidFont,
-        Directory.openAt(&source, std.math.maxInt(usize)),
-    );
 }
 
 test "SFNT lookup detects duplicate tags in ordered and unordered directories" {

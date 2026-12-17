@@ -7,9 +7,10 @@ const std = @import("std");
 /// do not have this whole-file checksum rule.
 pub const target = 0xb1b0afba;
 
-/// Adds big-endian words with unsigned wrap, virtually padding a final partial word with zero. Use
-/// Directory.Table.computedChecksum for the head-table adjustment exception. Reads without
-/// allocation, mutation, alignment assumptions or validation of the byte contents.
+/// Adds four-byte words in big-endian order and keeps the low 32 bits. Missing bytes at the end of
+/// a word count as zeros. The input may be unaligned and stays unchanged. Use
+/// [Table.computedChecksum](#wingman.sfnt.Directory.Table.computedChecksum) for the special
+/// handling of the `head` table.
 pub fn checksum(source: []const u8) u32 {
     var word_sum: u32 = 0;
     var word_offset: usize = 0;

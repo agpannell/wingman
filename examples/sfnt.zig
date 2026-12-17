@@ -9,13 +9,8 @@ pub fn main(init: std.process.Init) !void {
     const first_table, const second_table = selected: {
         const first = try collection.face(0);
         const second = try collection.face(1);
-        if (try first.find(
-            "name".*,
-        ) != null or first.table(1) != null) return error.UnexpectedTable;
-        // Direct selection retains the complete collection as the table-offset origin.
-        const direct = try sfnt.Directory.openAt(&bytes, second.offset);
-        const direct_table = direct.table(0) orelse return error.MissingTable;
-        if (direct_table.offset != 96) return error.RebasedTable;
+        if (try first.find("name".*) != null) return error.UnexpectedTable;
+        if (first.table(1) != null) return error.UnexpectedTable;
         break :selected .{
             (try first.find("DATA".*)) orelse return error.MissingTable,
             (try second.find("DATA".*)) orelse return error.MissingTable,
