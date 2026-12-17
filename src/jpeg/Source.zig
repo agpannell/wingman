@@ -390,7 +390,7 @@ pub const IccChunks = struct {
     pub const Error = error{ InvalidIcc, MetadataLimitExceeded };
 
     /// Insufficient room or overlap between the output prefix and the encoded picture.
-    pub const AssembleError = error{ DestinationTooSmall, OverlappingBuffers };
+    pub const AssembleError = error{ DestinationTooSmall, OverlappingStorage };
 
     /// Assembles into caller storage and returns the written prefix. Errors leave the destination
     /// unchanged. The unused suffix is untouched, and the written prefix must be disjoint from the
@@ -398,7 +398,7 @@ pub const IccChunks = struct {
     pub fn assembleInto(self: IccChunks, destination: []u8) AssembleError![]u8 {
         if (destination.len < self.byte_count) return error.DestinationTooSmall;
         const output = destination[0..self.byte_count];
-        if (byte_ranges.overlaps(output, self.source.bytes)) return error.OverlappingBuffers;
+        if (byte_ranges.overlaps(output, self.source.bytes)) return error.OverlappingStorage;
         self.copyInto(output);
         return output;
     }
@@ -829,7 +829,7 @@ test icc {
     try testing.expectError(error.DestinationTooSmall, chunks.assembleInto(storage[0..4]));
     try testing.expectEqualSlices(u8, &@as([6]u8, @splat(0xa5)), &storage);
     const original = picture;
-    try testing.expectError(error.OverlappingBuffers, chunks.assembleInto(picture[1..6]));
+    try testing.expectError(error.OverlappingStorage, chunks.assembleInto(picture[1..6]));
     try testing.expectEqualSlices(u8, &original, &picture);
     try testing.expectEqualSlices(u8, &.{ 7, 8, 9, 10, 11 }, try chunks.assembleInto(&storage));
     try testing.expectEqual(0xa5, storage[5]);

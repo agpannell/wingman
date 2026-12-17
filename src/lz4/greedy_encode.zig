@@ -11,7 +11,7 @@ const maximum_distance = @import("block.zig").maximum_distance;
 pub const Workspace = @import("BlockEncodeWorkspace.zig");
 
 /// Encoding input, capacity, arithmetic or disjoint-storage failure. Output stays unpublished.
-pub const Error = error{ OutputTooSmall, SizeOverflow, InputTooLarge, Aliasing };
+pub const Error = error{ OutputTooSmall, SizeOverflow, InputTooLarge, OverlappingStorage };
 
 /// Practical encoding bound, matching LZ4 1.10.0's public input contract.
 pub const max_input_bytes: usize = 0x7e00_0000;
@@ -51,8 +51,11 @@ pub fn into(
     );
     const required_capacity = try bound(source.len);
     const scratch = std.mem.asBytes(workspace);
-    if (try overlaps(source, output)) return error.Aliasing;
-    if (try overlaps(source, scratch) or try overlaps(output, scratch)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
+    if (try overlaps(
+        source,
+        scratch,
+    ) or try overlaps(output, scratch)) return error.OverlappingStorage;
     if (output.len < required_capacity) return error.OutputTooSmall;
 
     if (source.len == 65536) return encodeBlockWide64K(source, output, workspace);
@@ -276,8 +279,11 @@ pub fn encodeWithInitialProbe(source: []const u8, output: []u8, workspace: *Work
     if (source.len > 65536) return error.InputTooLarge;
     const required_capacity = try bound(source.len);
     const scratch = std.mem.asBytes(workspace);
-    if (try overlaps(source, output)) return error.Aliasing;
-    if (try overlaps(source, scratch) or try overlaps(output, scratch)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
+    if (try overlaps(
+        source,
+        scratch,
+    ) or try overlaps(output, scratch)) return error.OverlappingStorage;
     if (output.len < required_capacity) return error.OutputTooSmall;
 
     const positions: *[8192]u16 = @ptrCast(&workspace.positions);
@@ -325,9 +331,12 @@ fn encodeWithHistory(
     std.debug.assert(!five_byte_hash or rolling_end != null);
     const required_capacity = try bound(source.len);
     const scratch = std.mem.asBytes(workspace);
-    if (try overlaps(source, output)) return error.Aliasing;
-    if (try overlaps(source, scratch) or try overlaps(output, scratch)) return error.Aliasing;
-    if (try overlaps(dict, output) or try overlaps(dict, scratch)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
+    if (try overlaps(
+        source,
+        scratch,
+    ) or try overlaps(output, scratch)) return error.OverlappingStorage;
+    if (try overlaps(dict, output) or try overlaps(dict, scratch)) return error.OverlappingStorage;
     if (output.len < required_capacity) return error.OutputTooSmall;
 
     const start: usize = rolling_end orelse @intCast(dict.len);
@@ -1089,9 +1098,15 @@ test "LZ4 greedy admission rejects insufficient capacity overlap and oversized i
     const workspace = try Workspace.create(allocator);
     defer workspace.destroy(allocator);
     try std.testing.expectError(error.OutputTooSmall, into("abc", output[0..3], workspace, .{}));
-    try std.testing.expectError(error.Aliasing, into(output[0..4], output, workspace, .{}));
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        into(output[0..4], output, workspace, .{}),
+    );
     const scratch = std.mem.asBytes(workspace);
-    try std.testing.expectError(error.Aliasing, into(scratch[0..4], output, workspace, .{}));
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        into(scratch[0..4], output, workspace, .{}),
+    );
     try std.testing.expectError(error.InputTooLarge, bound(max_input_bytes + 1));
     const block = try into("abc", output, workspace, .{});
     var decoded: [3]u8 = undefined;

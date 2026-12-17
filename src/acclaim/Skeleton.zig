@@ -149,7 +149,7 @@ pub fn deinit(self: *Skeleton, allocator: std.mem.Allocator) void {
 /// required geometry, limits and a single connected acyclic hierarchy. File scale and angles remain
 /// declared values. Input may retire after success. Failure publishes no owner and frees partial
 /// allocations. Success and OutOfMemory leave diagnostics unchanged. A diagnostic overlapping input
-/// is refused with AliasedStorage without writing it; other parse failures set it.
+/// is refused with OverlappingStorage without writing it; other parse failures set it.
 pub fn parseAlloc(
     allocator: std.mem.Allocator,
     source: []const u8,

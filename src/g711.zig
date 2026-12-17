@@ -16,8 +16,9 @@ const testing = std.testing;
 /// Select the byte representation declared by the input format or protocol; neither is detected.
 pub const Law = enum { alaw, mulaw };
 
-/// DestinationTooSmall is checked before Aliasing. Both refusals leave all output unchanged.
-pub const Error = error{ DestinationTooSmall, Aliasing };
+/// DestinationTooSmall is checked before OverlappingStorage. Both refusals leave all output
+/// unchanged.
+pub const Error = error{ DestinationTooSmall, OverlappingStorage };
 
 /// Expand source.len bytes into exactly that many f32 samples and return
 /// destination[0..source.len]. Each result is the signed PCM16 value divided by 32768, exactly
@@ -31,7 +32,7 @@ pub const Error = error{ DestinationTooSmall, Aliasing };
 pub fn decodeInto(source: []const u8, destination: []f32, law: Law) Error![]f32 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
-    if (overlaps(source, std.mem.sliceAsBytes(output))) return error.Aliasing;
+    if (overlaps(source, std.mem.sliceAsBytes(output))) return error.OverlappingStorage;
     const table = switch (law) {
         .alaw => &alaw_normalized_samples,
         .mulaw => &mulaw_normalized_samples,
@@ -180,7 +181,7 @@ test "G.191 encoder decisions cover segment edges and both polarities" {
 pub fn encodeInto(source: []const i16, destination: []u8, law: Law) Error![]u8 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
-    if (overlaps(std.mem.sliceAsBytes(source), output)) return error.Aliasing;
+    if (overlaps(std.mem.sliceAsBytes(source), output)) return error.OverlappingStorage;
 
     switch (law) {
         .alaw => {
@@ -210,7 +211,7 @@ test encodeInto {
 pub fn decodePcm16Into(source: []const u8, destination: []i16, law: Law) Error![]i16 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
-    if (overlaps(source, std.mem.sliceAsBytes(output))) return error.Aliasing;
+    if (overlaps(source, std.mem.sliceAsBytes(output))) return error.OverlappingStorage;
 
     const table = switch (law) {
         .alaw => &alaw_pcm16,
@@ -281,7 +282,7 @@ pub fn transcodeInto(
 ) Error![]u8 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
-    if (overlaps(source, output)) return error.Aliasing;
+    if (overlaps(source, output)) return error.OverlappingStorage;
 
     switch (direction) {
         .alaw_to_mulaw => {
@@ -507,9 +508,15 @@ test "capacity precedes overlap and refusals leave all storage unchanged" {
             error.DestinationTooSmall,
             decodeInto(bytes[4..8], shared[0..3], law),
         );
-        try testing.expectError(error.Aliasing, decodeInto(bytes[4..8], shared[0..4], law));
-        try testing.expectError(error.Aliasing, decodeInto(bytes[0..8], &shared, law));
-        try testing.expectError(error.Aliasing, decodeInto(bytes[3..7], shared[1..5], law));
+        try testing.expectError(
+            error.OverlappingStorage,
+            decodeInto(bytes[4..8], shared[0..4], law),
+        );
+        try testing.expectError(error.OverlappingStorage, decodeInto(bytes[0..8], &shared, law));
+        try testing.expectError(
+            error.OverlappingStorage,
+            decodeInto(bytes[3..7], shared[1..5], law),
+        );
         try testing.expectEqualSlices(f32, &before, &shared);
     }
 }
@@ -582,14 +589,17 @@ test "G.711 bulk capacity and alias admission do not mutate storage" {
     // Capacity takes precedence even when the used output would overlap the input.
     try testing.expectError(error.DestinationTooSmall, encodeInto(words[0..3], bytes[0..2], .alaw));
     try testing.expectEqualSlices(i16, &before, &words);
-    try testing.expectError(error.Aliasing, encodeInto(words[0..3], bytes[1..4], .mulaw));
+    try testing.expectError(error.OverlappingStorage, encodeInto(words[0..3], bytes[1..4], .mulaw));
     try testing.expectEqualSlices(i16, &before, &words);
     try testing.expectError(
         error.DestinationTooSmall,
         decodePcm16Into(bytes[0..3], words[0..2], .alaw),
     );
     try testing.expectEqualSlices(i16, &before, &words);
-    try testing.expectError(error.Aliasing, decodePcm16Into(bytes[0..3], words[0..3], .mulaw));
+    try testing.expectError(
+        error.OverlappingStorage,
+        decodePcm16Into(bytes[0..3], words[0..3], .mulaw),
+    );
     try testing.expectEqualSlices(i16, &before, &words);
     try testing.expectError(
         error.DestinationTooSmall,
@@ -597,7 +607,7 @@ test "G.711 bulk capacity and alias admission do not mutate storage" {
     );
     try testing.expectEqualSlices(i16, &before, &words);
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         transcodeInto(bytes[0..3], bytes[1..4], .mulaw_to_alaw),
     );
     try testing.expectEqualSlices(i16, &before, &words);

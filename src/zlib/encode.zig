@@ -42,11 +42,11 @@ pub fn bound(source_bytes: usize, options: Options) error{CounterOverflow}!usize
 /// and scratch must be disjoint from each other and from source/dictionary bytes; the two immutable
 /// inputs may overlap. Failure may change output and does not publish a partial result.
 pub fn into(source: []const u8, output: []u8, workspace: *Workspace, options: Options) Error![]u8 {
-    if (overlaps(source, output)) return error.StorageOverlap;
-    if (overlaps(source, std.mem.asBytes(workspace))) return error.StorageOverlap;
-    if (overlaps(output, std.mem.asBytes(workspace))) return error.StorageOverlap;
+    if (overlaps(source, output)) return error.OverlappingStorage;
+    if (overlaps(source, std.mem.asBytes(workspace))) return error.OverlappingStorage;
+    if (overlaps(output, std.mem.asBytes(workspace))) return error.OverlappingStorage;
     if (options.dictionary) |dictionary| {
-        if (overlaps(dictionary, output)) return error.StorageOverlap;
+        if (overlaps(dictionary, output)) return error.OverlappingStorage;
     }
     var encoder: StreamEncoder = undefined;
     try encoder.reset(workspace, options);
@@ -65,7 +65,7 @@ pub const short_stored = struct {
     pub const max_input_bytes = 75;
     /// Sufficient capacity for every admitted input; an individual call needs source.len + 11.
     pub const output_capacity = max_input_bytes + 11;
-    pub const Error = error{ LimitExceeded, OutputTooSmall, StorageOverlap };
+    pub const Error = error{ LimitExceeded, OutputTooSmall, OverlappingStorage };
 
     /// Encodes one stored zlib stream with a 32 KiB window and no dictionary. Source and output
     /// must be disjoint. Requires `source.len + 11` destination bytes and returns a borrowed
@@ -74,7 +74,7 @@ pub const short_stored = struct {
     pub fn into(source: []const u8, output: []u8) @This().Error![]u8 {
         if (source.len > max_input_bytes) return error.LimitExceeded;
         if (output.len < source.len + 11) return error.OutputTooSmall;
-        if (overlaps(source, output)) return error.StorageOverlap;
+        if (overlaps(source, output)) return error.OverlappingStorage;
         output[0] = 0x78;
         output[1] = 0x01;
         output[2] = 0x01;
@@ -86,8 +86,8 @@ pub const short_stored = struct {
         return output[0 .. source.len + 11];
     }
     test "short stored buffer refusals preserve destination" {
-        var source: [four_byte_runs.short.max_input_bytes + 1]u8 = @splat(42);
-        var output: [four_byte_runs.short.output_capacity]u8 = @splat(0xa5);
+        var source: [max_input_bytes + 1]u8 = @splat(42);
+        var output: [output_capacity]u8 = @splat(0xa5);
         const before = output;
         try std.testing.expectError(
             error.LimitExceeded,
@@ -98,10 +98,33 @@ pub const short_stored = struct {
             short_stored.into(source[0..16], output[0..26]),
         );
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             short_stored.into(output[0..16], &output),
         );
         try std.testing.expectEqualSlices(u8, &before, &output);
+    }
+
+    test "short stored checks capacity before overlap and reserves the entire output" {
+        var buffer: [14]u8 = @splat(0xa5);
+        const before = buffer;
+        const source = buffer[12..];
+        try std.testing.expectError(error.OutputTooSmall, short_stored.into(source, buffer[1..13]));
+        try std.testing.expectEqualSlices(u8, &before, &buffer);
+        try std.testing.expectError(
+            error.OverlappingStorage,
+            short_stored.into(source, buffer[0..13]),
+        );
+        try std.testing.expectEqualSlices(u8, &before, &buffer);
+
+        // One input byte needs twelve output bytes. Spare capacity still counts.
+        try std.testing.expectError(
+            error.OverlappingStorage,
+            short_stored.into(source[0..1], &buffer),
+        );
+        try std.testing.expectEqualSlices(u8, &before, &buffer);
+        const stream = try short_stored.into(source[0..1], buffer[0..12]);
+        try std.testing.expectEqual(12, stream.len);
+        try std.testing.expectEqualSlices(u8, before[12..], source);
     }
 };
 
@@ -133,7 +156,7 @@ pub const four_byte_runs = struct {
         pub fn into(source: []const u8, output: []u8) @This().Error![]u8 {
             if (source.len > max_input_bytes) return error.LimitExceeded;
             if (output.len < output_capacity) return error.OutputTooSmall;
-            if (overlaps(source, output)) return error.StorageOverlap;
+            if (overlaps(source, output)) return error.OverlappingStorage;
             output[0] = 0x78;
             output[1] = 0x01;
             const raw = try raw_encoding.four_byte_runs.short.into(
@@ -158,7 +181,7 @@ pub const four_byte_runs = struct {
             try std.testing.expect(std.mem.allEqual(u8, &output, 0xa5));
             const before = output;
             try std.testing.expectError(
-                error.StorageOverlap,
+                error.OverlappingStorage,
                 four_byte_runs.short.into(output[0..16], &output),
             );
             try std.testing.expectEqualSlices(u8, &before, &output);
@@ -329,7 +352,7 @@ test "producer input staging refuses oversized commits and overlapping output" {
         const before = encoder.counts();
         if (overlap) {
             buffer[0] = 42;
-            try std.testing.expectError(error.StorageOverlap, encoder.commitInput(1, buffer));
+            try std.testing.expectError(error.OverlappingStorage, encoder.commitInput(1, buffer));
         } else {
             try std.testing.expectError(
                 error.InvalidState,
@@ -351,13 +374,13 @@ fn EncoderImpl(
         const Self = @This();
 
         /// Invalid encoding policy, overlapping reservations or refusal of zlib framing capacity.
-        pub const ResetError = error{ InvalidOptions, StorageOverlap, LimitExceeded };
+        pub const ResetError = error{ InvalidOptions, OverlappingStorage, LimitExceeded };
 
         /// Invalid lifecycle, overlapping fragments or exhausted cumulative admission.
         pub const StepError = error{
             InvalidState,
             NeedReset,
-            StorageOverlap,
+            OverlappingStorage,
             LimitExceeded,
             CounterOverflow,
         };
@@ -406,8 +429,11 @@ fn EncoderImpl(
         fn commitBufferedInput(encoder: *Self, length: usize, output: []u8) StepError!Progress {
             const available = encoder.inputBuffer() orelse return error.InvalidState;
             if (length > available.len) return error.InvalidState;
-            if (overlaps(output, std.mem.asBytes(encoder))) return error.StorageOverlap;
-            if (overlaps(output, std.mem.asBytes(encoder.workspace))) return error.StorageOverlap;
+            if (overlaps(output, std.mem.asBytes(encoder))) return error.OverlappingStorage;
+            if (overlaps(
+                output,
+                std.mem.asBytes(encoder.workspace),
+            )) return error.OverlappingStorage;
             // Compression may overwrite this input, so hash it before committing.
             encoder.checksum.update(available[0..length]);
             return encoder.raw.commitInput(length, output);
@@ -425,10 +451,13 @@ fn EncoderImpl(
             if (overlaps(
                 std.mem.asBytes(self),
                 std.mem.asBytes(workspace),
-            )) return error.StorageOverlap;
+            )) return error.OverlappingStorage;
             if (options.dictionary) |dictionary| {
-                if (overlaps(dictionary, std.mem.asBytes(self))) return error.StorageOverlap;
-                if (overlaps(dictionary, std.mem.asBytes(workspace))) return error.StorageOverlap;
+                if (overlaps(dictionary, std.mem.asBytes(self))) return error.OverlappingStorage;
+                if (overlaps(
+                    dictionary,
+                    std.mem.asBytes(workspace),
+                )) return error.OverlappingStorage;
             }
             const framing: u64 = if (options.dictionary != null) 10 else 6;
             if (options.limits.output_bytes < framing) return error.LimitExceeded;
@@ -506,10 +535,10 @@ fn EncoderImpl(
             output: []u8,
             action: Action,
         ) StepError!Progress {
-            if (overlaps(input, output)) return error.StorageOverlap;
+            if (overlaps(input, output)) return error.OverlappingStorage;
             inline for (.{ std.mem.asBytes(self), std.mem.asBytes(self.workspace) }) |reservation| {
-                if (overlaps(input, reservation)) return error.StorageOverlap;
-                if (overlaps(output, reservation)) return error.StorageOverlap;
+                if (overlaps(input, reservation)) return error.OverlappingStorage;
+                if (overlaps(output, reservation)) return error.OverlappingStorage;
             }
             var written: usize = 0;
             var read: usize = 0;
@@ -615,7 +644,7 @@ test "zlib encoding refuses complete-buffer overlap before dictionary copying" {
     defer encode_workspace.destroy(std.testing.allocator);
     @memset(encode_workspace.data[0..32], 0xa5);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(
             "source",
             encode_workspace.data[0..32],
@@ -1035,9 +1064,9 @@ test "short encoders refuse length capacity and overlap before writing" {
     );
     try std.testing.expect(std.mem.allEqual(u8, &source, 0x37));
     try std.testing.expect(std.mem.allEqual(u8, &output, 0xa5));
-    try std.testing.expectError(error.StorageOverlap, short_stored.into(output[0..1], &output));
+    try std.testing.expectError(error.OverlappingStorage, short_stored.into(output[0..1], &output));
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         four_byte_runs.short.into(output[0..1], &output),
     );
     try std.testing.expect(std.mem.allEqual(u8, &output, 0xa5));

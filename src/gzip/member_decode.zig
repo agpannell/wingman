@@ -9,7 +9,7 @@ const Header = @import("Header.zig");
 
 const Workspace = deflate.decode.Workspace;
 pub const Result = deflate.decode.Result;
-pub const Error = error{ InvalidStream, LimitExceeded, OutputTooSmall, StorageOverlap };
+pub const Error = error{ InvalidStream, LimitExceeded, OutputTooSmall, OverlappingStorage };
 pub const Options = struct {
     /// Extent required of this member's restored payload.
     output_size: deflate.decode.OutputSize = .bounded,
@@ -36,7 +36,7 @@ pub fn verify(
         // unreachable; the direct-buffer path also has no streaming EOF or counter accounting.
         error.InvalidOptions, error.Truncated, error.CounterOverflow => unreachable,
         error.OutputTooSmall => return error.OutputTooSmall,
-        error.StorageOverlap => return error.StorageOverlap,
+        error.OverlappingStorage => return error.OverlappingStorage,
         error.LimitExceeded => return error.LimitExceeded,
     };
     const footer = header.consumed + raw.consumed;

@@ -108,7 +108,7 @@ pub fn parseAlloc(
     options: ParseOptions,
 ) (std.mem.Allocator.Error || Lexer.ParseError)!Motion {
     if (diagnostic) |out| {
-        if (overlaps(source, std.mem.asBytes(out))) return error.AliasedStorage;
+        if (overlaps(source, std.mem.asBytes(out))) return error.OverlappingStorage;
     }
     if (source.len > options.limits.input_bytes) {
         Lexer.report(source, 0, diagnostic, error.LimitExceeded);
@@ -626,7 +626,7 @@ test "BVH reports exact bad-token location and leaves successful/OOM diagnostics
     const aliased: *Lexer.Diagnostic = @ptrCast(&overlapping);
     const old = overlapping;
     try std.testing.expectError(
-        error.AliasedStorage,
+        error.OverlappingStorage,
         parseAlloc(allocator, &overlapping, aliased, .{}),
     );
     try std.testing.expectEqualSlices(u8, &old, &overlapping);

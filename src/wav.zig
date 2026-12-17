@@ -42,7 +42,7 @@ pub const DecodeError = DecodeRequirementsError || error{ InvalidSamples, Destin
 /// Allocating decode reports content/size failures, allocation exhaustion or source overlap with
 /// allocated directory storage. Partial ownership is released on error.
 pub const DecodeAllocError = Format.Error || DecodeWorker.Error || std.mem.Allocator.Error || error{
-    Aliasing,
+    OverlappingStorage,
 };
 
 /// Cancellation ends every work borrow before return; caller output remains unpublished on error.
@@ -60,7 +60,7 @@ pub const EncodeRequirementsError = error{
 };
 
 /// Caller-buffer encoding also rejects insufficient or aliased output.
-pub const EncodeError = EncodeRequirementsError || error{ DestinationTooSmall, Aliasing };
+pub const EncodeError = EncodeRequirementsError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Complete-file geometry, not proof that encoded sample/block contents are valid. Format metadata
 /// is copied except Microsoft coefficient bytes, which borrow the source until conversion retires.
@@ -173,7 +173,7 @@ pub fn decodeParallelAlloc(
     workers: []DecodeWorker,
     options: ParallelOptions,
 ) ParallelDecodeAllocError!Audio {
-    if (spans.overlaps(source, std.mem.sliceAsBytes(workers))) return error.Aliasing;
+    if (spans.overlaps(source, std.mem.sliceAsBytes(workers))) return error.OverlappingStorage;
     return decodeOwned(true, allocator, io, source, workers, options);
 }
 
@@ -250,7 +250,10 @@ fn admitStorage(
     ) or spans.overlaps(
         samples,
         index_bytes,
-    ) or spans.overlaps(samples, work) or spans.overlaps(index_bytes, work)) return error.Aliasing;
+    ) or spans.overlaps(
+        samples,
+        work,
+    ) or spans.overlaps(index_bytes, work)) return error.OverlappingStorage;
 }
 
 fn decodeOwned(
@@ -267,7 +270,7 @@ fn decodeOwned(
         defer allocator.free(index);
         var chunks = view.iterator(index) catch |err| switch (err) {
             error.InsufficientScratch => unreachable, // The allocator supplied the exact count.
-            error.Aliasing => return error.Aliasing,
+            error.OverlappingStorage => return error.OverlappingStorage,
         };
         break :blk try inspectDataChunks(&chunks, null);
     };
@@ -281,7 +284,7 @@ fn decodeOwned(
     defer allocator.free(index);
     var chunks = view.iterator(index) catch |err| switch (err) {
         error.InsufficientScratch => unreachable, // The allocator supplied the exact count.
-        error.Aliasing => return error.Aliasing,
+        error.OverlappingStorage => return error.OverlappingStorage,
     };
     try decodeDataChunks(
         scheduled,
@@ -475,7 +478,10 @@ pub fn encodePcm16Into(source: Audio.View, destination: []u8) EncodeError![]u8 {
     const bytes = try encodePcm16Requirements(source);
     if (destination.len < bytes) return error.DestinationTooSmall;
     const output = destination[0..bytes];
-    if (spans.overlaps(std.mem.sliceAsBytes(source.samples), output)) return error.Aliasing;
+    if (spans.overlaps(
+        std.mem.sliceAsBytes(source.samples),
+        output,
+    )) return error.OverlappingStorage;
     var writer = std.Io.Writer.fixed(output);
     writePcm16Admitted(source, bytes, &writer) catch unreachable;
     return output;
@@ -936,7 +942,7 @@ test "caller G.711 decode scans malformed tails before capacity or output" {
     try testing.expect(std.mem.allEqual(f32, &output, 123));
     var aliased: [48]u8 align(8) = source.*;
     const alias = std.mem.bytesAsSlice(f32, aliased[44..48]);
-    try testing.expectError(error.Aliasing, decodeInto(&aliased, alias, &.{}));
+    try testing.expectError(error.OverlappingStorage, decodeInto(&aliased, alias, &.{}));
     try testing.expectEqualSlices(u8, source, &aliased);
 }
 
@@ -1664,11 +1670,12 @@ test "caller output admission preserves guards and sizing does not validate samp
     try testing.expectError(error.InvalidSamples, decodeInto(&invalid, &output, &.{}));
     var source: [56]u8 align(8) = fixtures.stereo[0..56].*;
     const alias: []f32 = @alignCast(std.mem.bytesAsSlice(f32, source[44..56]));
-    try testing.expectError(error.Aliasing, decodeInto(&source, alias, &.{}));
+    try testing.expectError(error.OverlappingStorage, decodeInto(&source, alias, &.{}));
     try testing.expectEqualSlices(u8, fixtures.stereo, &source);
-    var short_index: [2]Container.Iterator.IndexEntry = @splat(
-        .{ .table_index = 77, .next_match = 88 },
-    );
+    var short_index: [2]Container.Iterator.IndexEntry = @splat(.{
+        .table_index = 77,
+        .next_match = 88,
+    });
     const view = try Container.parse(fixtures.rf64_repeated_unknown_chunks);
     try testing.expectError(error.InsufficientScratch, view.iterator(&short_index));
     try testing.expectEqual(77, short_index[0].table_index);

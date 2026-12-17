@@ -48,7 +48,7 @@ pub fn iterator(
     const count = self.scratchCount();
     if (directory_index.len < count) return error.InsufficientScratch;
     const scratch = directory_index[0..count];
-    if (spans.overlaps(self.source, std.mem.sliceAsBytes(scratch))) return error.Aliasing;
+    if (spans.overlaps(self.source, std.mem.sliceAsBytes(scratch))) return error.OverlappingStorage;
     if (count <= 32) @memset(scratch, .{ .table_index = 0, .next_match = 0 });
     return .{ .container = self, .offset = self.chunks_start, .directory_index = scratch };
 }
@@ -92,7 +92,7 @@ pub fn parse(source: []const u8) Error!Container {
 /// is active.
 pub const Iterator = struct {
     /// Insufficient directory scratch or overlap with the borrowed source.
-    pub const InitError = error{ InsufficientScratch, Aliasing };
+    pub const InitError = error{ InsufficientScratch, OverlappingStorage };
 
     /// Caller-owned state for one RF64 directory record. Reserve at least `scratchCount()` entries.
     /// The iterator manages their contents. Keep them disjoint from source bytes and exclusive to

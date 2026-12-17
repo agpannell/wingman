@@ -62,7 +62,7 @@ pub const Error = error{
     InvalidOptions,
     LimitExceeded,
     OutputTooSmall,
-    StorageOverlap,
+    OverlappingStorage,
     Truncated,
     CounterOverflow,
     OutputSizeMismatch,
@@ -283,18 +283,18 @@ test "raw admission checks storage and window limits before decoding" {
         try std.testing.expect(std.mem.allEqual(u8, state, 0x6d));
         try std.testing.expect(std.mem.allEqual(u8, &output, 0xa5));
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             into(&source, source[0..1], .{ .workspace = workspace }, .{ .output_size = extent }),
         );
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             into(&source, state, .{ .workspace = workspace }, .{ .output_size = extent }),
         );
         try std.testing.expectEqualSlices(u8, &original, &source);
         try std.testing.expect(std.mem.allEqual(u8, state, 0x6d));
         @memcpy(state[0..source.len], &source);
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             into(
                 state[0..source.len],
                 &output,
@@ -382,7 +382,7 @@ test "dictionary decode admission preserves buffers before any history copy" {
                 else => &output,
             };
             try std.testing.expectError(
-                error.StorageOverlap,
+                error.OverlappingStorage,
                 into(
                     source,
                     target,
@@ -486,7 +486,7 @@ test "exact dictionary admission preserves overlap priority and borrowed input" 
     @memset(history, 0x4b);
     // A dictionary overlapping incoming history is refused before extent admission or reset copy.
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(&source, output[0..2], .{ .workspace = workspace, .history = history }, options),
     );
     try std.testing.expect(std.mem.allEqual(u8, history, 0x4b));
@@ -496,7 +496,7 @@ test "exact dictionary admission preserves overlap priority and borrowed input" 
     var workspace_alias = options;
     workspace_alias.dictionary = workspace_bytes[0..1];
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(
             &source,
             output[0..2],
@@ -516,7 +516,7 @@ test "exact dictionary admission preserves overlap priority and borrowed input" 
     var reservation_alias = options;
     reservation_alias.dictionary = "";
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(
             &source,
             output[0..2],
@@ -567,8 +567,8 @@ test "exact dictionary admission preserves overlap priority and borrowed input" 
 }
 
 /// Reject overlapping source/output/reservation spans using the shared address-only predicate.
-fn disjoint(first: []const u8, second: []const u8) error{StorageOverlap}!void {
-    if (byte_ranges.overlaps(first, second)) return error.StorageOverlap;
+fn disjoint(first: []const u8, second: []const u8) error{OverlappingStorage}!void {
+    if (byte_ranges.overlaps(first, second)) return error.OverlappingStorage;
 }
 
 // The dictionary adapter resets a fresh worker, attaches history during reset and steps exactly

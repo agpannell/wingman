@@ -1218,7 +1218,7 @@ test "XXH3 reset modes errors and borrowed-secret streams" {
         const before = std.mem.asBytes(&stream).*;
         try std.testing.expectError(invalid_secret, stream.resetWithOptions(short_options));
         try std.testing.expectEqualSlices(u8, &before, std.mem.asBytes(&stream));
-        const overlap: Hasher.ResetError = error.StorageOverlap;
+        const overlap: Hasher.ResetError = error.OverlappingStorage;
         try std.testing.expectError(
             overlap,
             stream.resetWithOptions(.{ .mode = .{ .secret = std.mem.asBytes(&stream) } }),
@@ -1435,7 +1435,10 @@ test "G.711 refusal ordering preserves caller storage" {
         error.DestinationTooSmall,
         g711.decodeInto(bytes[0..4], shared[0..3], .alaw),
     );
-    try std.testing.expectError(error.Aliasing, g711.decodeInto(bytes[0..4], &shared, .alaw));
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        g711.decodeInto(bytes[0..4], &shared, .alaw),
+    );
     try std.testing.expectEqualSlices(f32, &before, &shared);
 }
 
@@ -1453,7 +1456,7 @@ test "G.711 PCM16 encoding and direct law conversion" {
     try std.testing.expectEqualSlices(u8, &.{ 0x85, 0x05 }, &converted);
     var overlapping = [_]u8{ 0xaf, 0x2f, 0x42 };
     try std.testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         g711.transcodeInto(overlapping[0..2], overlapping[1..3], .mulaw_to_alaw),
     );
     try std.testing.expectEqualSlices(u8, &.{ 0xaf, 0x2f, 0x42 }, &overlapping);

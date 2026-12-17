@@ -19,13 +19,17 @@ pub const Format = @import("lpcm/Format.zig");
 const Encoding = Format.Encoding;
 
 /// Invalid representation, incomplete source, insufficient/aliased output or invalid float input.
-pub const DecodeError = Format.CountError || error{ DestinationTooSmall, Aliasing, InvalidSamples };
+pub const DecodeError = Format.CountError || error{
+    DestinationTooSmall,
+    OverlappingStorage,
+    InvalidSamples,
+};
 
 /// Invalid representation, nonfinite/out-of-range samples or unrepresentable encoded extent.
 pub const ValidateError = Format.Error || error{ InvalidSamples, SizeOverflow };
 
 /// Encoding admission also rejects insufficient or aliased caller output.
-pub const EncodeError = ValidateError || error{ DestinationTooSmall, Aliasing };
+pub const EncodeError = ValidateError || error{ DestinationTooSmall, OverlappingStorage };
 
 pub const int32 = @import("lpcm/int32.zig");
 
@@ -55,7 +59,7 @@ pub fn decodeInto(source: []const u8, destination: []f32, format: Format) Decode
     if (destination.len < count) return error.DestinationTooSmall;
 
     const output = destination[0..count];
-    if (memory.overlaps(source, std.mem.sliceAsBytes(output))) return error.Aliasing;
+    if (memory.overlaps(source, std.mem.sliceAsBytes(output))) return error.OverlappingStorage;
 
     try decodeSamples(format, source, output);
     return output;
@@ -93,7 +97,7 @@ test "PCM admission preserves storage and finite float bits" {
     );
     var overlap: [2]f32 = undefined;
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         decodeInto(std.mem.sliceAsBytes(&overlap), &overlap, .{ .encoding = .float32 }),
     );
 }
@@ -366,7 +370,7 @@ pub fn encodeInto(source: []const f32, destination: []u8, format: Format) Encode
 
     const output = destination[0..bytes];
     // Only the used prefix is written; unused destination capacity may overlap the source.
-    if (memory.overlaps(std.mem.sliceAsBytes(source), output)) return error.Aliasing;
+    if (memory.overlaps(std.mem.sliceAsBytes(source), output)) return error.OverlappingStorage;
 
     encodeSamples(source, output, format, bits);
     return output;
@@ -579,11 +583,11 @@ test "PCM admission checks only the used destination and preserves alias refusal
     var shared: [4]f32 = .{ -1, 0.5, 55, 66 };
     const bytes = std.mem.sliceAsBytes(&shared);
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         decodeInto(bytes[0..4], shared[0..2], .{ .encoding = .signed16 }),
     );
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         encodeInto(shared[0..2], bytes[4..8], .{ .encoding = .signed16 }),
     );
     try testing.expectEqualSlices(f32, &.{ -1, 0.5, 55, 66 }, &shared);

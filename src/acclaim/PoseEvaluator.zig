@@ -70,7 +70,7 @@ pub const EvaluateError = error{
     WrongSkeleton,
     InvalidFrame,
     OutputTooSmall,
-    AliasedStorage,
+    OverlappingStorage,
     NonFiniteResult,
 };
 
@@ -234,7 +234,7 @@ fn admit(
         std.mem.sliceAsBytes(frame.values),
     };
     for (inputs) |input| {
-        if (overlaps(bytes, input)) return error.AliasedStorage;
+        if (overlaps(bytes, input)) return error.OverlappingStorage;
     }
     for (frame.values) |value| {
         if (!std.math.isFinite(value)) return error.InvalidFrame;
@@ -645,11 +645,11 @@ test "pose preflight rejects foreign frames, bad values, short and overlapping o
         try std.testing.expectEqual(RigidTransform.identity, value);
     const overlapping: [*]const f64 = @ptrCast(&output);
     frame.values = overlapping[0..9];
-    try std.testing.expectError(error.AliasedStorage, evaluator.globalPoseInto(frame, &output));
+    try std.testing.expectError(error.OverlappingStorage, evaluator.globalPoseInto(frame, &output));
     frame.values = &@as([9]f64, @splat(0));
     const prepared: [*]RigidTransform = @ptrCast(@constCast(evaluator.prepared.ptr));
     try std.testing.expectError(
-        error.AliasedStorage,
+        error.OverlappingStorage,
         evaluator.localPoseInto(frame, prepared[0..4]),
     );
 }

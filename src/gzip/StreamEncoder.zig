@@ -31,7 +31,7 @@ pub const Error = ResetError || StepError;
 /// Header admission, raw setup or refusal of the complete member framing reservation.
 pub const ResetError = header_encode.Error || error{
     /// Owner, dictionary or reservations overlap.
-    StorageOverlap,
+    OverlappingStorage,
     /// The output allowance cannot admit the gzip header and trailer.
     LimitExceeded,
 };
@@ -39,7 +39,7 @@ pub const ResetError = header_encode.Error || error{
 pub const StepError = error{
     InvalidState,
     NeedReset,
-    StorageOverlap,
+    OverlappingStorage,
     LimitExceeded,
     CounterOverflow,
 };
@@ -76,11 +76,14 @@ failed: bool,
 /// complete header must fit the raw wire reservation (65535 + 128 bytes). Metadata, scratch and
 /// owner must be disjoint.
 pub fn reset(self: *StreamEncoder, workspace: *Workspace, options: Options) ResetError!void {
-    if (overlaps(std.mem.asBytes(self), std.mem.asBytes(workspace))) return error.StorageOverlap;
+    if (overlaps(
+        std.mem.asBytes(self),
+        std.mem.asBytes(workspace),
+    )) return error.OverlappingStorage;
     inline for (.{ options.extra, options.name, options.comment }) |field| {
         if (field) |bytes| {
-            if (overlaps(bytes, std.mem.asBytes(self))) return error.StorageOverlap;
-            if (overlaps(bytes, std.mem.asBytes(workspace))) return error.StorageOverlap;
+            if (overlaps(bytes, std.mem.asBytes(self))) return error.OverlappingStorage;
+            if (overlaps(bytes, std.mem.asBytes(workspace))) return error.OverlappingStorage;
         }
     }
     const header_bytes = try header_encode.size(options);
@@ -192,10 +195,10 @@ fn advance(
     output: []u8,
     action: Action,
 ) StepError!Progress {
-    if (overlaps(input, output)) return error.StorageOverlap;
+    if (overlaps(input, output)) return error.OverlappingStorage;
     inline for (.{ std.mem.asBytes(self), std.mem.asBytes(self.workspace) }) |reservation| {
-        if (overlaps(input, reservation)) return error.StorageOverlap;
-        if (overlaps(output, reservation)) return error.StorageOverlap;
+        if (overlaps(input, reservation)) return error.OverlappingStorage;
+        if (overlaps(output, reservation)) return error.OverlappingStorage;
     }
     var written: usize = 0;
     var read: usize = 0;
@@ -375,7 +378,7 @@ test "gzip encoding refuses complete-buffer overlap before writing metadata" {
     const before = header[0..10].*;
     var output: [128]u8 = @splat(0xa5);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(header[0..3], &output, encode_workspace, .{}),
     );
     try std.testing.expectEqualSlices(u8, &before, header[0..10]);

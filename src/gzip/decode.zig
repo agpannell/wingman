@@ -65,9 +65,9 @@ pub const Options = struct {
 pub fn into(source: []const u8, output: []u8, storage: Storage, options: Options) Error!Result {
     const limits = options.limits;
     const state = std.mem.asBytes(storage.workspace);
-    if (overlaps(source, output)) return error.StorageOverlap;
-    if (overlaps(source, state)) return error.StorageOverlap;
-    if (overlaps(output, state)) return error.StorageOverlap;
+    if (overlaps(source, output)) return error.OverlappingStorage;
+    if (overlaps(source, state)) return error.OverlappingStorage;
+    if (overlaps(output, state)) return error.OverlappingStorage;
     const admitted: usize = @intCast(@min(source.len, limits.input_bytes, limits.work_units));
     const bytes = source[0..admitted];
     // A single member can use exact-output kernels. Admit both whole spans first so an early extent
@@ -231,7 +231,7 @@ test "gzip overlap admission preserves caller storage and workspace before decod
     var source = fixed;
     const original = source;
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(&source, source[10..], .{ .workspace = workspace }, .{}),
     );
     try std.testing.expectEqualSlices(u8, &original, &source);
@@ -239,12 +239,13 @@ test "gzip overlap admission preserves caller storage and workspace before decod
     @memcpy(state[0..fixed.len], &fixed);
     var output: [256]u8 = @splat(0xa5);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(state[0..fixed.len], &output, .{ .workspace = workspace }, .{}),
     );
-    for (output) |byte| try std.testing.expectEqual(0xa5, byte);
+    for (output) |byte|
+        try std.testing.expectEqual(0xa5, byte);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         into(&fixed, state, .{ .workspace = workspace }, .{}),
     );
     try std.testing.expectEqualSlices(u8, &fixed, state[0..fixed.len]);

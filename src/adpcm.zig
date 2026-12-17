@@ -111,7 +111,7 @@ pub const Format = struct {
 
 /// Malformed geometry/blocks, Microsoft delta beyond its supported range, size overflow, or
 /// insufficient/aliased output. The delta range restriction returns InvalidData.
-pub const DecodeError = Format.CountError || error{ DestinationTooSmall, Aliasing };
+pub const DecodeError = Format.CountError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Per-call encoder choices. The strategy is selected explicitly by the caller.
 pub const EncodeOptions = struct {
@@ -165,7 +165,7 @@ pub const EncodeResult = struct {
 };
 
 /// PCM16 encoding accepts every sample value; only geometry, size, capacity or overlap can fail.
-pub const EncodeI16Error = Format.CountError || error{ DestinationTooSmall, Aliasing };
+pub const EncodeI16Error = Format.CountError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Float encoding also rejects nonfinite samples and values outside [-1, 1].
 pub const EncodeError = EncodeI16Error || error{InvalidSamples};
@@ -287,7 +287,7 @@ fn encodeSamples(
     format: Format,
     options: EncodeOptions,
     requirements: EncodeRequirements,
-) error{ DestinationTooSmall, Aliasing }!EncodeResult {
+) error{ DestinationTooSmall, OverlappingStorage }!EncodeResult {
     // Admission finishes before the first block write. Only the used output prefix must be disjoint
     // from the source and coefficients; spare destination capacity is not written.
     if (destination.len < requirements.byte_count) return error.DestinationTooSmall;
@@ -295,7 +295,7 @@ fn encodeSamples(
     if (overlaps(
         std.mem.sliceAsBytes(source),
         output,
-    ) or overlaps(format.coefficients, output)) return error.Aliasing;
+    ) or overlaps(format.coefficients, output)) return error.OverlappingStorage;
     if (requirements.byte_count != 0) {
         const samples_per_block = format.frames_per_block * @as(usize, format.channels);
         var source_offset: usize = 0;
@@ -371,7 +371,7 @@ pub fn decodePrefixInto(
     if (overlaps(
         source,
         output_bytes,
-    ) or overlaps(format.coefficients, output_bytes)) return error.Aliasing;
+    ) or overlaps(format.coefficients, output_bytes)) return error.OverlappingStorage;
     // Empty input has no block whose complete decoded size must be represented.
     if (source.len == 0) return output;
     switch (format.encoding) {
@@ -975,7 +975,7 @@ test "ADPCM float admission precedes capacity and overlap" {
         encodeInto(&source, output[0..7], format, .{ .strategy = .fast }),
     );
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         encodeInto(&source, std.mem.sliceAsBytes(&source), format, .{ .strategy = .fast }),
     );
     try testing.expectEqualSlices(f32, &.{ 0, 0.5 }, &source);
@@ -1007,7 +1007,7 @@ test "ADPCM encoding rejects incomplete frames, overflow and coefficient overlap
     var aliased = stereo;
     aliased.coefficients = storage[0..4];
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         encodeI16Into(&.{ 1, 2 }, &storage, aliased, .{ .strategy = .fast }),
     );
     try testing.expectEqualSlices(u8, &original, &storage);
@@ -1560,7 +1560,7 @@ test "geometry capacity and both input aliases precede malformed block content" 
     };
     try testing.expectError(error.InvalidData, decodePrefixInto(bytes[0..4], &.{}, 2, ima));
     try testing.expectError(error.DestinationTooSmall, decodeInto(bytes[0..4], &.{}, ima));
-    try testing.expectError(error.Aliasing, decodeInto(bytes[0..4], shared[0..1], ima));
+    try testing.expectError(error.OverlappingStorage, decodeInto(bytes[0..4], shared[0..1], ima));
     const block = [_]u8{ 0, 16, 0, 100, 0, 0x9c, 0xff, 0x12 };
     const ms: Format = .{
         .encoding = .microsoft_wave,
@@ -1570,7 +1570,7 @@ test "geometry capacity and both input aliases precede malformed block content" 
         .coefficients = bytes[0..4],
     };
     try testing.expectError(error.DestinationTooSmall, decodeInto(&block, shared[0..3], ms));
-    try testing.expectError(error.Aliasing, decodeInto(&block, shared[0..4], ms));
+    try testing.expectError(error.OverlappingStorage, decodeInto(&block, shared[0..4], ms));
     try testing.expectEqualSlices(f32, &before, &shared);
 }
 

@@ -91,9 +91,12 @@ pub const Selection = enum {
 /// used output prefix is result.produced bytes. Exact input ends and output capacity are enforced;
 /// trailing capacity remains untouched. Use result.consumed to advance after selecting one frame.
 pub fn into(source: []const u8, output: []u8, options: Options) Error!Result {
-    if (try overlaps(source, output)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
     if (options.dictionary) |dict| {
-        if (try overlaps(format.dictionarySuffix(dict.bytes), output)) return error.Aliasing;
+        if (try overlaps(
+            format.dictionarySuffix(dict.bytes),
+            output,
+        )) return error.OverlappingStorage;
     }
 
     var counter: FrameCounter = .init(options.limits);

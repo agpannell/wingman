@@ -58,7 +58,7 @@ returns one member at a time, advancing only after successful validation. An exa
 detected in the raw stream returns `InvalidStream`; the member's trailer has not necessarily been
 verified when that error is returned.
 
-Source, output and used workspaces must be disjoint; overlap returns `StorageOverlap`. Failures can
+Keep the source, output and workspaces separate to avoid `OverlappingStorage`. Failures can
 change output or scratch and publish no progress counts. Do not publish failed output. Complete
 calls reuse workspaces after success or failure. Input, output and work limits are caller options;
 complete decoding defaults to unbounded optional header fields, so select finite `header_limits`

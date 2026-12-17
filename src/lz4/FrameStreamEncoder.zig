@@ -23,7 +23,7 @@ pub const Error = StepError || error{ InvalidOptions, OutputTooSmall };
 
 /// Failures while accepting source, emitting blocks or completing a frame.
 pub const StepError = error{
-    Aliasing,
+    OverlappingStorage,
     SizeOverflow,
     LimitExceeded,
     NeedReset,
@@ -138,7 +138,7 @@ pub fn reset(
     self: *FrameStreamEncoder,
     storage: encode.Storage,
     options: encode.Options,
-) error{ InvalidOptions, OutputTooSmall, Aliasing, SizeOverflow, LimitExceeded }!void {
+) error{ InvalidOptions, OutputTooSmall, OverlappingStorage, SizeOverflow, LimitExceeded }!void {
     const workspace = storage.workspace;
     const hc_workspace = switch (options.compression) {
         .fast => null,
@@ -222,7 +222,7 @@ pub fn step(
 ) StepError!Progress {
     if (self.phase == .failed) return error.NeedReset;
     errdefer self.phase = .failed;
-    if (try overlaps(input, output)) return error.Aliasing;
+    if (try overlaps(input, output)) return error.OverlappingStorage;
     try storage_checks.checkEncoder(
         std.mem.asBytes(self),
         self.workspace,
@@ -326,7 +326,7 @@ pub fn step(
 // Compress the staged input using the selected history mode, then queue the block fields for the
 // step loop to drain. Updating linked history only after compression keeps the current block from
 // referring to itself through the external dictionary.
-fn block(self: *FrameStreamEncoder) error{ Aliasing, SizeOverflow, LimitExceeded }!void {
+fn block(self: *FrameStreamEncoder) error{ OverlappingStorage, SizeOverflow, LimitExceeded }!void {
     const source = self.workspace.input[0..self.input_used];
     const history = blk: {
         if (self.options.independent) {
@@ -614,7 +614,7 @@ test "LZ4 frame HC storage refusals preserve the active encoder and allow retry"
     const aliased: *FrameStreamEncoder = @ptrCast(hc);
     try aliased.reset(.{ .workspace = workspace }, .{});
     try std.testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         aliased.reset(
             .{ .workspace = workspace, .hc_workspace = hc },
             .{ .compression = .{ .hc = .{} } },

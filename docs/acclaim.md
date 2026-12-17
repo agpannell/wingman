@@ -127,7 +127,7 @@ editing limits remain metadata and do not clamp frames.
 
 `PoseEvaluator.InitError` includes allocation failure, InvalidScale, UnsupportedChannel and
 NonFiniteResult. Preparation failure returns no evaluator and frees partial preparation.
-`PoseEvaluator.EvaluateError` contains WrongSkeleton, InvalidFrame, OutputTooSmall, AliasedStorage
+`PoseEvaluator.EvaluateError` contains WrongSkeleton, InvalidFrame, OutputTooSmall, OverlappingStorage
 and NonFiniteResult; pose evaluation allocates nothing. Skeleton and motion parsing likewise release
 partial allocations and publish no owner on failure. Borrowed names, views and frames expire when
 their owner is released or modified; evaluators and motions also require the original skeleton to
@@ -155,7 +155,7 @@ arithmetic is checked; a limit is not a guarantee of backing memory. Raise capac
 larger captures.
 
 Pass an optional `Diagnostic` for a source byte offset, one-based line and reason. Success and
-`OutOfMemory` leave it unchanged. A record overlapping input is refused with `AliasedStorage`
+`OutOfMemory` leave it unchanged. A record overlapping input is refused with `OverlappingStorage`
 without writing that memory; other parse failures set it. LF/CRLF and `#` comments are supported;
 NUL, lone CR, malformed numbers, incomplete records, duplicate identities and
 invalid/disconnected/cyclic hierarchies fail. Names resembling keywords or having signed prefixes

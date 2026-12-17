@@ -11,13 +11,13 @@ const testing = std.testing;
 const Format = @import("Format.zig");
 
 /// Invalid representation or extent, insufficient output, or overlapping used storage.
-pub const DecodeError = Format.CountError || error{ DestinationTooSmall, Aliasing };
+pub const DecodeError = Format.CountError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Invalid representation, unrepresentable encoded extent, or nonzero discarded sample bits.
 pub const ValidateError = Format.Error || error{ SizeOverflow, PrecisionLoss };
 
 /// Encoding also rejects insufficient or aliased caller output.
-pub const EncodeError = ValidateError || error{ DestinationTooSmall, Aliasing };
+pub const EncodeError = ValidateError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Decodes complete integer containers into a borrowed i32 prefix. Low padding bits are ignored.
 /// Format, extent, capacity and used-prefix overlap failures occur before any output is written.
@@ -30,7 +30,7 @@ pub fn decodeInto(source: []const u8, destination: []i32, format: Format) Decode
     if (destination.len < count) return error.DestinationTooSmall;
 
     const output = destination[0..count];
-    if (memory.overlaps(source, std.mem.sliceAsBytes(output))) return error.Aliasing;
+    if (memory.overlaps(source, std.mem.sliceAsBytes(output))) return error.OverlappingStorage;
 
     const padding: u5 = @intCast(32 - bits);
     const mask = @as(u32, std.math.maxInt(u32)) << padding;
@@ -157,7 +157,7 @@ pub fn encodeInto(source: []const i32, destination: []u8, format: Format) Encode
     const bytes = source.len * format.encoding.byteCount();
     if (destination.len < bytes) return error.DestinationTooSmall;
     const output = destination[0..bytes];
-    if (memory.overlaps(std.mem.sliceAsBytes(source), output)) return error.Aliasing;
+    if (memory.overlaps(std.mem.sliceAsBytes(source), output)) return error.OverlappingStorage;
     encodeSamples(source, output, format);
     return output;
 }
@@ -317,7 +317,7 @@ test "overlap is checked against used output only" {
 
     const before = storage;
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         decodeInto(all[0..4], storage[0..1], .{ .encoding = .signed32 }),
     );
     try testing.expectEqualSlices(i32, &before, &storage);
@@ -327,7 +327,7 @@ test "overlap is checked against used output only" {
     try testing.expectEqualSlices(u8, &.{ 0x34, 0x12 }, encoded);
     const current = storage;
     try testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         encodeInto(storage[2..3], all[8..], .{ .encoding = .signed16 }),
     );
     try testing.expectEqualSlices(i32, &current, &storage);

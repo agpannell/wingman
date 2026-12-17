@@ -94,9 +94,9 @@ components without asserting orthonormality, handedness or a valid rotation. Cal
 transforms are not normalized; composition and point conversion can overflow.
 
 Both pose operations return `PoseError`: `InvalidScale`, `InvalidFrame`, `OutputTooSmall`,
-`AliasedStorage` or `NonFiniteResult`. `InvalidFrame` means the channel array has the wrong width or
-contains a nonfinite value. Caller-created `Motion.Frame` values are accepted for a parsed skeleton;
-their index/time do not affect the pose.
+`OverlappingStorage` or `NonFiniteResult`. `InvalidFrame` means the channel array has the wrong width
+or contains a nonfinite value. A parsed skeleton accepts caller-created `Motion.Frame` values.
+Their index and time do not affect the pose.
 
 Admission checks scale, exact channel width, output capacity, aliasing and finite channel values
 before writing. The entire offered destination must be disjoint from joint records, copied
@@ -128,7 +128,7 @@ available.
 
 Pass an optional `Diagnostic` to receive the failure's byte offset, one-based line and reason.
 Success and `OutOfMemory` leave it unchanged. A diagnostic overlapping the source is refused with
-`AliasedStorage` without changing that memory. Other parse failures release all partial allocations
+`OverlappingStorage` without changing that memory. Other parse failures release all partial allocations
 and publish no owner.
 
 ## Implementation and references

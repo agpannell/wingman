@@ -21,7 +21,7 @@ pub const Error = error{
     InvalidOffset,
     InvalidTermination,
     SizeOverflow,
-    Aliasing,
+    OverlappingStorage,
     LimitExceeded,
 };
 
@@ -84,9 +84,9 @@ pub const Options = struct {
 /// publication.
 pub fn into(source: []const u8, output: []u8, options: Options) Error!Result {
     const history = options.history.trimmed();
-    if (try overlaps(source, output)) return error.Aliasing;
-    if (try overlaps(history.older, output)) return error.Aliasing;
-    if (try overlaps(history.newer, output)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
+    if (try overlaps(history.older, output)) return error.OverlappingStorage;
+    if (try overlaps(history.newer, output)) return error.OverlappingStorage;
     const limits = options.limits;
     if (source.len > limits.input_bytes or source.len > limits.work_units)
         return error.LimitExceeded;
@@ -129,7 +129,7 @@ pub fn into(source: []const u8, output: []u8, options: Options) Error!Result {
 // fast sequence path separate so it can use the complete output extent while the checked loop still
 // validates every extension, offset and final-literal rule.
 fn decodeIndependentExact(source: []const u8, output: []u8) Error!void {
-    if (try overlaps(source, output)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
 
     var input_cursor: usize = 0;
     var output_cursor: usize = 0;
@@ -193,8 +193,11 @@ fn decodeBounded(
     prefix_len: usize,
 ) Error!usize {
     const view = if (contiguous_prefix) History{} else history.trimmed();
-    if (try overlaps(source, output)) return error.Aliasing;
-    if (try overlaps(view.older, output) or try overlaps(view.newer, output)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
+    if (try overlaps(
+        view.older,
+        output,
+    ) or try overlaps(view.newer, output)) return error.OverlappingStorage;
 
     var read: usize = 0;
     var written: usize = prefix_len;
@@ -849,7 +852,7 @@ test "LZ4 malformed lengths offsets termination and storage fail within exact bo
     );
     try std.testing.expectError(error.OutputSizeMismatch, into(&.{0}, output[0..1], .{}));
     try std.testing.expectError(error.OutputTooSmall, into(&.{ 0x10, 'a' }, output[0..0], .{}));
-    try std.testing.expectError(error.Aliasing, into(output[0..1], output[0..1], .{}));
+    try std.testing.expectError(error.OverlappingStorage, into(output[0..1], output[0..1], .{}));
 }
 
 test "LZ4 decodes frozen independent upstream blocks with exact recovery" {

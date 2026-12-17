@@ -24,7 +24,7 @@ pub const Error = error{
     InvalidOffset,
     InvalidTermination,
     SizeOverflow,
-    Aliasing,
+    OverlappingStorage,
     LimitExceeded,
     NeedReset,
     InvalidState,
@@ -127,14 +127,14 @@ pub fn reset(
     self: *BlockStreamDecoder,
     history: *[65536]u8,
     options: Options,
-) error{ Aliasing, SizeOverflow }!void {
+) error{ OverlappingStorage, SizeOverflow }!void {
     const limits = options.limits;
-    if (try overlaps(std.mem.asBytes(self), history)) return error.Aliasing;
+    if (try overlaps(std.mem.asBytes(self), history)) return error.OverlappingStorage;
     const dictionary = recovery.historySuffix(options.dictionary);
     if (try overlaps(
         dictionary,
         history,
-    ) or try overlaps(dictionary, std.mem.asBytes(self))) return error.Aliasing;
+    ) or try overlaps(dictionary, std.mem.asBytes(self))) return error.OverlappingStorage;
     self.* = .{
         .history = history,
         .write_position = 0,
@@ -168,12 +168,12 @@ pub fn counts(self: *const BlockStreamDecoder) Counts {
 pub fn setDictionary(
     self: *BlockStreamDecoder,
     dictionary: []const u8,
-) error{ NeedReset, InvalidState, Aliasing, SizeOverflow }!void {
+) error{ NeedReset, InvalidState, OverlappingStorage, SizeOverflow }!void {
     if (self.phase == .failed) return error.NeedReset;
     if (self.phase != .token or self.input_bytes != 0) return error.InvalidState;
     const bytes = recovery.historySuffix(dictionary);
-    if (try overlaps(bytes, self.history)) return error.Aliasing;
-    if (try overlaps(bytes, std.mem.asBytes(self))) return error.Aliasing;
+    if (try overlaps(bytes, self.history)) return error.OverlappingStorage;
+    if (try overlaps(bytes, std.mem.asBytes(self))) return error.OverlappingStorage;
     self.write_position = 0;
     self.available = 0;
     self.remember(bytes);
@@ -212,12 +212,12 @@ pub fn nextBlock(
 pub fn appendHistory(
     self: *BlockStreamDecoder,
     bytes: []const u8,
-) error{ NeedReset, InvalidState, Aliasing, SizeOverflow }!void {
+) error{ NeedReset, InvalidState, OverlappingStorage, SizeOverflow }!void {
     if (self.phase == .failed) return error.NeedReset;
     if (self.phase != .done and !(self.phase == .token and self.input_bytes == 0))
         return error.InvalidState;
-    if (try overlaps(bytes, self.history)) return error.Aliasing;
-    if (try overlaps(bytes, std.mem.asBytes(self))) return error.Aliasing;
+    if (try overlaps(bytes, self.history)) return error.OverlappingStorage;
+    if (try overlaps(bytes, std.mem.asBytes(self))) return error.OverlappingStorage;
     self.remember(bytes);
 }
 
@@ -227,11 +227,14 @@ pub fn step(self: *BlockStreamDecoder, input: InputFragment, output: []u8) Error
     if (self.phase == .failed) return error.NeedReset;
     errdefer self.phase = .failed;
     const state = std.mem.asBytes(self);
-    if (try overlaps(input.bytes, output)) return error.Aliasing;
+    if (try overlaps(input.bytes, output)) return error.OverlappingStorage;
     if (try overlaps(input.bytes, self.history) or try overlaps(output, self.history)) {
-        return error.Aliasing;
+        return error.OverlappingStorage;
     }
-    if (try overlaps(input.bytes, state) or try overlaps(output, state)) return error.Aliasing;
+    if (try overlaps(
+        input.bytes,
+        state,
+    ) or try overlaps(output, state)) return error.OverlappingStorage;
     if (self.final_input and input.bytes.len != 0) return error.InvalidState;
 
     // A container can admit a complete bounded block here. Keep ring maintenance and suspension out
@@ -609,7 +612,13 @@ test "LZ4 streaming finality limits poisoning aliasing and counter overflow" {
         decoder.step(.{ .bytes = &.{0xf0}, .final = true }, &output),
     );
     try decoder.reset(&history, .{ .limits = .{} });
-    try std.testing.expectError(error.Aliasing, decoder.step(.{ .bytes = history[0..1] }, &output));
+    const before = output;
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        decoder.step(.{ .bytes = history[0..1] }, &output),
+    );
+    try std.testing.expectEqualSlices(u8, &before, &output);
+    try std.testing.expectError(error.NeedReset, decoder.step(.{ .bytes = &block }, &output));
     try decoder.reset(&history, .{ .limits = .{} });
     decoder.input_bytes = std.math.maxInt(u64);
     try std.testing.expectError(error.CounterOverflow, decoder.step(.{ .bytes = &.{0} }, &output));
@@ -652,7 +661,7 @@ test "LZ4 complete options separate extent history and byte admission" {
     );
     // A reachable dictionary overlapping even unused destination capacity is still an alias.
     try std.testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         recovery.into(
             &wire,
             &output,

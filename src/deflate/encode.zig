@@ -32,7 +32,7 @@ pub const Error = error{
     /// Unsupported window or compression policy.
     InvalidOptions,
     /// Source, dictionary, output or scratch overlap where independent storage is required.
-    StorageOverlap,
+    OverlappingStorage,
     /// The destination cannot hold the complete stream.
     OutputTooSmall,
     /// An input, output or algorithmic work allowance was exhausted.

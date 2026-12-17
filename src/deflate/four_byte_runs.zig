@@ -1098,7 +1098,7 @@ pub const BlockEncoder = struct {
 
 /// Workspace-free encoding for bounded complete inputs using the zero-dominant run book.
 pub const short = struct {
-    pub const Error = error{ LimitExceeded, OutputTooSmall, StorageOverlap };
+    pub const Error = error{ LimitExceeded, OutputTooSmall, OverlappingStorage };
 
     /// Maximum input length accepted by into.
     pub const max_input_bytes = 2048;
@@ -1246,7 +1246,7 @@ pub const short = struct {
         );
         try std.testing.expect(std.mem.allEqual(u8, &output, 0xa5));
         const before = output;
-        try std.testing.expectError(error.StorageOverlap, into(output[0..16], &output));
+        try std.testing.expectError(error.OverlappingStorage, into(output[0..16], &output));
         try std.testing.expectEqualSlices(u8, &before, &output);
     }
 };
@@ -1255,12 +1255,12 @@ test {
     _ = short;
 }
 
-fn disjoint(a: []const u8, b: []const u8) error{StorageOverlap}!void {
+fn disjoint(a: []const u8, b: []const u8) error{OverlappingStorage}!void {
     if (a.len == 0 or b.len == 0) return;
     const x = @intFromPtr(a.ptr);
     const y = @intFromPtr(b.ptr);
     const overlap = if (x <= y) y - x < a.len else x - y < b.len;
-    if (overlap) return error.StorageOverlap;
+    if (overlap) return error.OverlappingStorage;
 }
 
 const window_bytes = 32768;

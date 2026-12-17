@@ -285,7 +285,7 @@ pub const Error = error{
 pub const AllocError = Error || std.mem.Allocator.Error;
 
 /// Caller storage is too small or overlaps the prepared inputs or scratch.
-pub const WriteError = error{ DestinationTooSmall, OverlappingBuffers };
+pub const WriteError = error{ DestinationTooSmall, OverlappingStorage };
 
 /// Preparation or caller storage failure.
 pub const IntoError = AllocError || WriteError;
@@ -408,7 +408,7 @@ test "one-block baseline JPEG matches authored marker and entropy bytes" {
     destination[0] = 128;
     corrupt.components = &.{.{ .id = 1, .samples = .{ .bytes = destination[0..1] } }};
     try testing.expectError(
-        error.OverlappingBuffers,
+        error.OverlappingStorage,
         into(allocator, corrupt, &destination, options),
     );
     try testing.expectEqual(128, destination[0]);

@@ -153,13 +153,13 @@ unused destination capacity is permitted.
 
 `Format.sampleCount` returns `Format.CountError`: `InvalidFormat` for an invalid bit count and
 `InvalidData` for an incomplete sample. `Format.validBitCount` returns the valid encoded bit count or
-`Format.Error` (`InvalidFormat`). Decoders also report `DestinationTooSmall` or `Aliasing` before
-writing; the `f32` and `f64` decoders report `InvalidSamples` for invalid float content.
+`Format.Error` (`InvalidFormat`). Decoders report `DestinationTooSmall` or `OverlappingStorage`
+before writing. the `f32` and `f64` decoders report `InvalidSamples` for invalid float content.
 `lpcm.int32` rejects float wire formats as `InvalidFormat`.
 
 Encoding validation reports `InvalidFormat` or `SizeOverflow`; it also reports `InvalidSamples`
 for rejected `f32` or `f64` samples, or `PrecisionLoss` for an inexact `i32` sample. Buffer
-encoding adds `DestinationTooSmall` and `Aliasing`. Writer operations report validation and
+encoding adds `DestinationTooSmall` and `OverlappingStorage`. Writer operations report validation and
 `std.Io.Writer` errors; they do not perform the buffer overlap check.
 
 Writer storage must be disjoint from input. A backend failure can leave a byte prefix buffered or

@@ -47,7 +47,7 @@ rejected trailing data independently when the enclosing format supplies those co
 output stays unchanged on success. An exact-output mismatch detected in the raw stream returns
 `InvalidStream`; the Adler-32 trailer has not necessarily been verified when that error is returned.
 
-Source, output and used workspaces must be disjoint; overlap returns `StorageOverlap`. Failures can
+Keep the source, output and workspaces separate to avoid `OverlappingStorage`. Failures can
 change output or scratch and return no progress counts; do not publish failed output. Byte and
 algorithmic work limits are explicit options. `encode.Options` directly describes compression,
 window, dictionary and limits; its output limit includes zlib framing.

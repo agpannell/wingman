@@ -39,11 +39,11 @@ pub fn bound(
 /// metadata cannot overlap output. The output prefix borrows the destination. Failure may change
 /// output and scratch and returns no partial result. No pointer or allocator survives this call.
 pub fn into(source: []const u8, output: []u8, workspace: *Workspace, options: Options) Error![]u8 {
-    if (overlaps(source, output)) return error.StorageOverlap;
-    if (overlaps(source, std.mem.asBytes(workspace))) return error.StorageOverlap;
-    if (overlaps(output, std.mem.asBytes(workspace))) return error.StorageOverlap;
+    if (overlaps(source, output)) return error.OverlappingStorage;
+    if (overlaps(source, std.mem.asBytes(workspace))) return error.OverlappingStorage;
+    if (overlaps(output, std.mem.asBytes(workspace))) return error.OverlappingStorage;
     inline for (.{ options.extra, options.name, options.comment }) |field| {
-        if (field) |bytes| if (overlaps(bytes, output)) return error.StorageOverlap;
+        if (field) |bytes| if (overlaps(bytes, output)) return error.OverlappingStorage;
     }
     var encoder: StreamEncoder = undefined;
     try encoder.reset(workspace, options);

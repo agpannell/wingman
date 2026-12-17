@@ -77,12 +77,12 @@ algorithm, including bytes beyond 192.
 `Xxh3Options.Error.InvalidSecret` for a shorter secret. The minimum length is available as
 `Xxh3Options.minimum_secret_length`. For streaming, use `resetWithOptions` on the actual destination
 state. It checks secret length before checking overlap with the complete state; `InvalidSecret` and
-`StorageOverlap` leave the state unchanged. A successful secret-mode reset borrows the secret: keep
+`OverlappingStorage` leave the state unchanged. A successful secret-mode reset borrows the secret: keep
 the full slice alive, immutable and disjoint from every mutable state copy until that copy is
 successfully reinitialized or no longer used. Failed reset retains any existing borrow. Seeded
 states own their internal derived bytes and can be moved or copied.
 
-Each XXH3 type exposes `ResetError`, combining `Xxh3Options.Error` with `StorageOverlap`.
+Each XXH3 type exposes `ResetError`, combining `Xxh3Options.Error` with `OverlappingStorage`.
 Complete hashing uses only `Xxh3Options.Error`; overlapping secret and input are valid there.
 
 ```zig

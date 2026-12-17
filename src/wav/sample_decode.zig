@@ -66,14 +66,14 @@ pub fn convert(format: Format, source: []const u8, destination: []f32) DecodeWor
             ) catch |err| switch (err) {
                 error.SizeOverflow => return error.SizeOverflow,
                 error.InvalidData, error.InvalidFormat => return error.InvalidWave,
-                error.DestinationTooSmall, error.Aliasing => unreachable,
+                error.DestinationTooSmall, error.OverlappingStorage => unreachable,
             };
         },
         .lpcm => |pcm| {
             _ = lpcm.decodeInto(source, destination, pcm.sample_format) catch |err| switch (err) {
                 error.InvalidSamples => return error.InvalidSamples,
                 error.InvalidFormat, error.InvalidData => return error.InvalidWave,
-                error.DestinationTooSmall, error.Aliasing => unreachable,
+                error.DestinationTooSmall, error.OverlappingStorage => unreachable,
             };
         },
     }

@@ -45,7 +45,7 @@ Use the empty default for ordinary IMA input.
 | `format.frameCount(byte_count)` | Whole decoded frame count after geometry/extent checks |
 | `decodeInto(source, destination, format)` | All frames, returned as the used `[]f32` prefix |
 | `decodePrefixInto(source, destination, frames, format)` | Requested whole-frame prefix, after validating all input |
-| `DecodeError` | `InvalidFormat`, `InvalidData`, `SizeOverflow`, `DestinationTooSmall` or `Aliasing` |
+| `DecodeError` | `InvalidFormat`, `InvalidData`, `SizeOverflow`, `DestinationTooSmall` or `OverlappingStorage` |
 
 Use `format.validate()` to admit block geometry before data is available. It returns `Format.Error`:
 `InvalidFormat` or `SizeOverflow`. `format.frameCount(byte_count)` also checks complete-block extent
@@ -205,7 +205,7 @@ Admission and content checks occur in this order:
 1. Validate format and complete-block geometry; reject counts that overflow `usize`.
 2. Reject `InvalidData` if the requested prefix exceeds the full frame count.
 3. Check sample-count arithmetic, then reject insufficient destination capacity.
-4. Reject `Aliasing` if source or coefficients overlap the **used output's byte span**.
+4. Reject `OverlappingStorage` if source or coefficients overlap the **used output's byte span**.
 5. Validate and decode every block, returning the prefix only on success.
 
 Capacity and alias refusals leave the entire destination unchanged. Touching spans are disjoint;

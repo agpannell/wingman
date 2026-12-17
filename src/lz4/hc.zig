@@ -124,9 +124,9 @@ pub fn into(source: []const u8, output: []u8, workspace: *Workspace, options: Op
     const bound = try encoding.bound(source.len);
     const dict = dictionary[dictionary.len - @min(dictionary.len, maximum_distance) ..];
     const scratch = std.mem.asBytes(workspace);
-    if (overlaps(source, output)) return error.Aliasing;
-    if (overlaps(source, scratch) or overlaps(output, scratch)) return error.Aliasing;
-    if (overlaps(dict, output) or overlaps(dict, scratch)) return error.Aliasing;
+    if (overlaps(source, output)) return error.OverlappingStorage;
+    if (overlaps(source, scratch) or overlaps(output, scratch)) return error.OverlappingStorage;
+    if (overlaps(dict, output) or overlaps(dict, scratch)) return error.OverlappingStorage;
     if (output.len < bound) return error.OutputTooSmall;
 
     workspace.stats = .{};
@@ -708,7 +708,7 @@ test "LZ4 HC bounded parsing dictionaries budgets and clearing" {
         );
     }
     try std.testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         into(source[0..20], &source, workspace, .{ .dictionary = &.{} }),
     );
     workspace.clear();

@@ -44,21 +44,21 @@ pub const Iterator = struct {
 
     /// Decodes the next member into caller storage, without allocation.
     pub fn next(self: *Iterator, output: []u8, workspace: *deflate.decode.Workspace) Error!?Member {
-        if (overlaps(std.mem.asBytes(self), self.source)) return error.StorageOverlap;
-        if (overlaps(std.mem.asBytes(self), output)) return error.StorageOverlap;
+        if (overlaps(std.mem.asBytes(self), self.source)) return error.OverlappingStorage;
+        if (overlaps(std.mem.asBytes(self), output)) return error.OverlappingStorage;
         if (overlaps(
             std.mem.asBytes(self),
             std.mem.asBytes(workspace),
-        )) return error.StorageOverlap;
+        )) return error.OverlappingStorage;
         if (self.position == self.source.len) return null;
         if (self.position > self.source.len) return error.InvalidStream;
         const source = self.source[self.position..];
         const parsed = try Header.parse(source, self.header_limits);
         // Header parsing has the same priority as metadata iteration's admission. Refuse overlap
         // across the complete encoded span before raw payload decoding changes output or tables.
-        if (overlaps(source, output)) return error.StorageOverlap;
-        if (overlaps(source, std.mem.asBytes(workspace))) return error.StorageOverlap;
-        if (overlaps(output, std.mem.asBytes(workspace))) return error.StorageOverlap;
+        if (overlaps(source, output)) return error.OverlappingStorage;
+        if (overlaps(source, std.mem.asBytes(workspace))) return error.OverlappingStorage;
+        if (overlaps(output, std.mem.asBytes(workspace))) return error.OverlappingStorage;
         const result = try member_decoding.verify(source, output, workspace, parsed, .{});
         // Include header/trailer bytes in the complete member's default u64 work allowance.
         if (result.consumed > std.math.maxInt(
@@ -106,7 +106,7 @@ test "gzip iteration admits headers before overlapping payload storage" {
     try std.testing.expectError(error.HeaderTooLong, iterator.next(source[41..], workspace));
     try std.testing.expectEqual(0, iterator.position);
     iterator.header_limits = .{};
-    try std.testing.expectError(error.StorageOverlap, iterator.next(source[41..], workspace));
+    try std.testing.expectError(error.OverlappingStorage, iterator.next(source[41..], workspace));
     try std.testing.expectEqual(0, iterator.position);
     try std.testing.expectEqualSlices(u8, &fixtures.optional_fields, &source);
 

@@ -114,7 +114,7 @@ fn encodeFastFrame(
 ) Error![]u8 {
     var encoder: FrameStreamEncoder = undefined;
     try encoder.reset(storage, options);
-    if (try overlaps(source, output)) return error.Aliasing;
+    if (try overlaps(source, output)) return error.OverlappingStorage;
     try storage_checks.checkEncoder(std.mem.asBytes(&encoder), storage.workspace, null, source);
     try storage_checks.checkEncoder(std.mem.asBytes(&encoder), storage.workspace, null, output);
 
@@ -196,7 +196,7 @@ fn encodeFastFrame(
 
 /// Application metadata carried in standard skippable frames; decoding counts and skips it.
 pub const skippable = struct {
-    pub const Error = error{ InputTooLarge, SizeOverflow, Aliasing, OutputTooSmall };
+    pub const Error = error{ InputTooLarge, SizeOverflow, OverlappingStorage, OutputTooSmall };
 
     /// Builds the eight-byte header of a skippable frame. Emit this copied value followed by
     /// exactly payload_size application bytes when writing fragments.
@@ -213,7 +213,7 @@ pub const skippable = struct {
     pub fn into(payload: []const u8, output: []u8, tag: u4) skippable.Error![]u8 {
         if (payload.len > std.math.maxInt(u32)) return error.InputTooLarge;
         const size = std.math.add(usize, payload.len, 8) catch return error.SizeOverflow;
-        if (try overlaps(payload, output)) return error.Aliasing;
+        if (try overlaps(payload, output)) return error.OverlappingStorage;
         if (output.len < size) return error.OutputTooSmall;
         const wire_header = header(@intCast(payload.len), tag);
         @memcpy(output[0..8], &wire_header);
@@ -231,7 +231,10 @@ pub const skippable = struct {
         const result = try test_decode.into(bytes, &.{}, .{});
         try std.testing.expectEqual(1, result.skippable_frames);
         try std.testing.expectError(error.OutputTooSmall, skippable.into("abc", output[0..10], 0));
-        try std.testing.expectError(error.Aliasing, skippable.into(output[0..3], &output, 0));
+        try std.testing.expectError(
+            error.OverlappingStorage,
+            skippable.into(output[0..3], &output, 0),
+        );
     }
 };
 

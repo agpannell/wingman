@@ -806,7 +806,7 @@ fn expandZlib(
         .{},
     ) catch |err| return switch (err) {
         error.OutputTooSmall => error.OutputTooSmall,
-        error.StorageOverlap => error.StorageOverlap,
+        error.OverlappingStorage => error.OverlappingStorage,
         // Metadata never supplies a preset dictionary or a resumable owner. Framing/dictionary
         // failures therefore remain the metadata expansion's ordinary invalid-stream diagnostic.
         else => error.InvalidStream,

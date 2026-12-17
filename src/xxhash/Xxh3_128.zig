@@ -25,7 +25,7 @@ state: Xxh3State,
 /// Reset validates the options and the secret's separation from the complete destination state.
 pub const ResetError = Xxh3Options.Error || error{
     /// The borrowed secret overlaps this state's storage.
-    StorageOverlap,
+    OverlappingStorage,
 };
 
 /// Starts or restarts a stream with any 64-bit seed in caller-owned storage, which may be
@@ -44,7 +44,7 @@ pub fn resetWithOptions(self: *Xxh3_128, options: Xxh3Options) ResetError!void {
         .seed => |seed| self.reset(seed),
         .secret => |secret| {
             if (secret.len < Xxh3Options.minimum_secret_length) return error.InvalidSecret;
-            if (overlaps(secret, std.mem.asBytes(self))) return error.StorageOverlap;
+            if (overlaps(secret, std.mem.asBytes(self))) return error.OverlappingStorage;
             self.state.resetSecret(secret);
         },
     }
@@ -169,7 +169,7 @@ test "failed option reset preserves the state" {
     try testing.expectEqual(before, state.final());
     const self_bytes = std.mem.asBytes(&state);
     try testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         state.resetWithOptions(.{ .mode = .{ .secret = self_bytes[0..136] } }),
     );
     try testing.expectEqual(before, state.final());
@@ -316,7 +316,7 @@ test "overlap admission leaves caller storage untouched" {
     );
     try testing.expectEqualSlices(u8, &before, raw);
     try testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         state.resetWithOptions(.{ .mode = .{ .secret = raw[0..136] } }),
     );
     try testing.expectEqualSlices(u8, &before, raw);

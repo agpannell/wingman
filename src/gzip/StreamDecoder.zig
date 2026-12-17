@@ -80,7 +80,7 @@ pub const Progress = struct {
 pub const Error = error{
     InvalidStream,
     LimitExceeded,
-    StorageOverlap,
+    OverlappingStorage,
     HeaderTooLong,
     Truncated,
     NeedReset,
@@ -156,7 +156,11 @@ members: u64 = 0,
 /// Starts fresh state without clearing reservations. Capture buffers must remain stable until the
 /// next reset or end of use. Invalid reservations are refused before setup; setup must succeed
 /// before any other method.
-pub fn reset(self: *StreamDecoder, storage: Storage, options: Options) error{StorageOverlap}!void {
+pub fn reset(
+    self: *StreamDecoder,
+    storage: Storage,
+    options: Options,
+) error{OverlappingStorage}!void {
     const workspace = storage.workspace;
     const history = storage.history;
     const reservations = [_][]const u8{
@@ -166,17 +170,17 @@ pub fn reset(self: *StreamDecoder, storage: Storage, options: Options) error{Sto
     };
     inline for (reservations, 0..) |a, i| {
         inline for (reservations[i + 1 ..]) |b| {
-            if (overlaps(a, b)) return error.StorageOverlap;
+            if (overlaps(a, b)) return error.OverlappingStorage;
         }
     }
     if (storage.capture) |capture| {
         const buffers = [_][]u8{ capture.extra, capture.name, capture.comment };
         inline for (buffers, 0..) |a, i| {
             inline for (reservations) |b| {
-                if (overlaps(a, b)) return error.StorageOverlap;
+                if (overlaps(a, b)) return error.OverlappingStorage;
             }
             inline for (buffers[i + 1 ..]) |b| {
-                if (overlaps(a, b)) return error.StorageOverlap;
+                if (overlaps(a, b)) return error.OverlappingStorage;
             }
         }
     }
@@ -192,7 +196,7 @@ pub fn reset(self: *StreamDecoder, storage: Storage, options: Options) error{Sto
     ) catch |failure| switch (failure) {
         // The default full window is valid and no dictionary is requested.
         error.InvalidOptions => unreachable,
-        error.StorageOverlap => return error.StorageOverlap,
+        error.OverlappingStorage => return error.OverlappingStorage,
     };
 }
 
@@ -242,21 +246,21 @@ pub fn step(self: *StreamDecoder, input: Input, output: []u8) Error!Progress {
     };
 }
 
-fn admit(self: *StreamDecoder, source: []const u8, output: []u8) error{StorageOverlap}!void {
-    if (overlaps(source, output)) return error.StorageOverlap;
+fn admit(self: *StreamDecoder, source: []const u8, output: []u8) error{OverlappingStorage}!void {
+    if (overlaps(source, output)) return error.OverlappingStorage;
     const reservations = .{
         std.mem.asBytes(self),
         std.mem.asBytes(self.storage.workspace),
         @as([]u8, self.storage.history),
     };
     inline for (reservations) |reservation| {
-        if (overlaps(source, reservation)) return error.StorageOverlap;
-        if (overlaps(output, reservation)) return error.StorageOverlap;
+        if (overlaps(source, reservation)) return error.OverlappingStorage;
+        if (overlaps(output, reservation)) return error.OverlappingStorage;
     }
     if (self.storage.capture) |capture| {
         inline for (.{ capture.extra, capture.name, capture.comment }) |buffer| {
-            if (overlaps(source, buffer)) return error.StorageOverlap;
-            if (overlaps(output, buffer)) return error.StorageOverlap;
+            if (overlaps(source, buffer)) return error.OverlappingStorage;
+            if (overlaps(output, buffer)) return error.OverlappingStorage;
         }
     }
 }
@@ -441,7 +445,7 @@ fn advance(self: *StreamDecoder, supplied_input: Input, supplied_output: []u8) E
             ) catch |failure| switch (failure) {
                 // Each independent member uses the default full window without a dictionary.
                 error.InvalidOptions => unreachable,
-                error.StorageOverlap => return error.StorageOverlap,
+                error.OverlappingStorage => return error.OverlappingStorage,
             };
             self.checksum = Crc32IsoHdlc.init();
             self.header_checksum = Crc32IsoHdlc.init();

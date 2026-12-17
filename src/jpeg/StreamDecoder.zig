@@ -93,7 +93,7 @@ pub const Phase = enum {
 };
 
 /// Invalid inherited table definitions, or a reusable table set overlapping decoder storage.
-pub const ResetError = CodingTables.DefinitionError || error{OverlappingBuffers};
+pub const ResetError = CodingTables.DefinitionError || error{OverlappingStorage};
 
 /// Framing, reconstruction, ownership, resource, EOF or lifecycle failure.
 pub const StepError = decode.AllocError || error{InvalidState};
@@ -107,7 +107,7 @@ pub fn reset(self: *StreamDecoder, allocator: std.mem.Allocator, options: Option
         if (byte_ranges.overlaps(
             std.mem.asBytes(self),
             bytes,
-        ) or self.overlapsBacking(bytes)) return error.OverlappingBuffers;
+        ) or self.overlapsBacking(bytes)) return error.OverlappingStorage;
     }
     const definitions = if (options.rgba.decode.tables) |saved| saved.* else decode.Tables{};
     try CodingTables.validateDefinitions(&definitions);
@@ -174,12 +174,12 @@ fn advance(self: *StreamDecoder, allocator: std.mem.Allocator, input: Input) Ste
     if (byte_ranges.overlaps(
         input.bytes,
         std.mem.asBytes(self),
-    ) or self.overlapsBacking(input.bytes)) return error.OverlappingBuffers;
+    ) or self.overlapsBacking(input.bytes)) return error.OverlappingStorage;
     if (self.options.rgba.decode.tables) |saved| {
         if (byte_ranges.overlaps(
             input.bytes,
             std.mem.asBytes(saved),
-        )) return error.OverlappingBuffers;
+        )) return error.OverlappingStorage;
     }
     var consumed: usize = 0;
     if (self.phase != .rows) {

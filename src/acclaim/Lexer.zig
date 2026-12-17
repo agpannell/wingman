@@ -112,7 +112,7 @@ pub const ParseError = error{
     DuplicateChannels,
     ChannelCount,
     LimitExceeded,
-    AliasedStorage,
+    OverlappingStorage,
 };
 
 /// Byte offset and one-based line of a parse failure. Success and OutOfMemory leave this record
@@ -160,7 +160,7 @@ pub fn admit(source: []const u8, diagnostic: ?*Diagnostic, limits: ParseLimits) 
             source_address < source.len else source_address - diagnostic_address < @sizeOf(
             Diagnostic,
         ))) {
-            return error.AliasedStorage;
+            return error.OverlappingStorage;
         }
     }
     if (source.len > limits.input_bytes) {
@@ -218,6 +218,6 @@ test "decimal grammar and input limits do not admit extensions or overlong lines
     var bytes: [128]u8 align(@alignOf(Diagnostic)) = @splat(0xa5);
     const before = bytes;
     const diagnostic: *Diagnostic = @ptrCast(&bytes);
-    try testing.expectError(error.AliasedStorage, admit(&bytes, diagnostic, .{}));
+    try testing.expectError(error.OverlappingStorage, admit(&bytes, diagnostic, .{}));
     try testing.expectEqualSlices(u8, &before, &bytes);
 }

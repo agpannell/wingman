@@ -101,7 +101,7 @@ pub const StepError = error{
     /// A configured cumulative input/output/work allowance was exhausted.
     LimitExceeded,
     /// Owner, fragments or external reservations overlap.
-    StorageOverlap,
+    OverlappingStorage,
     /// Final input ended before the raw stream's end marker.
     Truncated,
     /// A previous step failed; call `StreamDecoder.reset` before continuing.
@@ -193,7 +193,7 @@ pub fn reset(
     self: *StreamDecoder,
     storage: Storage,
     options: Options,
-) error{ InvalidOptions, StorageOverlap }!void {
+) error{ InvalidOptions, OverlappingStorage }!void {
     const workspace = storage.workspace;
     const history = storage.history;
     const limits = options.limits;
@@ -238,7 +238,7 @@ pub fn limitWork(self: *StreamDecoder, remaining_units: u64) void {
 pub fn setDictionary(
     self: *StreamDecoder,
     dictionary: []const u8,
-) error{ NeedReset, InvalidState, StorageOverlap }!void {
+) error{ NeedReset, InvalidState, OverlappingStorage }!void {
     if (self.failed) {
         @branchHint(.unlikely);
         return error.NeedReset;
@@ -265,7 +265,10 @@ pub fn step(self: *StreamDecoder, input: Input, output: []u8) StepError!Progress
     };
 }
 
-fn seed(self: *StreamDecoder, dictionary: []const u8) error{ InvalidState, StorageOverlap }!void {
+fn seed(
+    self: *StreamDecoder,
+    dictionary: []const u8,
+) error{ InvalidState, OverlappingStorage }!void {
     if (self.started) return error.InvalidState;
     try self.admit(dictionary, &.{});
     const count = @min(dictionary.len, self.window_bytes);
@@ -274,7 +277,7 @@ fn seed(self: *StreamDecoder, dictionary: []const u8) error{ InvalidState, Stora
     self.history_position = count & 32767;
 }
 
-fn admit(self: *StreamDecoder, source: []const u8, output: []u8) error{StorageOverlap}!void {
+fn admit(self: *StreamDecoder, source: []const u8, output: []u8) error{OverlappingStorage}!void {
     try disjoint(source, output);
     const reservations = .{
         std.mem.asBytes(self),
@@ -702,7 +705,7 @@ test "decoder reset admits dictionary before replacing the owner" {
     const before = owner_bytes[0..@sizeOf(u64)].*;
     const storage: Storage = .{ .workspace = new_workspace, .history = new_history };
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         decoder.reset(storage, .{ .dictionary = owner_bytes }),
     );
     try std.testing.expectEqualSlices(u8, &before, owner_bytes);
@@ -711,14 +714,14 @@ test "decoder reset admits dictionary before replacing the owner" {
     // valid source when reset installs separate storage and copies its bytes.
     @memset(new_history[0..8], 0xa5);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         decoder.reset(storage, .{ .dictionary = new_history[0..8] }),
     );
     try std.testing.expect(std.mem.allEqual(u8, new_history[0..8], 0xa5));
     const workspace_bytes = std.mem.asBytes(new_workspace);
     @memset(workspace_bytes[0..8], 0xa5);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         decoder.reset(storage, .{ .dictionary = workspace_bytes[0..8] }),
     );
     try std.testing.expect(std.mem.allEqual(u8, workspace_bytes[0..8], 0xa5));
@@ -1228,8 +1231,8 @@ test "new canonical wires retain exact fragmented recovery after direct workspac
     }
 }
 
-fn disjoint(first: []const u8, second: []const u8) error{StorageOverlap}!void {
-    if (byte_ranges.overlaps(first, second)) return error.StorageOverlap;
+fn disjoint(first: []const u8, second: []const u8) error{OverlappingStorage}!void {
+    if (byte_ranges.overlaps(first, second)) return error.OverlappingStorage;
 }
 
 test "container work allowance only tightens and cannot recover failed state" {

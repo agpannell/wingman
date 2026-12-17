@@ -32,7 +32,7 @@ pub const PoseError = error{
     InvalidScale,
     InvalidFrame,
     OutputTooSmall,
-    AliasedStorage,
+    OverlappingStorage,
     NonFiniteResult,
 };
 
@@ -173,9 +173,9 @@ fn admit(
     if (overlaps(
         bytes,
         std.mem.sliceAsBytes(frame.skeleton.joints),
-    ) or overlaps(bytes, std.mem.sliceAsBytes(frame.values))) return error.AliasedStorage;
+    ) or overlaps(bytes, std.mem.sliceAsBytes(frame.values))) return error.OverlappingStorage;
     for (frame.skeleton.joints) |joint| {
-        if (joint.name) |name| if (overlaps(bytes, name)) return error.AliasedStorage;
+        if (joint.name) |name| if (overlaps(bytes, name)) return error.OverlappingStorage;
     }
     for (frame.values) |value| if (!std.math.isFinite(value)) return error.InvalidFrame;
     return destination[0..frame.skeleton.joints.len];
@@ -466,7 +466,7 @@ test "BVH alias admission includes the entire offered destination and copied joi
     var frame = motion.frame(0).?;
     const values: [*]const f64 = @ptrCast(&output[3]);
     frame.values = values[0..9];
-    try std.testing.expectError(error.AliasedStorage, globalPoseInto(frame, &output, .{}));
+    try std.testing.expectError(error.OverlappingStorage, globalPoseInto(frame, &output, .{}));
     for (output) |value|
         try std.testing.expectEqualDeep(RigidTransform.identity, value);
     _ = try globalPoseInto(frame, output[0..3], .{});
@@ -485,13 +485,13 @@ test "BVH alias admission includes the entire offered destination and copied joi
         @alignCast(@constCast(named.skeleton.source.ptr)),
     );
     try std.testing.expectError(
-        error.AliasedStorage,
+        error.OverlappingStorage,
         localPoseInto(named.frame(0).?, name_output[0..1], .{}),
     );
     try std.testing.expectEqualSlices(u8, &original, &backing);
     const joint_output: [*]RigidTransform = @ptrCast(@alignCast(&backing));
     try std.testing.expectError(
-        error.AliasedStorage,
+        error.OverlappingStorage,
         globalPoseInto(
             named.frame(0).?,
             joint_output[0 .. backing.len / @sizeOf(RigidTransform)],

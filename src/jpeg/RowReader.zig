@@ -38,7 +38,7 @@ pub fn open(
         if (byte_ranges.overlaps(
             std.mem.asBytes(tables),
             source.bytes,
-        )) return error.OverlappingBuffers;
+        )) return error.OverlappingStorage;
     }
     const converter = try RgbaRenderer.prepare(source, layout, options.color, options.upsampling);
     const region = try FrameLayout.selectImageRegion(

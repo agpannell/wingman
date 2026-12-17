@@ -74,7 +74,7 @@ pub fn deinit(self: *Motion, allocator: std.mem.Allocator) void {
 /// clips need a complete first frame and carry omitted segments forward. Duplicate/unknown names
 /// and any channel-count mismatch fail, including in the final frame. Failure frees partial
 /// allocations and publishes no owner. Success and OutOfMemory leave diagnostics unchanged. A
-/// diagnostic overlapping input is refused with AliasedStorage without writing it; other parse
+/// diagnostic overlapping input is refused with OverlappingStorage without writing it; other parse
 /// failures set it.
 pub fn parseAlloc(
     allocator: std.mem.Allocator,

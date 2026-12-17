@@ -39,7 +39,7 @@ pub const Error = error{
     InvalidOptions,
     LimitExceeded,
     OutputTooSmall,
-    StorageOverlap,
+    OverlappingStorage,
     WrongDictionary,
     Truncated,
     CounterOverflow,
@@ -91,9 +91,9 @@ pub fn into(source: []const u8, output: []u8, storage: Storage, options: Options
         break :blk Result{ .consumed = consumed, .produced = progress.produced };
     } else blk: {
         const workspace = storage.workspace;
-        if (overlaps(source, output)) return error.StorageOverlap;
-        if (overlaps(source, std.mem.asBytes(workspace))) return error.StorageOverlap;
-        if (overlaps(output, std.mem.asBytes(workspace))) return error.StorageOverlap;
+        if (overlaps(source, output)) return error.OverlappingStorage;
+        if (overlaps(source, std.mem.asBytes(workspace))) return error.OverlappingStorage;
+        if (overlaps(output, std.mem.asBytes(workspace))) return error.OverlappingStorage;
         const admitted: usize = @intCast(@min(source.len, limits.input_bytes, limits.work_units));
         break :blk decodeBuffer(
             source[0..admitted],
@@ -821,18 +821,18 @@ test "zlib framing admission rejects unsupported headers and overlapping spans" 
         // The raw payload is disjoint from these two bytes; wrapper admission must check the header
         // as part of the complete input span.
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             into(&source, source[0..2], .{ .workspace = workspace }, .{ .output_size = extent }),
         );
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             into(&source, state, .{ .workspace = workspace }, .{ .output_size = extent }),
         );
         try std.testing.expectEqualSlices(u8, &original, &source);
         try std.testing.expect(std.mem.allEqual(u8, state, 0x6d));
         @memcpy(state[0..source.len], &source);
         try std.testing.expectError(
-            error.StorageOverlap,
+            error.OverlappingStorage,
             into(
                 state[0..source.len],
                 &output,

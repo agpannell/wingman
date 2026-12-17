@@ -82,7 +82,7 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
             /// Unsupported window/profile configuration or another invalid encoding option.
             InvalidOptions,
             /// Source, output, dictionary or scratch overlap where independent storage is required.
-            StorageOverlap,
+            OverlappingStorage,
         };
 
         /// Framing-loan and stream-boundary failures.
@@ -94,7 +94,7 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
         };
 
         /// Preset-history attachment can also refuse overlapping storage.
-        pub const DictionaryError = StateError || error{StorageOverlap};
+        pub const DictionaryError = StateError || error{OverlappingStorage};
 
         /// Processing failures include lifecycle, storage and cumulative admission errors.
         pub const StepError = DictionaryError || error{
@@ -315,7 +315,10 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
             };
         }
 
-        fn attach(self: *Self, dictionary: []const u8) error{ InvalidState, StorageOverlap }!void {
+        fn attach(
+            self: *Self,
+            dictionary: []const u8,
+        ) error{ InvalidState, OverlappingStorage }!void {
             if (self.started or self.framing_output_borrowed) return error.InvalidState;
             try disjoint(dictionary, std.mem.asBytes(self));
             try disjoint(dictionary, std.mem.asBytes(self.workspace));
@@ -498,12 +501,12 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
     };
 }
 
-pub fn disjoint(a: []const u8, b: []const u8) error{StorageOverlap}!void {
+pub fn disjoint(a: []const u8, b: []const u8) error{OverlappingStorage}!void {
     if (a.len == 0 or b.len == 0) return;
     const x = @intFromPtr(a.ptr);
     const y = @intFromPtr(b.ptr);
     const overlap = if (x <= y) y - x < a.len else x - y < b.len;
-    if (overlap) return error.StorageOverlap;
+    if (overlap) return error.OverlappingStorage;
 }
 
 test "encoder state transfers while a latched finish drains pending output" {
@@ -1033,7 +1036,7 @@ test "encoder reset admits dictionary before replacing the owner" {
     const owner_bytes = std.mem.asBytes(&encoder.stats.input_bytes);
     const before = owner_bytes[0..@sizeOf(u64)].*;
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         encoder.reset(new_workspace, .{ .dictionary = owner_bytes }),
     );
     try std.testing.expectEqualSlices(u8, &before, owner_bytes);
@@ -1042,7 +1045,7 @@ test "encoder reset admits dictionary before replacing the owner" {
     // dictionary because it does not overlap the new reservations.
     @memset(new_workspace.data[0..8], 0xa5);
     try std.testing.expectError(
-        error.StorageOverlap,
+        error.OverlappingStorage,
         encoder.reset(new_workspace, .{ .dictionary = new_workspace.data[0..8] }),
     );
     try std.testing.expect(std.mem.allEqual(u8, new_workspace.data[0..8], 0xa5));
@@ -1249,7 +1252,10 @@ test "stored finishes preserve flush accounting limit failures and overlap refus
     }
     try encoder.reset(workspace, .{ .compression = .{ .level = 0 } });
     output[0] = 'A';
-    try std.testing.expectError(error.StorageOverlap, encoder.step(output[0..1], &output, .finish));
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        encoder.step(output[0..1], &output, .finish),
+    );
     try std.testing.expectError(error.NeedReset, encoder.step(&.{}, &output, .finish));
 }
 
@@ -1481,7 +1487,7 @@ test "encoder bounds limits overlap failure reset and clearing are explicit" {
     );
     try std.testing.expectError(error.LimitExceeded, encoder.step("A", &wire, .finish));
     try encoder.reset(encoder_workspace, .{});
-    try std.testing.expectError(error.StorageOverlap, encoder.step(wire[0..3], &wire, .finish));
+    try std.testing.expectError(error.OverlappingStorage, encoder.step(wire[0..3], &wire, .finish));
     try encoder.reset(encoder_workspace, .{});
     try std.testing.expectEqual(.need_input, (try encoder.step("abc", &.{}, .process)).status);
     try std.testing.expectError(error.InvalidState, encoder.setDictionary("dictionary"));

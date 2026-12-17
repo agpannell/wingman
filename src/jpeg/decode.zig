@@ -75,7 +75,7 @@ pub const RgbaOptions = struct {
 pub const Error = PictureDecoder.Error || RgbaRenderer.Error || ImageRegion.Error || error{
     SamplePrecisionTooWide,
     OutputBudgetExceeded,
-    OverlappingBuffers,
+    OverlappingStorage,
     InvalidStride,
 };
 
@@ -286,7 +286,7 @@ pub fn rgbaInto(
     if (destination.len < plan.target.pixel_span) return error.DestinationTooSmall;
     const output = destination[0..plan.target.pixel_span];
     const output_bytes = std.mem.sliceAsBytes(output);
-    if (byte_ranges.overlaps(output_bytes, source.bytes)) return error.OverlappingBuffers;
+    if (byte_ranges.overlaps(output_bytes, source.bytes)) return error.OverlappingStorage;
     try checkTableOverlap(source.bytes, options.decode.tables, output_bytes);
     try plan.read(Channel, scratch_allocator, source, output, options.decode);
     return plan.target.view(Channel, output);
@@ -339,7 +339,7 @@ pub fn thumbnailInto(
     if (destination.len < target.pixel_span) return error.DestinationTooSmall;
     const output = destination[0..target.pixel_span];
     const bytes = std.mem.sliceAsBytes(output);
-    if (byte_ranges.overlaps(bytes, thumbnail.parent_bytes)) return error.OverlappingBuffers;
+    if (byte_ranges.overlaps(bytes, thumbnail.parent_bytes)) return error.OverlappingStorage;
     try checkTableOverlap(thumbnail.parent_bytes, options.decode.tables, bytes);
     if (thumbnail.storage == .jpeg) {
         return rgbaInto(
@@ -391,7 +391,7 @@ fn checkTableOverlap(source_bytes: []const u8, retained: ?*Tables, output: []con
         if (byte_ranges.overlaps(
             table_bytes,
             source_bytes,
-        ) or byte_ranges.overlaps(table_bytes, output)) return error.OverlappingBuffers;
+        ) or byte_ranges.overlaps(table_bytes, output)) return error.OverlappingStorage;
     }
 }
 
@@ -1943,7 +1943,7 @@ test "JFIF and JFXX thumbnails select packed RGB, palette and JPEG pixels" {
     var reusable: Tables = .{};
     const overlapping = std.mem.bytesAsSlice([4]u8, std.mem.asBytes(&reusable)[0..4]);
     try testing.expectError(
-        error.OverlappingBuffers,
+        error.OverlappingStorage,
         thumbnailInto(
             u8,
             testing.allocator,

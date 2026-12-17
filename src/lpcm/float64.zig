@@ -14,13 +14,17 @@ const testing = std.testing;
 const Format = @import("Format.zig");
 
 /// Invalid representation or extent, insufficient or overlapping output, or invalid float input.
-pub const DecodeError = Format.CountError || error{ DestinationTooSmall, Aliasing, InvalidSamples };
+pub const DecodeError = Format.CountError || error{
+    DestinationTooSmall,
+    OverlappingStorage,
+    InvalidSamples,
+};
 
 /// Invalid representation, unrepresentable extent, or invalid or unrepresentable samples.
 pub const ValidateError = Format.Error || error{ InvalidSamples, SizeOverflow };
 
 /// Encoding also rejects insufficient or aliased output.
-pub const EncodeError = ValidateError || error{ DestinationTooSmall, Aliasing };
+pub const EncodeError = ValidateError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Decodes into a borrowed f64 prefix. Integer and finite float32 inputs are exact. Float64 wire
 /// values retain their bits, including signed zero. Format, extent, capacity and used-output
@@ -35,7 +39,7 @@ pub fn decodeInto(source: []const u8, destination: []f64, format: Format) Decode
     if (destination.len < count) return error.DestinationTooSmall;
 
     const output = destination[0..count];
-    if (memory.overlaps(source, std.mem.sliceAsBytes(output))) return error.Aliasing;
+    if (memory.overlaps(source, std.mem.sliceAsBytes(output))) return error.OverlappingStorage;
 
     if (format.encoding == .signed32 and bits == 32) {
         switch (format.endian) {
@@ -277,7 +281,7 @@ pub fn encodeInto(source: []const f64, destination: []u8, format: Format) Encode
     const bytes = source.len * format.encoding.byteCount();
     if (destination.len < bytes) return error.DestinationTooSmall;
     const output = destination[0..bytes];
-    if (memory.overlaps(std.mem.sliceAsBytes(source), output)) return error.Aliasing;
+    if (memory.overlaps(std.mem.sliceAsBytes(source), output)) return error.OverlappingStorage;
     encodeSamples(source, output, format);
     return output;
 }
@@ -485,7 +489,7 @@ test "binary64 writing handles unaligned storage, overlap and Writer prefixes" {
         var overlap = source;
         const before = overlap;
         try testing.expectError(
-            error.Aliasing,
+            error.OverlappingStorage,
             encodeInto(&overlap, std.mem.sliceAsBytes(&overlap), format),
         );
         try testing.expectEqualSlices(

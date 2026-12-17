@@ -160,13 +160,16 @@ pub fn reset(
     self: *FrameStreamDecoder,
     workspace: *FrameDecodeWorkspace,
     options: Options,
-) error{ Aliasing, SizeOverflow }!void {
+) error{ OverlappingStorage, SizeOverflow }!void {
     const state = std.mem.asBytes(self);
     const storage = std.mem.asBytes(workspace);
-    if (try overlaps(state, storage)) return error.Aliasing;
+    if (try overlaps(state, storage)) return error.OverlappingStorage;
     if (options.dictionary) |dict| {
         const bytes = format.dictionarySuffix(dict.bytes);
-        if (try overlaps(bytes, state) or try overlaps(bytes, storage)) return error.Aliasing;
+        if (try overlaps(
+            bytes,
+            state,
+        ) or try overlaps(bytes, storage)) return error.OverlappingStorage;
     }
 
     self.* = .{
@@ -202,13 +205,13 @@ pub fn setDictionary(
     self: *FrameStreamDecoder,
     id: u32,
     bytes: []const u8,
-) error{ NeedReset, InvalidState, WrongDictionary, Aliasing, SizeOverflow }!void {
+) error{ NeedReset, InvalidState, WrongDictionary, OverlappingStorage, SizeOverflow }!void {
     if (self.phase == .failed) return error.NeedReset;
     if (self.phase != .dictionary) return error.InvalidState;
     if (self.descriptor.?.dictionary_id.? != id) return error.WrongDictionary;
     const suffix = format.dictionarySuffix(bytes);
-    if (try overlaps(suffix, std.mem.asBytes(self))) return error.Aliasing;
-    if (try overlaps(suffix, std.mem.asBytes(self.workspace))) return error.Aliasing;
+    if (try overlaps(suffix, std.mem.asBytes(self))) return error.OverlappingStorage;
+    if (try overlaps(suffix, std.mem.asBytes(self.workspace))) return error.OverlappingStorage;
     self.copyDictionary(.{ .bytes = bytes, .id = id });
     try self.beginContent();
 }
@@ -241,10 +244,13 @@ pub fn step(self: *FrameStreamDecoder, input: InputFragment, output: []u8) Error
     errdefer self.phase = .failed;
     const state = std.mem.asBytes(self);
     const storage = std.mem.asBytes(self.workspace);
-    if (try overlaps(input.bytes, output)) return error.Aliasing;
-    if (try overlaps(input.bytes, state) or try overlaps(output, state)) return error.Aliasing;
+    if (try overlaps(input.bytes, output)) return error.OverlappingStorage;
+    if (try overlaps(
+        input.bytes,
+        state,
+    ) or try overlaps(output, state)) return error.OverlappingStorage;
     if (try overlaps(input.bytes, storage) or try overlaps(output, storage)) {
-        return error.Aliasing;
+        return error.OverlappingStorage;
     }
     if (self.final_input and input.bytes.len != 0) return error.InvalidState;
 
@@ -481,7 +487,7 @@ pub fn step(self: *FrameStreamDecoder, input: InputFragment, output: []u8) Error
 
 fn beginContent(
     self: *FrameStreamDecoder,
-) error{ NeedReset, InvalidState, Aliasing, SizeOverflow }!void {
+) error{ NeedReset, InvalidState, OverlappingStorage, SizeOverflow }!void {
     try self.raw.reset(&self.workspace.history, .{});
     try self.raw.setDictionary(self.workspace.dictionary[0..self.dictionary_size]);
     self.frame_produced = 0;
@@ -734,14 +740,14 @@ test "LZ4 frame owners reject aliases and preserve full width counts" {
     try encoder.reset(.{ .workspace = encoder_workspace }, .{});
     var output: [64]u8 = undefined;
     try std.testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         encoder.step(std.mem.asBytes(&encoder)[0..1], &output, .finish),
     );
     try std.testing.expectError(error.NeedReset, encoder.step(&.{}, &output, .finish));
     var decoder: FrameStreamDecoder = undefined;
     try decoder.reset(decoder_workspace, .{});
     try std.testing.expectError(
-        error.Aliasing,
+        error.OverlappingStorage,
         decoder.step(.{ .bytes = decoder_workspace.dictionary[0..1] }, &output),
     );
     try decoder.reset(decoder_workspace, .{});

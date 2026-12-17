@@ -66,7 +66,7 @@ pub const Error = StepError || error{ InvalidOptions, WrongDictionary };
 pub const StepError = error{
     InvalidStream,
     LimitExceeded,
-    StorageOverlap,
+    OverlappingStorage,
     Truncated,
     NeedReset,
     InvalidState,
@@ -116,13 +116,16 @@ pub fn reset(
     self: *StreamDecoder,
     storage: Storage,
     options: Options,
-) error{ InvalidOptions, StorageOverlap }!void {
+) error{ InvalidOptions, OverlappingStorage }!void {
     const workspace = storage.workspace;
     const history = storage.history;
     const limits = options.limits;
     if (options.window_bytes == 0 or options.window_bytes > 32768) return error.InvalidOptions;
-    if (overlaps(std.mem.asBytes(self), std.mem.asBytes(workspace))) return error.StorageOverlap;
-    if (overlaps(std.mem.asBytes(self), history)) return error.StorageOverlap;
+    if (overlaps(
+        std.mem.asBytes(self),
+        std.mem.asBytes(workspace),
+    )) return error.OverlappingStorage;
+    if (overlaps(std.mem.asBytes(self), history)) return error.OverlappingStorage;
     // Initialize only the small owner; construct raw state at its address.
     self.* = .{
         .raw = undefined,
@@ -151,7 +154,7 @@ pub fn dictionaryId(self: *const StreamDecoder) ?u32 {
 pub fn setDictionary(
     self: *StreamDecoder,
     dictionary: []const u8,
-) error{ NeedReset, InvalidState, WrongDictionary, StorageOverlap }!void {
+) error{ NeedReset, InvalidState, WrongDictionary, OverlappingStorage }!void {
     if (self.failed) {
         @branchHint(.unlikely);
         return error.NeedReset;
@@ -181,8 +184,8 @@ pub fn step(self: *StreamDecoder, input: Input, output: []u8) StepError!Progress
 fn attach(
     self: *StreamDecoder,
     dictionary: []const u8,
-) error{ NeedReset, InvalidState, WrongDictionary, StorageOverlap }!void {
-    if (overlaps(dictionary, std.mem.asBytes(self))) return error.StorageOverlap;
+) error{ NeedReset, InvalidState, WrongDictionary, OverlappingStorage }!void {
+    if (overlaps(dictionary, std.mem.asBytes(self))) return error.OverlappingStorage;
     if (self.phase != .dictionary) return error.InvalidState;
     if (adler32.hash(dictionary) != self.id) return error.WrongDictionary;
     try self.raw.setDictionary(dictionary);
@@ -190,15 +193,15 @@ fn attach(
 }
 
 fn advance(self: *StreamDecoder, supplied_input: Input, supplied_output: []u8) StepError!Progress {
-    if (overlaps(supplied_input.bytes, supplied_output)) return error.StorageOverlap;
+    if (overlaps(supplied_input.bytes, supplied_output)) return error.OverlappingStorage;
     const reservations = .{
         std.mem.asBytes(self),
         std.mem.asBytes(self.storage.workspace),
         @as([]u8, self.storage.history),
     };
     inline for (reservations) |reservation| {
-        if (overlaps(supplied_input.bytes, reservation)) return error.StorageOverlap;
-        if (overlaps(supplied_output, reservation)) return error.StorageOverlap;
+        if (overlaps(supplied_input.bytes, reservation)) return error.OverlappingStorage;
+        if (overlaps(supplied_output, reservation)) return error.OverlappingStorage;
     }
     const input_left = self.limits.input_bytes -| self.input_bytes;
     const output_left = self.limits.output_bytes -| self.output_bytes;
@@ -236,7 +239,7 @@ fn advance(self: *StreamDecoder, supplied_input: Input, supplied_output: []u8) S
                     ) catch |failure| switch (failure) {
                         // Header admission and reset each proved a nonzero window <= 32768.
                         error.InvalidOptions => unreachable,
-                        error.StorageOverlap => return error.StorageOverlap,
+                        error.OverlappingStorage => return error.OverlappingStorage,
                     };
                     self.phase = if (self.field[1] & 32 != 0) .dictionary_id else .body;
                 },

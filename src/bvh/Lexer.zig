@@ -117,7 +117,7 @@ pub const ParseError = error{
     ChannelCount,
     InvalidHierarchy,
     LimitExceeded,
-    AliasedStorage,
+    OverlappingStorage,
 };
 
 /// Byte offset and one-based line of failure. Success and allocation failure leave it unchanged.

@@ -238,7 +238,7 @@ region, which must be discarded unless the call succeeds.
 `InvalidWave` covers malformed framing, metadata or blocks. `UnsupportedWave` identifies an
 unsupported representation/profile choice. `InvalidSamples` covers invalid floating-point or
 normalized writer samples. `SizeOverflow`, `InsufficientScratch`, `DestinationTooSmall` and
-`Aliasing` identify storage/count admission. Allocating variants add `OutOfMemory`; parallel
+`OverlappingStorage` identify storage/count admission. Allocating variants add `OutOfMemory`; parallel
 variants add `Canceled`. Exact error unions are listed in the API reference.
 
 PCM16 writing accepts finite normalized mono/stereo samples in `[-1, 1]`, a valid nonzero sample

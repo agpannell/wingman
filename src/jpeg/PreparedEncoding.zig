@@ -50,7 +50,7 @@ pub fn writeInto(self: *const PreparedEncoding, destination: []u8) encode.WriteE
     if (byte_ranges.overlaps(
         std.mem.asBytes(self),
         used,
-    ) or self.picture.overlaps(used)) return error.OverlappingBuffers;
+    ) or self.picture.overlaps(used)) return error.OverlappingStorage;
 
     // Preparation already ran this writer's encoding operations against the counting sink.
     var writer = PictureWriter.fixed(used);
