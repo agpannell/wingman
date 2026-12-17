@@ -105,23 +105,34 @@ pub const ParseLimits = struct {
     values: usize = 64 * 1024 * 1024,
 };
 
-/// Invalid syntax/numbers/channel identities, incomplete frames or resource admission failure.
+/// Failures while reading BVH text. Motion.parseAlloc can also return OutOfMemory.
 pub const ParseError = error{
+    /// The input contains an unsupported byte or a carriage return without a line feed.
     InvalidText,
+    /// A number is malformed, out of range or nonfinite.
     InvalidNumber,
+    /// The frame interval is not positive or the final frame time would overflow.
     InvalidTiming,
+    /// A required token or frame value is missing at the end of the input.
     UnexpectedEnd,
+    /// A token is out of place or extra text follows the last frame.
     UnexpectedToken,
+    /// The channel label is not one of the six supported position and rotation names.
     UnsupportedChannel,
+    /// A joint lists the same channel twice.
     DuplicateChannel,
+    /// A joint declares too many channels or a frame crosses a required line boundary.
     ChannelCount,
+    /// The hierarchy has no root or its structure is inconsistent.
     InvalidHierarchy,
+    /// A configured limit was exceeded or a required storage size cannot be represented.
     LimitExceeded,
+    /// The diagnostic overlaps the input. The parser leaves both unchanged.
     OverlappingStorage,
 };
 
-/// Byte offset and one-based line of failure. Success and allocation failure leave it unchanged.
-/// The record must not overlap input bytes, even when parsing fails.
+/// Location and cause of a parse failure. Supply separate storage. Success, OutOfMemory and
+/// OverlappingStorage leave the record unchanged.
 pub const Diagnostic = struct {
     /// Zero-based byte offset of the failure, bounded by the input length.
     offset: usize,

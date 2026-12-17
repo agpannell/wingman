@@ -1,32 +1,48 @@
-//! A rigid transform places an object in another coordinate system by rotating it, then adding a
-//! translation. Binary64 components apply `rotation * point + translation` to column vectors.
-//! Composing a parent and child carries child coordinates through the parent transform. Length
-//! units and coordinate axes belong to the caller. This value owns no storage. Its fields are not
-//! automatically checked for a finite, orthonormal rotation; motion evaluators construct checked
-//! rigid results, while caller-created values retain the caller's numeric responsibility.
+//! Places an object in another coordinate system by rotating it and then shifting it. A rigid
+//! transform preserves distances. For example, turning a shoulder moves the elbow while the length
+//! of the upper arm stays the same.
+//!
+//! Use [transformPoint](#wingman.RigidTransform.transformPoint) to locate a point and
+//! [compose](#wingman.RigidTransform.compose) to combine a parent's placement with a child's. BVH
+//! and Acclaim return one value per joint or bone. A local pose maps into the parent's coordinates.
+//! A global pose maps directly into the file's coordinates.
+//!
+//! The twelve f64 components are stored by value. Use consistent axes and length units. If you
+//! supply a matrix directly, you are responsible for it being a rotation.
+
 const std = @import("std");
 const matrix3 = @import("matrix3.zig");
 const RigidTransform = @This();
 const Matrix = matrix3.Matrix;
 
-/// Row-major binary64 rotation applied to column vectors; caller-created values are unchecked.
+/// Three rows of a rotation matrix. Each row gives one output coordinate when multiplied by the
+/// input point as a column vector. The columns are the rotated X, Y and Z axes.
 rotation: [3][3]f64,
-/// Translation added after rotation, in the destination coordinate system and caller's units.
+/// Position of the local origin in the destination coordinates. Added after rotation.
 translation: [3]f64,
 
-/// Leaves points unchanged.
+/// Leaves points unchanged. Copy this value and set translation for a shift without a turn.
 pub const identity: RigidTransform = .{
     .rotation = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
     .translation = .{ 0, 0, 0 },
 };
 
-/// Rotates and translates a point without allocating or checking numeric bounds.
+/// Returns `rotation * point + translation`. Use a local point in the same length units as
+/// translation. A point at the origin maps to translation. Arithmetic can overflow.
 pub fn transformPoint(self: RigidTransform, point: [3]f64) [3]f64 {
     return applyPoint(&self.rotation, self.translation, point);
 }
 
-/// Returns `self(child(point))`: a child's transform carried through its parent. Allocates nothing;
-/// arithmetic may overflow, so callers needing finite results check `isFinite`.
+test transformPoint {
+    var joint = RigidTransform.identity;
+    joint.translation = .{ 2, 0, 0 };
+    const tip = joint.transformPoint(.{ 1, 0, 0 });
+    try std.testing.expectEqualSlices(f64, &.{ 3, 0, 0 }, &tip);
+}
+
+/// Applies child first, then self. Use `parent_global.compose(child_local)` to place the child in
+/// file coordinates. The parent rotates the child's offset before adding its own translation. Check
+/// the result with [isFinite](#wingman.RigidTransform.isFinite) if overflow is possible.
 pub fn compose(self: RigidTransform, child: RigidTransform) RigidTransform {
     var result: RigidTransform = undefined;
     matrix3.multiplyInto(&result.rotation, &self.rotation, &child.rotation);
@@ -34,7 +50,20 @@ pub fn compose(self: RigidTransform, child: RigidTransform) RigidTransform {
     return result;
 }
 
-/// Checks every component for NaN/infinity, without asserting orthogonality or handedness.
+test compose {
+    // The shoulder turns the arm from positive X toward positive Y.
+    const shoulder: RigidTransform = .{
+        .rotation = .{ .{ 0, -1, 0 }, .{ 1, 0, 0 }, .{ 0, 0, 1 } },
+        .translation = .{ 10, 1, 0 },
+    };
+    var elbow = RigidTransform.identity;
+    elbow.translation = .{ 2, 0, 0 };
+    const placed = shoulder.compose(elbow);
+    try std.testing.expectEqualSlices(f64, &.{ 10, 3, 0 }, &placed.translation);
+}
+
+/// Returns false if any rotation or translation component is NaN or infinite. A finite matrix can
+/// still stretch or reflect points. This check leaves the supplied values unchanged.
 pub fn isFinite(self: RigidTransform) bool {
     // Check independent components together. Explicit groups avoid assuming a struct layout or
     // reading padding, and the target chooses how these vectors are lowered.
@@ -56,6 +85,13 @@ pub fn isFinite(self: RigidTransform) bool {
     });
 }
 
+test isFinite {
+    var transform = RigidTransform.identity;
+    try std.testing.expect(transform.isFinite());
+    transform.translation[1] = std.math.inf(f64);
+    try std.testing.expect(!transform.isFinite());
+}
+
 fn finite(values: @Vector(4, f64)) bool {
     const bits: @Vector(4, u64) = @bitCast(values);
     const magnitude_mask: @Vector(4, u64) = @splat(std.math.maxInt(u64) >> 1);
@@ -66,6 +102,8 @@ fn finite(values: @Vector(4, f64)) bool {
 }
 
 inline fn applyPoint(rotation: *const Matrix, translation: [3]f64, point: [3]f64) [3]f64 {
+    // Each coordinate scales its local axis. Accumulate all three destination coordinates together,
+    // starting from the position of the local origin.
     var result: @Vector(3, f64) = translation;
     inline for (0..3) |column| {
         const basis_column: @Vector(

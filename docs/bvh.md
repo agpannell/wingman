@@ -1,159 +1,279 @@
-# BVH skeletons and recorded motion
+# Read a BVH motion capture clip
 
-BVH (Biovision Hierarchical Data) describes a skeleton and movement recorded over time. Each joint
-has a parent, a static offset and an ordered set of position or rotation channels. Each frame
-supplies the values for those channels. An end site marks a chain's endpoint without adding animated
-channels.
+A BVH (Biovision Hierarchical Data) file describes a skeleton
+and how it moves. The **hierarchy** connects joints. A **channel**
+is one recorded quantity, such as the angle of a shoulder. Each
+**frame** supplies one number for every channel. A **pose** tells
+you where those numbers place the joints.
 
-Channel values are recorded positions and angles. A pose is their interpretation as one transform
-per joint: local transforms place joints relative to their parents, and global transforms place
-them in the file's coordinate system. Parsing retains the values; pose evaluation combines them
-with the skeleton's static geometry.
-
-Use `wingman.bvh` to load motion for animation tools, dataset analysis or joint-position extraction.
-It owns the hierarchy and frame values, and evaluates local or global joint transforms into caller
-storage. It does not provide playback, interpolation, skinning, retargeting or BVH writing.
-
-Use [Zig 0.17.0 and the package setup](../README.md#use-it-in-a-project). Run `zig build
-bvh-example` for a complete [authored clip and runnable example](../examples/bvh.zig). The example
-retires the input after parsing, checks local/global joint origins and preserves an unused output
-tail.
+Use [Zig 0.17.0 and the Wingman package](../README.md#use-it-in-a-project).
+If you already have a file in memory, pass its bytes to
+`bvh.Motion.parseAlloc` in place of the text below.
 
 ## Load and retain a motion
+
+Imagine a straight arm pointing to the right. The shoulder is
+the root, the elbow is two units along the arm, and an unnamed
+**end site** marks the wrist one unit beyond the elbow.
+In the second frame the shoulder turns 90 degrees around Z.
+The wrist moves even though it has no channels of its own.
+
+```zig
+const std = @import("std");
+const wingman = @import("wingman");
+const bvh = wingman.bvh;
+
+test "follow the wrist over two frames" {
+    const source =
+        \\HIERARCHY
+        \\ROOT shoulder {
+        \\  OFFSET 0 0 0
+        \\  CHANNELS 4 Xposition Yposition Zposition Zrotation
+        \\  JOINT elbow {
+        \\    OFFSET 2 0 0
+        \\    CHANNELS 0
+        \\    End Site { OFFSET 1 0 0 }
+        \\  }
+        \\}
+        \\MOTION
+        \\Frames: 2
+        \\Frame Time: 0.04
+        \\10 1 0 0
+        \\10 1 0 90
+    ;
+    const allocator = std.testing.allocator;
+    var motion = try bvh.Motion.parseAlloc(allocator, source, null, .{});
+    defer motion.deinit(allocator);
+
+    try std.testing.expectEqual(2, motion.frame_count);
+    try std.testing.expectEqual(4, motion.skeleton.channel_count);
+    var storage: [3]wingman.RigidTransform = undefined;
+    const wrists = [_][3]f64{ .{ 13, 1, 0 }, .{ 10, 4, 0 } };
+    for (wrists, 0..) |expected, index| {
+        const frame = motion.frame(index) orelse return error.MissingFrame;
+        const pose = try bvh.globalPoseInto(frame, &storage, .{});
+        for (expected, pose[2].translation) |coordinate, actual| {
+            try std.testing.expectApproxEqAbs(coordinate, actual, 1e-12);
+        }
+    }
+    try std.testing.expect(motion.frame(2) == null);
+}
+```
+
+The four values on each line correspond to the four labels after
+`CHANNELS 4`. The shoulder stays at `(10, 1, 0)`. Only the last
+value, `Zrotation`, changes. The [RigidTransform walkthrough](rigid-transform.md#turn-the-shoulder)
+shows the same turn step by step.
+
+| Frame index | Time in seconds | Shoulder angle | Elbow position | Wrist position |
+| --- | --- | --- | --- | --- |
+| 0 | 0 | 0° | (12, 1, 0) | (13, 1, 0) |
+| 1 | 0.04 | 90° | (10, 3, 0) | (10, 4, 0) |
+
+The `null` argument skips diagnostics and `.{}` selects the
+default parsing rules. See [read limits and diagnose a file](bvh-parsing.md)
+for wrapped rows, resource limits and errors.
+
+### Which bytes must stay alive?
+
+`Motion.parseAlloc` copies the hierarchy text, builds joint records
+and reads the frame values into its own allocations. You can
+release or reuse the original file bytes as soon as parsing succeeds.
+
+- Keep the `Motion` unchanged while using its frames, joint names
+  or skeleton views. They point into the motion's allocations.
+- Call `motion.deinit(allocator)` exactly once with the allocator
+  used to parse it. Copying a motion shares those allocations.
+  Releasing either copy invalidates both and all borrowed views.
+- The pose values live in your output buffer. You can keep them
+  after releasing the motion. The loop above reuses the buffer,
+  so the next call overwrites the previous pose. Copy any results
+  you need before advancing.
+
+## Read the skeleton and recorded channels
+
+`motion.skeleton` is a `bvh.Skeleton`. Its `source` holds the
+copied hierarchy text that backs the joint names. Its `joints`
+array follows file order, with each parent before its children.
+Use array indices to identify joints. A name can occur more
+than once.
+
+Each `Skeleton.Joint` has a case-sensitive `name`, a `parent`
+index and a three-coordinate `offset` in its parent's axes.
+A root has `parent = null` and uses the file's axes. An end site
+has `name = null`. Branches and multiple roots are allowed.
+
+| Joint index | Name | Parent | Offset | Channels |
+| --- | --- | --- | --- | --- |
+| 0 | shoulder | `null` | (0, 0, 0) | 4 |
+| 1 | elbow | 0 | (2, 0, 0) | 0 |
+| 2 | `null` (wrist) | 1 | (1, 0, 0) | 0 |
+
+A joint's `channel_count` says how many entries in its six-slot
+`channels` array are active. Use `joint.channelOrder()` to borrow
+just those entries. `bvh.Channel` is the same type as
+`Skeleton.Channel`.
+
+| BVH labels | Channel values | Meaning |
+| --- | --- | --- |
+| `Xposition`, `Yposition`, `Zposition` | `.tx`, `.ty`, `.tz` | Position along each axis in file units |
+| `Xrotation`, `Yrotation`, `Zrotation` | `.rx`, `.ry`, `.rz` | Rotation about each axis in degrees |
+
+`motion.values` stores all the `f64` numbers for frame zero, then
+frame one, and so on. `skeleton.channel_count` is the number of
+values per frame across all joints. A joint's `channel_offset`
+is the index of its first value within a frame.
+
+### Match labels to values
+
+The next clip gives the elbow two channels. Its rotation comes
+before its position. Pair the labels and numbers in their stored
+order so that you can tell which number is an angle.
 
 ```zig
 const std = @import("std");
 const bvh = @import("wingman").bvh;
 
-pub fn readMotion(allocator: std.mem.Allocator, bytes: []const u8) !bvh.Motion {
-    return bvh.Motion.parseAlloc(allocator, bytes, null, .{});
+test "read one joint's channels in declaration order" {
+    const source =
+        \\HIERARCHY ROOT shoulder { OFFSET 0 0 0 CHANNELS 1 Zrotation
+        \\  JOINT elbow { OFFSET 2 0 0 CHANNELS 2 Yrotation Xposition
+        \\    End Site { OFFSET 1 0 0 }
+        \\  }
+        \\}
+        \\MOTION Frames: 2 Frame Time: 0.04
+        \\0 0 0
+        \\90 30 5
+    ;
+    const allocator = std.testing.allocator;
+    var motion = try bvh.Motion.parseAlloc(allocator, source, null, .{});
+    defer motion.deinit(allocator);
+
+    const skeleton = motion.skeleton.view();
+    const elbow = &skeleton.joints[1];
+    try std.testing.expectEqual(1, elbow.channel_offset);
+    try std.testing.expectEqualSlices(bvh.Channel, &.{ .ry, .tx }, elbow.channelOrder());
+
+    const frame = motion.frame(1) orelse return error.MissingFrame;
+    try std.testing.expectEqual(motion.frame_time, frame.time);
+    const values = frame.jointValues(1) orelse return error.MissingJoint;
+    try std.testing.expectEqualSlices(f64, &.{ 30, 5 }, values);
+    try std.testing.expectEqual(0, frame.jointValues(2).?.len);
+    try std.testing.expect(frame.jointValues(3) == null);
 }
 ```
 
-`Motion.parseAlloc` copies the hierarchy text, materializes joints and reads every frame value as
-binary64. Input bytes can retire after success. The result retains no allocator. Release it exactly
-once with `motion.deinit(allocator)`, using the original allocator. Copying `Motion` aliases
-ownership; copying its nested `Skeleton` borrows the same retained storage. Motion is the only
-cleanup owner. Borrowed views retain slices into backing allocations, not the owner's address.
-Keep managed fields and backing unchanged while borrowed.
+`motion.skeleton.view()` returns a `Skeleton.View` containing the
+borrowed `joints` and the total `channel_count`. Each `Motion.Frame`
+has the same kind of view in `frame.skeleton`.
 
-`motion.frame(index)` returns a borrowed `Motion.Frame`, or `null` beyond the recorded frames.
-`frame.jointValues(joint_index)` returns that joint's values in source channel order, or `null` for
-an invalid joint index. End sites and static joints return empty values. Names, skeleton views and
-frames borrow the immutable motion and expire when it is modified or released.
-
-`motion.skeleton.view()` borrows a `Skeleton.View`; each `Skeleton.Joint` retains its name, parent,
-offset and active channel prefix. The joint array is in source preorder, with parents before
-children. Array indices identify joints; names need not be unique, and end sites have `name = null`.
-A joint's `channelOrder()` maps `tx`, `ty`, `tz`, `rx`, `ry`, `rz` to X/Y/Z position and rotation.
-Motion values remain frame-major and retain the exact per-joint channel order.
-
-The frame interval is the positive finite value encoded in seconds. Rotations remain degrees;
-positions and offsets retain file coordinates and units. No assumed 60 Hz rate, unit conversion,
-dataset trimming or bind-pose rotation is substituted.
+`motion.frame(index)` returns `null` at or beyond `frame_count`.
+A recorded frame's `index` starts at zero. Its `time` is the
+index multiplied by `motion.frame_time`, the interval in seconds
+from the file. `frame.values` covers just that frame.
+`frame.jointValues(index)` returns an empty slice for an existing
+joint with no channels and `null` for a missing joint.
 
 ## Evaluate local or global poses
 
-```zig
-const wingman = @import("wingman");
+Both operations write one `wingman.RigidTransform` per joint,
+including roots and end sites. Use the same index for a joint
+and its transform. Read `translation` for the joint's position.
 
-pub fn jointOrigins(
-    motion: *const wingman.bvh.Motion,
-    frame_index: usize,
-    storage: []wingman.RigidTransform,
-) !?[]wingman.RigidTransform {
-    const frame = motion.frame(frame_index) orelse return null;
-    return try wingman.bvh.globalPoseInto(frame, storage, .{});
+| Operation | Where is the joint? |
+| --- | --- |
+| `bvh.localPoseInto(frame, storage, options)` | Relative to its parent, or in file coordinates for a root |
+| `bvh.globalPoseInto(frame, storage, options)` | In file coordinates after applying its ancestors' transforms |
+
+For the first clip the elbow's local position is always
+`(2, 0, 0)`. Its global position changes with the shoulder.
+An end site has no local rotation of its own. Its global
+rotation follows its parent. Each root starts a separate tree.
+
+Reserve at least `motion.skeleton.joints.len` transforms. Both
+calls return a slice covering just the entries written. Extra
+entries stay unchanged. Pose evaluation allocates nothing.
+For a full example using both coordinate systems, see
+[the same arm in a motion file](rigid-transform.md#check-the-same-arm-in-a-motion-file).
+
+### Choose how positions combine with offsets
+
+`bvh.PoseOptions.position_policy` is a `PoseOptions.PositionPolicy`.
+The default `.add_offset` adds recorded positions to the static
+offset. Some producers store a complete coordinate instead.
+Use `.replace_offset` for those files. Only axes with position
+channels are replaced.
+
+`length_scale` multiplies offsets and positions. It must be
+positive and finite. The default of one keeps file units.
+If the source is in centimetres, a scale of 0.01 gives metres.
+Confirm the units with the producer before converting.
+
+```zig
+const std = @import("std");
+const wingman = @import("wingman");
+const bvh = wingman.bvh;
+
+test "replace only the recorded axis and convert lengths" {
+    const source =
+        \\HIERARCHY ROOT hand { OFFSET 20 40 0 CHANNELS 1 Xposition }
+        \\MOTION Frames: 1 Frame Time: 0.04
+        \\50
+    ;
+    const allocator = std.testing.allocator;
+    var motion = try bvh.Motion.parseAlloc(allocator, source, null, .{});
+    defer motion.deinit(allocator);
+    const frame = motion.frame(0).?;
+    var storage: [1]wingman.RigidTransform = undefined;
+    const added = try bvh.localPoseInto(frame, &storage, .{});
+    try std.testing.expectEqualSlices(f64, &.{ 70, 40, 0 }, &added[0].translation);
+
+    const replaced = try bvh.localPoseInto(frame, &storage, .{
+        .position_policy = .replace_offset,
+        .length_scale = 0.01,
+    });
+    try std.testing.expectApproxEqAbs(0.5, replaced[0].translation[0], 1e-12);
+    try std.testing.expectApproxEqAbs(0.4, replaced[0].translation[1], 1e-12);
+    try std.testing.expectEqualSlices(f64, &.{50}, frame.values);
 }
 ```
 
-| Operation | Result |
-| --- | --- |
-| `localPoseInto(frame, destination, options)` | One transform relative to each joint's parent |
-| `globalPoseInto(frame, destination, options)` | One transform in the file's coordinate system |
-| `RigidTransform.transformPoint(point)` | A local point rotated and translated into the next space |
-| `parent.compose(child)` | A transform applying the child, then its parent |
+Position channels use parent axes even when written between
+rotation channels. Rotations use the joint's moving axes in
+the declared order, called **intrinsic rotation**. For example,
+Z, X, Y gives the matrix product `Rz * Rx * Ry` for column
+vectors. Reordering the labels can change the pose. Length
+scaling leaves angles alone.
 
-There is one result per joint, including roots and end sites. The returned slice is the used prefix
-of caller storage; its remaining tail stays unchanged. No allocation or scheduler is needed. Joint
-origins are the transforms' `translation` values. Local end-site rotation is identity; the global
-result inherits the parent's rotation. No additional bone-alignment rotation is inferred.
+### Supply your own frame values
 
-`PoseOptions.length_scale` is a positive finite multiplier for offsets and position channels. It
-defaults to one, preserving file units. `position_policy = .add_offset` adds each encoded position
-coordinate to its static offset. Choose `.replace_offset` to replace only the axes having position
-channels, as some producers/importers expect. Parsing is unaffected by either interpretation. The
-selector type is `PoseOptions.PositionPolicy`. Coordinate-system conversion remains the caller's
-choice.
+You can copy a `Motion.Frame` and point its `values` at your own
+finite numbers. Keep the parsed `skeleton` view and supply exactly
+`skeleton.channel_count` entries in the original order before
+calling `jointValues` or evaluating a pose. The pose functions
+ignore `index` and `time`. Keep both the motion and the replacement
+values alive during use.
 
-Rotation channels compose intrinsically in their declared order: Z, X, Y means `Rz * Rx * Ry` for
-column vectors. Position channels operate in parent axes even when interleaved with rotations.
-`RigidTransform` stores a row-major binary64 matrix and translation, applying `rotation * point +
-translation`. Its public fields and `identity` value own no storage. `isFinite()` checks all
-components without asserting orthonormality, handedness or a valid rotation. Caller-created
-transforms are not normalized; composition and point conversion can overflow.
-
-Both pose operations return `PoseError`: `InvalidScale`, `InvalidFrame`, `OutputTooSmall`,
-`OverlappingStorage` or `NonFiniteResult`. `InvalidFrame` means the channel array has the wrong width
-or contains a nonfinite value. A parsed skeleton accepts caller-created `Motion.Frame` values.
-Their index and time do not affect the pose.
-
-Admission checks scale, exact channel width, output capacity, aliasing and finite channel values
-before writing. The entire offered destination must be disjoint from joint records, copied
-names and frame values, including unused capacity. Admission failures leave output unchanged.
-Arithmetic overflow returns `NonFiniteResult` after any completed prefix; the failing joint and
-remaining output stay unchanged. Do not use the partial result as a complete pose.
+For buffer requirements, overflow and recovery, see
+[handle pose errors](bvh-parsing.md#handle-pose-errors).
 
 ## Syntax, limits and diagnostics
 
-The reader supports forests, branching, repeated names, end sites, zero-channel joints, nonroot
-position channels, different rotation orders and zero-frame motions. Named joints require `OFFSET`
-then `CHANNELS` before children. Only the six standard case-sensitive channels are accepted, without
-duplicates in a joint. Hierarchy traversal uses parent links rather than recursive calls that grow
-with nesting.
-
-ASCII tokens, LF/CRLF, an initial UTF-8 BOM and finite decimal/exponent numbers are accepted.
-Unknown fields, unknown channels, malformed numbers, incomplete frames and trailing tokens fail. By
-default, each nonempty frame occupies one nonblank line with exactly the channel count. Set
-`frame_layout = .whitespace` in `Motion.ParseOptions` when declared counts should delimit wrapped or
-compact frames instead. The selector type is `Motion.ParseOptions.FrameLayout`. Empty-channel frames
-need no value rows. Nonfinite final frame times fail.
-
-`Motion.ParseOptions.limits` is a `ParseLimits` value that independently bounds input bytes, line
-bytes, token bytes, joints, nesting, frames and values. Defaults allow 256 MiB of input, 1 MiB
-lines, 256-byte tokens, 4,096 joints, depth 128, one million frames and 67,108,864 scalar values. A
-root counts as depth one; an end site adds a level. Allocation-size arithmetic is checked. Callers
-can adjust limits for their captures; these ceilings do not promise that enough backing memory is
-available.
-
-Pass an optional `Diagnostic` to receive the failure's byte offset, one-based line and reason.
-Success and `OutOfMemory` leave it unchanged. A diagnostic overlapping the source is refused with
-`OverlappingStorage` without changing that memory. Other parse failures release all partial allocations
-and publish no owner.
+[Read limits and diagnose a file](bvh-parsing.md) covers the
+accepted text, frame layout, parser options, error locations and
+pose failures.
 
 ## Implementation and references
 
-The [public entry](../src/bvh.zig) presents the supported API. [Motion](../src/bvh/Motion.zig) owns
-construction, retained frame values, frame access and cleanup. Its
-[Skeleton](../src/bvh/Skeleton.zig) contains joint metadata and borrowed views. The internal
-[Lexer](../src/bvh/Lexer.zig) bounds text and numeric admission; [pose
-operations](../src/bvh/pose.zig) interpret channels and compose parents. Authored controls live in
-`fixtures.zig`; tests remain beside their implementations. Shared [`RigidTransform`
-support](../src/common/RigidTransform.zig) owns spatial value operations and their inline tests; its
-[3×3 matrix arithmetic](../src/common/matrix3.zig) stays internal. Callers use the exported
-`wingman.RigidTransform` type. BVH and Acclaim also share the strict numeric reader in
-[`common/ascii_number.zig`](../src/common/ascii_number.zig); its assertions stay with that
-implementation.
+Run `zig build bvh-example` from the checkout to [load a clip
+and evaluate both poses](../examples/bvh.zig). The example uses
+the motion after overwriting the original input bytes.
 
-Short plain decimals use exactly represented significands and powers of ten with one binary64
-division; other spellings use the selected standard parser. Pose evaluation constructs full
-intrinsic rotations directly, preserves partial-channel paths and avoids redundant identity products
-for static children. Vector lanes evaluate independent matrix components while keeping the
-product/addition order. These mechanisms preserve the numeric contract rather than selecting a
-different precision mode.
+The [Biovision format description](https://research.cs.wisc.edu/graphics/Courses/cs-838-1999/Jeff/BVH.html)
+describes the hierarchy and channel order. BVH supplies offsets
+without a complete set of resting joint rotations. Wingman
+leaves coordinate conversion, interpolation, playback, adapting
+motion to a different skeleton and BVH writing to the application.
 
-The historical [Biovision format
-description](https://research.cs.wisc.edu/graphics/Courses/cs-838-1999/Jeff/BVH.html) explains
-hierarchy, channel ordering and motion framing. BVH supplies translational offsets but no complete
-rotational bind pose. Applications must resolve producer conventions explicitly. The package embeds
-authored controls, not external motion-capture datasets or reference software.
+[Motion source](../src/bvh/Motion.zig) · [Skeleton source](../src/bvh/Skeleton.zig) ·
+[Pose source](../src/bvh/pose.zig)

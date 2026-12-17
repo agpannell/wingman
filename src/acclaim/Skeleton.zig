@@ -1,9 +1,12 @@
-//! An ASF skeleton owns static bone geometry, ordered channel meanings and hierarchy metadata.
-//! Parse once with parseAlloc and reuse view() for several AMC Motion owners and PoseEvaluator
-//! instances. Views copy slice descriptors and unit metadata; they do not borrow this descriptor's
-//! address. Keep managed fields and backing immutable until those borrowers are released, then
-//! deinit once with the construction allocator. Copies alias ownership; release only one copy. No
-//! allocator is stored.
+//! A reusable description of the bones and channels in one ASF file. Bone zero is the root. Other
+//! bones follow declaration order. A parent can appear after its child, so use traversal_order to
+//! visit parents first.
+//!
+//! [parseAlloc](#wingman.acclaim.Skeleton.parseAlloc) copies the file. Share a
+//! [view](#wingman.acclaim.Skeleton.view) with clips and pose evaluators. They borrow the
+//! allocations behind this value. Keep them unchanged and call deinit once after releasing every
+//! borrower. Copies of the skeleton share ownership.
+
 const std = @import("std");
 const Lexer = @import("Lexer.zig");
 const fixtures = @import("fixtures.zig");
@@ -37,23 +40,25 @@ pub const Units = struct {
     pub const AngleUnit = enum { degrees, radians };
 };
 
-/// One named segment in file coordinates. Root has ID zero and a static position/orientation. Other
-/// bones retain independent positive ASF IDs; their proximal joint lies at the parent's distal
-/// endpoint. Records and their backing stay immutable while borrowed.
+/// One segment of the skeleton. Each segment starts where its parent ends. The root supplies the
+/// starting position and orientation for the hierarchy and has no length.
 pub const Bone = struct {
     /// Source ASF ID; zero for the implicit root. This is independent of the array index.
     id: u32 = 0,
     /// Case-sensitive source name borrowed from ASF; the implicit root is named "root".
     name: []const u8 = "root",
-    /// Parent's array index, or null for root; this is not the parent's ASF ID.
+    /// Index into skeleton.bones, or null for the root. Use this index even when the ASF ID
+    /// differs.
     parent: ?u32 = null,
-    /// Finite segment direction in unrotated file axes; not normalized automatically.
+    /// Direction in unrotated file axes, preserved at its recorded magnitude. Multiply by length to
+    /// obtain the segment vector.
     direction: [3]f64 = .{ 0, 0, 0 },
     /// Nonnegative finite segment length in file units; root has no segment length.
     length: f64 = 0,
     /// Root's static position in file axes and units; zero for nonroot records.
     position: [3]f64 = .{ 0, 0, 0 },
-    /// Static axis angles in Units.angle; root uses its declared orientation.
+    /// Static angles in the ASF angle unit. They orient the axes used for motion. For the root
+    /// these come from orientation.
     axis: [3]f64 = .{ 0, 0, 0 },
     /// Fixed-axis composition order for axis, applying the first declared rotation first.
     axis_order: AxisOrder = .xyz,
@@ -63,7 +68,8 @@ pub const Bone = struct {
     channel_count: u8 = 0,
     /// First scalar for this bone in each frame's flat channel array.
     channel_offset: u32 = 0,
-    /// Optional editing bounds for active channels; absent/unused entries are null. Never clamps.
+    /// Editing bounds in channel order. Missing and unused entries are null. The reader preserves
+    /// values outside these bounds.
     limits: [7]?Limit = @splat(null),
 
     /// Order of fixed-axis rotations; XYZ applies X, then Y, then Z to a column vector.
@@ -82,7 +88,8 @@ pub const Bone = struct {
         upper: f64,
     };
 
-    /// Ordered channel meanings for this segment's AMC values.
+    /// Borrows the active part of channels. Pair these labels with
+    /// [boneValues](#wingman.acclaim.Motion.Frame.boneValues) for the same bone index.
     pub fn channelOrder(self: *const Bone) []const Channel {
         return self.channels[0..self.channel_count];
     }
@@ -100,7 +107,8 @@ pub const View = struct {
     /// Required number of scalar values in each recorded frame.
     channel_count: u32,
 
-    /// Finds an exact case-sensitive name, including the implicit `root` at index zero.
+    /// Returns the array index for an exact, case-sensitive name, or null if absent. The name
+    /// `root` selects index zero. Use this index for frame values and pose output.
     pub fn findBone(self: View, name: []const u8) ?u32 {
         for (self.bones, 0..) |bone, index| {
             if (std.mem.eql(u8, bone.name, name)) return @intCast(index);
@@ -109,7 +117,7 @@ pub const View = struct {
     }
 };
 
-/// Resource admission and preservation of uninterpreted top-level ASF metadata.
+/// Limits and handling of extra sections in an ASF file.
 pub const ParseOptions = struct {
     /// Independent source, text and hierarchy ceilings.
     limits: Lexer.ParseLimits = .{},
@@ -125,7 +133,8 @@ pub const ParseOptions = struct {
     };
 };
 
-/// Borrows immutable identity/channel/geometry data for one or more motion clips.
+/// Borrows the bone and traversal arrays and copies the units and frame width. Reuse this view for
+/// every recording and evaluator that belongs to the skeleton.
 pub fn view(self: *const Skeleton) View {
     return .{
         .bones = self.bones,
@@ -144,12 +153,13 @@ pub fn deinit(self: *Skeleton, allocator: std.mem.Allocator) void {
     self.* = undefined;
 }
 
-/// Copies ASF and constructs a reusable skeleton with exact owned backing. Bone zero is root;
-/// remaining records preserve declaration order. Validates unique identities, channel arity,
-/// required geometry, limits and a single connected acyclic hierarchy. File scale and angles remain
-/// declared values. Input may retire after success. Failure publishes no owner and frees partial
-/// allocations. Success and OutOfMemory leave diagnostics unchanged. A diagnostic overlapping input
-/// is refused with OverlappingStorage without writing it; other parse failures set it.
+/// Reads an ASF skeleton and checks unique bone names and IDs, geometry, channels, editing limits
+/// and a connected hierarchy without cycles. Keeps the original units. The result owns a copy of
+/// the file and the arrays derived from it. Release once with deinit.
+///
+/// Pass null to skip diagnostics. Success, OutOfMemory and OverlappingStorage leave a supplied
+/// diagnostic unchanged. Other failures record the offset, line and reason. Failure releases any
+/// partial allocations.
 pub fn parseAlloc(
     allocator: std.mem.Allocator,
     source: []const u8,

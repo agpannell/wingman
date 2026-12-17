@@ -1,94 +1,157 @@
 # Acclaim skeletons and motion clips
 
-Acclaim separates a reusable skeleton in an ASF file from its recorded movement in AMC files. An ASF
-supplies named bones, geometry, axis calibration and ordered channels; each AMC frame supplies the
-channel values for that skeleton. Use `wingman.acclaim` for motion analysis, animation tools or
-joint/segment extraction when one skeleton serves several clips.
+Where is a person's wrist when they raise their arm? An Acclaim recording splits the answer
+between two text files. The **ASF skeleton** describes how the bones connect and how long they
+are. An **AMC clip** records what changes at each instant, called a frame. You can use one
+skeleton with several clips, such as walking and waving.
 
-Channels hold recorded positions, angles or lengths. A pose interprets those raw values and the
-skeleton's static geometry as one transform per bone. Local transforms locate each bone relative
-to its parent; global transforms locate it in the file's coordinate system. Parsing and pose
-interpretation have separate owners so several clips can reuse the same geometry and calibration.
+Use `wingman.acclaim` to read either the recorded numbers or a **pose**, the position and
+rotation of every bone at one frame. Start with the [package setup](../README.md#use-it-in-a-project).
+For a second working pair of files, run `zig build acclaim-example` from the repository.
+The [example](../examples/acclaim.zig) overwrites both inputs after parsing to show what survives.
 
-The library owns parsed data and prepares a skeleton once for repeated local/global poses. Callers
-provide pose storage and choose length conversion and root-orientation policy explicitly. It retains
-original IDs, frame numbers and units without adding playback, interpolation, skinning, retargeting
-or file writing.
+## Follow a wrist through two frames
 
-Use [Zig 0.17.0 and the package setup](../README.md#use-it-in-a-project). Run
-`zig build acclaim-example` for a complete
-[paired input and runnable example](../examples/acclaim.zig). It poisons the original inputs, checks
-sparse-channel carry, separates array indices from ASF IDs and obtains a segment endpoint from a
-prepared pose.
+Imagine a straight arm pointing right along the X axis. Its upper arm is two units long and
+its forearm is one. The root places the shoulder at (10, 1, 0). The first frame puts the wrist
+three units to the right at **(13, 1, 0)**. In the second, the upper arm turns 90 degrees around
+Z. The forearm follows, putting the wrist three units above the shoulder at **(10, 4, 0)**.
 
-## Parse a skeleton and one or more clips
+A **channel** is one number the recording can supply. The root takes three position channels
+(`TX TY TZ`). The upper arm has one degree of freedom (`dof rz`), a turn around Z. The forearm
+has no channels. Its position still changes because it is attached to the upper arm.
 
 ```zig
 const std = @import("std");
-const acclaim = @import("wingman").acclaim;
+const wingman = @import("wingman");
+const acclaim = wingman.acclaim;
 
-pub fn readClip(
-    allocator: std.mem.Allocator,
-    skeleton: acclaim.Skeleton.View,
-    bytes: []const u8,
-) !acclaim.Motion {
-    return acclaim.Motion.parseAlloc(allocator, bytes, skeleton, null, .{});
+const asf =
+    \\:version 1.10
+    \\:units
+    \\ angle deg
+    \\:root
+    \\ order TX TY TZ
+    \\ axis XYZ
+    \\ position 0 0 0
+    \\ orientation 0 0 0
+    \\:bonedata
+    \\begin
+    \\ id 42
+    \\ name forearm
+    \\ direction 1 0 0
+    \\ length 1
+    \\ axis 0 0 0 XYZ
+    \\end
+    \\begin
+    \\ id 7
+    \\ name arm
+    \\ direction 1 0 0
+    \\ length 2
+    \\ axis 0 0 0 XYZ
+    \\ dof rz
+    \\ limits (-45 45)
+    \\end
+    \\:hierarchy
+    \\begin
+    \\ root arm
+    \\ arm forearm
+    \\end
+;
+
+const amc =
+    \\:DEGREES
+    \\1
+    \\root 10 1 0
+    \\arm 0
+    \\5
+    \\arm 90
+;
+
+test "follow the wrist even though the forearm has no motion row" {
+    const allocator = std.testing.allocator;
+    var skeleton = try acclaim.Skeleton.parseAlloc(allocator, asf, null, .{});
+    defer skeleton.deinit(allocator);
+    const view = skeleton.view();
+    const forearm = view.findBone("forearm") orelse return error.MissingBone;
+    const arm = view.findBone("arm") orelse return error.MissingBone;
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 1 }, view.traversal_order);
+
+    var motion = try acclaim.Motion.parseAlloc(allocator, amc, view, null, .{});
+    defer motion.deinit(allocator);
+    const second = motion.frame(1).?;
+    try std.testing.expectEqual(5, second.number);
+    try std.testing.expectEqualSlices(f64, &.{ 10, 1, 0 }, second.boneValues(0).?);
+    try std.testing.expectEqualSlices(f64, &.{90}, second.boneValues(arm).?);
+    try std.testing.expectEqual(0, second.boneValues(forearm).?.len);
+
+    var evaluator = try acclaim.PoseEvaluator.initAlloc(allocator, view, .{});
+    defer evaluator.deinit(allocator);
+    const bone = view.bones[forearm];
+    var segment: [3]f64 = undefined;
+    for (bone.direction, &segment) |axis, *out| out.* = axis * bone.length * evaluator.length_scale;
+
+    var storage: [3]wingman.RigidTransform = undefined;
+    const wrists = [_][3]f64{ .{ 13, 1, 0 }, .{ 10, 4, 0 } };
+    for (wrists, 0..) |expected, index| {
+        const global = try evaluator.globalPoseInto(motion.frame(index).?, &storage);
+        const wrist = global[forearm].transformPoint(segment);
+        for (expected, wrist) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+    }
 }
 ```
 
-First call `Skeleton.parseAlloc(allocator, asf_bytes, diagnostic, options)`. The result owns the
-complete copied ASF, bone records and parent-before-child traversal order. Names, documentation and
-opaque metadata survive the original input. Its `view()` borrows immutable backing for any number
-of clips.
+## Find a bone and read its channels
 
-Call `Motion.parseAlloc(allocator, amc_bytes, skeleton.view(), diagnostic, limits)` for each clip.
-The motion owns original frame numbers, dense frame-major binary64 values and copied header
-metadata; AMC input can retire after success. It borrows the skeleton rather than duplicating it. No
-owner retains an allocator. Release every motion and evaluator before its skeleton, exactly once
-with each construction allocator. Copies of an owner alias storage; do not release both copies.
-Borrowers retain slices into backing allocations rather than the owner's address. Keep managed
-fields and backing unchanged while borrowed.
+Read the `:hierarchy` lines as parent followed by children. The upper arm is the forearm's
+parent even though it appears later in `:bonedata`.
 
-`motion.frame(index)` uses a zero-based array position and returns a borrowed `Motion.Frame`, or
-`null` beyond the stored frames. `frame.number` remains the positive original AMC frame number,
-including gaps. `frame.boneValues(bone_index)` borrows one bone's values in declared channel order.
-Static bones return an empty slice; an invalid bone index returns `null`. Frame numbers supply no
-sample interval; a timestamp, capture rate or interpolation policy is caller data.
+| Bone | File `id` | Index in `bones` | `parent` index | Visit during global evaluation |
+| --- | ---: | ---: | ---: | --- |
+| root | 0 | 0 | `null` | First |
+| forearm | 42 | 1 | 2 | Third |
+| arm | 7 | 2 | 0 | Second |
 
-Bone zero is the implicit root with ASF ID zero. Other records retain declaration order and their
-independent numeric IDs. Parent links, `traversal_order` entries, `findBone(name)` and
-`boneValues(index)` use array indices, not ASF IDs. These records live under `Skeleton.Bone`.
-Its `AxisOrder` describes static axis composition and its `Limit` retains editing bounds for each
-active channel.
-`bone.channels[0..bone.channel_count]` is the ordered active prefix. Names are unique and
-case-sensitive. `Skeleton.Bone.channelOrder()` identifies the stored `tx`, `ty`, `tz`, `rx`, `ry`,
-`rz` and optional length `l` values. Static bones still participate in hierarchy and poses.
+`Skeleton.view()` returns a `Skeleton.View`. Its `findBone(name)` looks up a case-sensitive
+name and returns the array index or `null`. Use that index for bones, channel values and pose
+results. The implicit root always comes first. The other indices follow declaration order.
+The separate `traversal_order` lets evaluation visit every parent before its children.
 
-## Preserve sparse frames and unit declarations
+`motion.frame(1)` selects the second stored frame. Its `number` is 5. The gap adds no frames
+and tells you nothing about seconds without a recording rate. An out-of-range index returns
+`null`. The second frame omits the root, so the parser carries its position forward.
+The complete `motion.values` array is `10, 1, 0, 0` followed by `10, 1, 0, 90`.
 
-AMC frame numbers must increase strictly; numbered frames may contain bone rows in any order.
-`:FULLY-SPECIFIED` requires every animated bone in every frame. Without it, the first frame must be
-complete; later frames carry omitted bones forward. Duplicate/unknown bones and wrong channel counts
-fail, including in the final frame. This materializes complete frames, not interpolation.
+Each `Motion.Frame` borrows one frame's `values`. Its `boneValues(index)` returns `null` for
+an invalid index and an empty slice for a static bone. Pair those numbers with
+`Skeleton.Bone.channelOrder()`, the active prefix `channels[0..channel_count]`. A bone's
+`channel_offset` is where its numbers begin within one frame. The view's `channel_count`
+is the total frame width, four here.
 
-`:DEGREES` or `:RADIANS` before the first frame sets its motion angle unit. Without an AMC
-declaration, the ASF angle unit supplies the fallback. Static axis angles always use ASF units; each
-frame's rotations use its own `angle_unit`. Raw stored values are never rewritten to another unit.
-ASF mass/length declarations are metadata rather than a universal SI conversion.
+The ASF editing limits suggest a range of −45 to 45 degrees. You still get the recorded 90.
+See [reading ASF and AMC files](acclaim-parsing.md) for the fields, units, missing rows,
+size limits and how to locate a parse error.
+
+## Keep the skeleton alive
+
+`Skeleton.parseAlloc` owns a copy of the ASF source and the skeleton arrays. Each call to
+`Motion.parseAlloc` owns the clip's header, frame numbers and values. Both input buffers can
+be reused immediately after their respective calls. Pass `null` to skip diagnostics and `.{}`
+for the default options or limits.
+
+A motion and an evaluator both borrow the skeleton's arrays. A frame also borrows its motion.
+Keep those allocations unchanged while borrowed. The `defer` calls above run in reverse order,
+so the evaluator and motion go away before the skeleton. Call `deinit` exactly once per owner
+with its original allocator. Copying an owner shares its allocations. Failed construction
+cleans up its own partial allocations.
 
 ## Prepare and evaluate poses
 
-```zig
-const wingman = @import("wingman");
-
-pub fn boneOrigins(
-    evaluator: *const wingman.acclaim.PoseEvaluator,
-    frame: wingman.acclaim.Motion.Frame,
-    storage: []wingman.RigidTransform,
-) ![]wingman.RigidTransform {
-    return evaluator.globalPoseInto(frame, storage);
-}
-```
+The forearm's starting joint is the elbow. Its global `translation` moves from (12, 1, 0)
+to (10, 3, 0). The wrist is the **other end** of that bone. Multiply the supplied `direction`
+by `length` and the evaluator's `length_scale` to get the endpoint relative to the elbow.
+`transformPoint` then rotates that offset and adds the elbow position.
+The [RigidTransform guide](rigid-transform.md) walks through the arithmetic.
 
 `PoseEvaluator.initAlloc(allocator, skeleton.view(), options)` caches static axis bases and
 parent-segment offsets. It borrows that exact immutable skeleton and owns its preparation array.
@@ -96,96 +159,112 @@ Reuse it across frames and clips sharing the same backing. A separately parsed i
 different skeleton and returns `WrongSkeleton` during evaluation. Identity requires the same
 `bones` and `traversal_order` slice addresses/lengths, copied unit metadata and channel width. Release
 preparation with `evaluator.deinit(allocator)` before releasing the skeleton. Disjoint output
-storage permits concurrent evaluation of immutable frames; no scheduler or allocation is needed
-per pose.
+storage permits concurrent evaluation of immutable frames. Each call runs
+without allocating memory.
 
-`localPoseInto` returns one parent-relative `wingman.RigidTransform` per bone. `globalPoseInto`
+`localPoseInto` returns one `wingman.RigidTransform` per bone relative to its parent. `globalPoseInto`
 composes them into file coordinates, using `traversal_order` even when a parent was declared after
 its child. Both return the used prefix of caller storage in declaration order and leave the unused
-tail unchanged. Root is included. A transform's translation is the bone's proximal joint, not its
-distal endpoint. Transform `bone.direction * bone.length * length_scale` as a point to obtain that
-endpoint.
+tail unchanged. The root is included.
 
-Acclaim rotations apply the first declared rotation first. For column vectors, X then Y then Z
-therefore gives `Rz * Ry * Rx`, unlike BVH's intrinsic order. Nonroot local rotation is
-`C * M * transpose(C)`, where C is the static ASF basis and M the frame rotation. Its translation
-comes from the parent's direction and length. Root translation adds channels to static position in
-file axes, independently of their placement among rotation channels.
+The evaluator's `skeleton` view, `prepared` offsets and rotations, `length_scale` and
+`root_orientation_policy` are read-only. Reusing `storage` overwrites the previous pose.
+Copy any results you need before the next call.
 
-`PoseEvaluator.Options.length_scale` must be positive and finite; one preserves file units. Choose a
-conversion only when the producer's units are known. `root_orientation_policy = .rest` uses `C * M`
-for a nonzero root orientation. Its selector type is `PoseEvaluator.Options.RootOrientationPolicy`.
-Choose `.basis` for `C * M * transpose(C)`. Both agree for zero root orientation; neither modifies
-the parsed values. The shared rigid type uses row-major binary64 rotation matrices, column vectors
-and no automatic normalization, bone alignment or coordinate conversion.
+### Choose how to interpret a resting turn
 
-Length channels and nonroot translation channels remain available through raw frames, but this pose
-profile rejects their undefined interpretation with `UnsupportedChannel` at preparation. Parsed
-editing limits remain metadata and do not clamp frames.
+Suppose the ASF root faces 90 degrees left and the AMC records zero rotation. Should the
+character still face left? `PoseEvaluator.Options.RootOrientationPolicy` controls this.
+The default `.rest` keeps that turn. Choose `.basis` if the
+producer used the turn only to define the axes for motion. This example supplies a frame
+directly so you can see the effect of changing just that option.
 
-## Failure, storage and admission
+```zig
+const std = @import("std");
+const wingman = @import("wingman");
+const acclaim = wingman.acclaim;
 
-`PoseEvaluator.InitError` includes allocation failure, InvalidScale, UnsupportedChannel and
-NonFiniteResult. Preparation failure returns no evaluator and frees partial preparation.
-`PoseEvaluator.EvaluateError` contains WrongSkeleton, InvalidFrame, OutputTooSmall, OverlappingStorage
-and NonFiniteResult; pose evaluation allocates nothing. Skeleton and motion parsing likewise release
-partial allocations and publish no owner on failure. Borrowed names, views and frames expire when
-their owner is released or modified; evaluators and motions also require the original skeleton to
-remain unchanged.
+test "compare root orientations with zero recorded motion" {
+    const allocator = std.testing.allocator;
+    const asf =
+        \\:version 1.10
+        \\:units
+        \\ angle deg
+        \\:root
+        \\ order RZ
+        \\ axis XYZ
+        \\ position 0 0 0
+        \\ orientation 0 0 90
+        \\:bonedata
+        \\:hierarchy
+        \\begin
+        \\end
+    ;
+    var skeleton = try acclaim.Skeleton.parseAlloc(allocator, asf, null, .{});
+    defer skeleton.deinit(allocator);
+    const frame: acclaim.Motion.Frame = .{
+        .skeleton = skeleton.view(),
+        .number = 1,
+        .values = &.{0},
+        .angle_unit = .degrees,
+    };
+    const Policy = acclaim.PoseEvaluator.Options.RootOrientationPolicy;
+    for ([_]Policy{ .rest, .basis }) |policy| {
+        var evaluator = try acclaim.PoseEvaluator.initAlloc(allocator, frame.skeleton, .{
+            .root_orientation_policy = policy,
+        });
+        defer evaluator.deinit(allocator);
+        var storage: [1]wingman.RigidTransform = undefined;
+        const local = try evaluator.localPoseInto(frame, &storage);
+        const point = local[0].transformPoint(.{ 1, 0, 0 });
+        const expected: [3]f64 = if (policy == .rest) .{ 0, 1, 0 } else .{ 1, 0, 0 };
+        for (expected, point) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+    }
+}
+```
 
-`InvalidFrame` means the frame has the wrong channel width or a nonfinite channel value. A
-caller-created `Motion.Frame` may supply finite values for the same parsed skeleton; its number
-does not affect pose evaluation. Its `angle_unit` still determines the rotation units.
+### Match the producer's coordinates
 
-Pose admission verifies skeleton identity, exact channel width, destination capacity, relevant
-aliasing and finite values before writing. Keep evaluator fields and skeleton backing immutable
-while borrowed. The used output prefix is checked against the evaluator descriptor, prepared array,
-bone and `traversal_order` arrays and frame values. Unused output capacity is outside these checks.
-Names and other metadata remain immutable by caller obligation. Admission errors preserve output.
-Arithmetic overflow returns `NonFiniteResult`: local evaluation may leave a completed prefix;
-global evaluation may leave a completed subset in traversal order. The failing bone and unused tail
-stay unchanged.
-Treat neither partial result as a complete pose.
+Set `PoseEvaluator.Options.length_scale` to a positive, finite multiplier. The default of one
+keeps file units. If the producer measured distances in centimeters, use `0.01` for meters.
+The ASF length declaration alone does not establish a universal conversion.
 
-`ParseLimits` independently bounds input bytes, line/token size, bones, depth, frames and values.
-Pass it through `Skeleton.ParseOptions.limits` for ASF, or directly as the final argument to
-`Motion.parseAlloc` for AMC. Defaults are 128 MiB input, 65,536-byte lines, 256-byte tokens, 4,096
-bones including root, depth 128, one million frames and 67,108,864 scalar values. Allocation-size
-arithmetic is checked; a limit is not a guarantee of backing memory. Raise capacities explicitly for
-larger captures.
+For readers comparing rotation matrices, let `C` be the static ASF rotation and `M` the
+motion rotation. Acclaim applies the first declared rotation first. With column vectors,
+X then Y then Z gives `Rz * Ry * Rx`. The shared transform stores its matrix in row-major order.
 
-Pass an optional `Diagnostic` for a source byte offset, one-based line and reason. Success and
-`OutOfMemory` leave it unchanged. A record overlapping input is refused with `OverlappingStorage`
-without writing that memory; other parse failures set it. LF/CRLF and `#` comments are supported;
-NUL, lone CR, malformed numbers, incomplete records, duplicate identities and
-invalid/disconnected/cyclic hierarchies fail. Names resembling keywords or having signed prefixes
-retain their identity; integer names are refused because AMC uses integer tokens for frame markers.
+- The root uses `C * M` for `.rest` and `C * M * transpose(C)` for `.basis`. Both agree when
+  the static root orientation is zero. Translation channels add to the static root position
+  in file axes regardless of where they occur among the rotations.
+- Each other bone uses `C * M * transpose(C)`. Its local starting position comes from
+  its parent's direction and length. The evaluator applies no extra bone alignment.
 
-ASF version 1.10 is supported. `Skeleton.ParseOptions.unknown_sections = .preserve` retains unknown
-top-level sections in the copied source without interpreting them; choose `.reject` to refuse those
-sections. Extra unit labels remain opaque metadata. Unsupported fields inside known bone/root
-records and unknown AMC directives are refused. Editing bounds may include infinity; geometry,
-motion values and prepared results must remain finite.
+If any bone has a length channel or a nonroot bone has translation channels,
+`initAlloc` returns `UnsupportedChannel`. You can still read the raw frames.
 
-## Implementation and references
+### Handle a pose failure
 
-The [public entry](../src/acclaim.zig) presents the paired format API.
-[Skeleton](../src/acclaim/Skeleton.zig) owns ASF construction, static metadata and borrowed views;
-[Motion](../src/acclaim/Motion.zig) owns AMC construction, frames and clip cleanup;
-[PoseEvaluator](../src/acclaim/PoseEvaluator.zig) owns calibration and allocation-free
-interpretation. The internal [Lexer](../src/acclaim/Lexer.zig) bounds text admission. Authored
-controls live in `fixtures.zig`, with tests beside their implementations. BVH and Acclaim share
-strict numeric admission in [`common/ascii_number.zig`](../src/common/ascii_number.zig) and the
-[`RigidTransform` value](../src/common/RigidTransform.zig). Callers use `wingman.RigidTransform`;
-its shared [3×3 matrix arithmetic](../src/common/matrix3.zig) stays internal.
+| Error set | What to check |
+| --- | --- |
+| `PoseEvaluator.InitError` | `OutOfMemory` means preparation could not allocate. Check `length_scale` for `InvalidScale` and the channel list for `UnsupportedChannel`. |
+| `PoseEvaluator.EvaluateError` | Use the original view for `WrongSkeleton`. Check frame width and finite numbers for `InvalidFrame`. Provide one slot per bone for `OutputTooSmall` and separate storage for `OverlappingStorage`. |
+| Both | `NonFiniteResult` means the geometry or arithmetic produced an infinite value or NaN. Check the input magnitudes and scale. |
 
-The skeleton reservation pass scans boundaries and names before materialization without imposing a
-fixed bone count or repeatedly splitting whole lines. Motion loading counts frames and reserves
-dense storage, using a name index for rows. Static calibration is computed once, while prepared
-evaluation keeps declared arithmetic and rotation order. These mechanisms preserve full ownership
-and binary64 values rather than trading precision or completed work for speed.
+A caller-created `Motion.Frame` must supply exactly one finite value per channel and the
+correct `angle_unit`. Evaluation ignores its frame number.
 
-The historical
-[Acclaim 1.10 description](https://research.cs.wisc.edu/graphics/Courses/cs-838-1999/Jeff/ASF-AMC.html)
-explains the paired formats and axis interpretation. The package embeds authored controls, not CMU
-captures or third-party parsing/animation code.
+Keep output separate from the evaluator, its preparation array, the bones, traversal order
+and frame values. The evaluator checks only the part of the destination it will use for
+overlap. Keep names and other metadata unchanged too.
+
+All checks before calculation leave the destination untouched on failure. If arithmetic
+overflows during evaluation, discard the pose. `NonFiniteResult` can leave earlier local
+transforms in array order or earlier global transforms in traversal order. Those global
+entries may be scattered across the array. The failing bone and unused tail stay unchanged.
+
+## Further reading
+
+The [Acclaim 1.10 description](https://research.cs.wisc.edu/graphics/Courses/cs-838-1999/Jeff/ASF-AMC.html)
+explains the paired formats. Follow [the public API](../src/acclaim.zig) into the
+[skeleton reader](../src/acclaim/Skeleton.zig), [motion reader](../src/acclaim/Motion.zig)
+or [pose evaluator](../src/acclaim/PoseEvaluator.zig) for the implementation and tests.

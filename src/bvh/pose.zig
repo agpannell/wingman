@@ -9,7 +9,7 @@ const RigidTransform = @import("../common/RigidTransform.zig");
 const matrix3 = @import("../common/matrix3.zig");
 const fixtures = @import("fixtures.zig");
 
-/// Explicit interpretation of stored frame values; parsing does not change them.
+/// How to interpret a frame. Changing these options leaves the recorded values unchanged.
 pub const PoseOptions = struct {
     /// Positive finite multiplier for every offset and position channel. One keeps file units.
     length_scale: f64 = 1,
@@ -26,13 +26,18 @@ pub const PoseOptions = struct {
     };
 };
 
-/// Admission failures leave output unchanged. Arithmetic overflow can leave a completed prefix.
-/// InvalidFrame means a frame has the wrong channel width or a nonfinite channel value.
+/// Only NonFiniteResult can leave part of the pose written. All other errors leave the entire
+/// destination unchanged.
 pub const PoseError = error{
+    /// The length scale is zero, negative, infinite or NaN.
     InvalidScale,
+    /// The frame has the wrong number of values or a value is infinite or NaN.
     InvalidFrame,
+    /// The destination needs one transform per joint, including roots and end sites.
     OutputTooSmall,
+    /// Part of the supplied destination overlaps a joint record, joint name or frame value.
     OverlappingStorage,
+    /// Arithmetic produced a nonfinite transform. Earlier joints may have been written.
     NonFiniteResult,
 };
 
@@ -86,10 +91,12 @@ test localPoseInto {
     try std.testing.expectEqualSlices(f64, &.{ 0, 2, 0 }, &pose[1].translation);
 }
 
-/// Writes joint transforms into file space, composing each parent with its child. Every root starts
-/// an independent hierarchy. Output indices include end sites and follow source preorder, so
-/// parents are available before children. Shares `localPoseInto`'s interpretation, admission,
-/// ownership, tail and numeric-failure contracts; a numeric failure can leave a preorder prefix.
+/// Places each joint in file coordinates by combining its local transform with its parent’s global
+/// transform. Each root starts a separate hierarchy. An end site inherits its parent’s rotation.
+/// The returned slice uses the same indices as the skeleton.
+///
+/// The storage and error rules match [localPoseInto](#wingman.bvh.localPoseInto). A numeric failure
+/// leaves the failing joint and the rest of the buffer untouched.
 pub fn globalPoseInto(
     frame: Motion.Frame,
     destination: []RigidTransform,

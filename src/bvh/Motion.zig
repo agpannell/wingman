@@ -1,10 +1,10 @@
-//! A BVH motion clip owns its retained hierarchy and dense frame-major binary64 channel values.
-//! Construct with parseAlloc, borrow frames with frame, and release once with deinit using the
-//! construction allocator. Input bytes may retire after parsing. Copies alias all allocations;
-//! release only one copy. Names, skeleton views and frames borrow backing storage rather than this
-//! descriptor's address. Keep managed fields and backing unchanged while borrowed. Releasing the
-//! motion invalidates every borrow. No allocator, playback state, interpolation or coordinate
-//! conversion is retained.
+//! One recorded motion. [parseAlloc](#wingman.bvh.Motion.parseAlloc) copies the hierarchy text and
+//! stores the joints and frame values. You can release the input bytes after parsing.
+//!
+//! [frame](#wingman.bvh.Motion.frame) returns a view into those allocations. Keep the motion
+//! unchanged while using any frame, name or skeleton view. Copying the motion shares its
+//! allocations. Call [deinit](#wingman.bvh.Motion.deinit) once with the original allocator.
+
 const std = @import("std");
 const overlaps = @import("../common/byte_ranges.zig").overlaps;
 const Skeleton = @import("Skeleton.zig");
@@ -14,21 +14,22 @@ const Motion = @This();
 
 /// Hierarchy and source text owned by this Motion; release through Motion.deinit.
 skeleton: Skeleton,
-/// Owned frame-major values; every frame occupies skeleton.channel_count consecutive entries.
+/// All recorded values, one frame after another. Each frame occupies skeleton.channel_count
+/// entries.
 values: []const f64,
-/// Recorded frame count; can be zero, independently of the per-frame channel count.
+/// Number of recorded frames. A clip may contain a hierarchy and no frames.
 frame_count: u32,
-/// Positive finite encoded interval in seconds; no assumed capture rate is substituted.
+/// Positive interval between successive frames in seconds, taken from the file.
 frame_time: f64,
 
-/// Resource and frame-row admission. Parsed values retain their original meaning and order.
+/// Limits and rules for grouping the recorded values into frames.
 pub const ParseOptions = struct {
     /// Independent input, hierarchy and frame-storage ceilings.
     limits: Lexer.ParseLimits = .{},
     /// Whether physical lines or declared frame/channel counts determine frame boundaries.
     frame_layout: FrameLayout = .lines,
 
-    /// How frame boundaries are admitted after the motion header.
+    /// How the reader decides where one frame ends and the next starts.
     pub const FrameLayout = enum {
         /// One complete frame per nonblank line; detects missing/extra columns within each row.
         lines,
@@ -37,9 +38,9 @@ pub const ParseOptions = struct {
     };
 };
 
-/// One recorded frame borrowing the motion's immutable values and hierarchy. Rotations remain
-/// degrees; positions retain source coordinates and units. Pose evaluation also accepts a Frame
-/// whose values are supplied by the caller for this parsed skeleton; it ignores index/time.
+/// One frame of position and rotation values. Positions use the file’s units and axes. Rotations
+/// are in degrees. You may supply your own values with a parsed skeleton for pose evaluation. Keep
+/// both the skeleton and the values alive and unchanged during use.
 pub const Frame = struct {
     /// Zero-based recorded frame index; ignored by pose evaluation.
     index: u32,
@@ -50,9 +51,10 @@ pub const Frame = struct {
     /// Borrowed hierarchy describing the values; its owning Motion must remain live and immutable.
     skeleton: Skeleton.View,
 
-    /// Borrows a joint or end site's ordered values; returns null for an invalid array index. End
-    /// sites and other static joints return an empty slice. Caller-created frames must supply the
-    /// complete channel width described by values.
+    /// Returns the values for one joint in the order given by
+    /// [channelOrder](#wingman.bvh.Skeleton.Joint.channelOrder). An end site or a joint with no
+    /// channels returns an empty slice. An unknown index returns null. For a manually constructed
+    /// frame, supply the complete values array before calling this method.
     pub fn jointValues(self: Frame, joint_index: u32) ?[]const f64 {
         if (joint_index >= self.skeleton.joints.len) return null;
         const joint = self.skeleton.joints[joint_index];
@@ -60,8 +62,8 @@ pub const Frame = struct {
     }
 };
 
-/// Borrows a frame by zero-based index, or returns null beyond the recorded frames. Every frame
-/// time is finite. Static skeletons can have frames with empty channel arrays.
+/// Borrows the frame at a zero-based index. Its time is index times frame_time in seconds. An index
+/// at or beyond frame_count returns null. A frame can have no channels.
 pub fn frame(self: *const Motion, index: usize) ?Frame {
     if (index >= self.frame_count) return null;
     const channel_count = self.skeleton.channel_count;
@@ -77,8 +79,8 @@ pub fn frame(self: *const Motion, index: usize) ?Frame {
     };
 }
 
-/// Releases all backing through the allocator used by `parseAlloc`. Every borrowed view and owner
-/// copy expires, including views of the nested skeleton.
+/// Releases the hierarchy and values with the original allocator. All copies of this motion and all
+/// borrowed frames, names and skeleton views expire together.
 pub fn deinit(self: *Motion, allocator: std.mem.Allocator) void {
     allocator.free(self.values);
     allocator.free(self.skeleton.joints);
@@ -86,21 +88,18 @@ pub fn deinit(self: *Motion, allocator: std.mem.Allocator) void {
     self.* = undefined;
 }
 
-/// Reads a complete BVH file into an owned skeleton and frame-major binary64 channel values.
-/// Supports forests, branching, repeated names, end sites, zero-channel joints and zero-frame
-/// clips. Named joints require OFFSET then CHANNELS before children; channel labels are the six
-/// standard case-sensitive position/rotation names, each appearing at most once per joint. Rotation
-/// order is preserved, including differing orders between joints and nonroot position channels.
+/// Reads a complete BVH file. The returned motion owns its hierarchy and all frame values. Release
+/// it once with [deinit](#wingman.bvh.Motion.deinit). Failure frees any partial allocations.
 ///
-/// Accepts ASCII tokens/whitespace, LF/CRLF, an optional initial UTF-8 BOM and finite decimal or
-/// exponent numbers. Rejects unknown fields/channels, malformed/trailing input, nonpositive frame
-/// intervals and nonfinite final frame times. Ordinary whitespace may separate hierarchy/header
-/// tokens; frame boundaries follow `frame_layout`. Empty-channel frames require no data rows.
+/// Named joints declare OFFSET and then CHANNELS before their children. Multiple roots, repeated
+/// names, static joints and zero-frame clips are supported. Positions retain the source units and
+/// rotation channels retain their order in degrees. By default each frame with channels occupies
+/// one nonblank line. See [ParseOptions](#wingman.bvh.Motion.ParseOptions) for wrapped rows and
+/// resource limits.
 ///
-/// Copies only the hierarchy text and owns all materialized data; input may retire on success.
-/// Retains no allocator. Release the result once with `Motion.deinit`. Failure releases partial
-/// allocations and publishes no owner. Success/OutOfMemory leave diagnostics unchanged. A
-/// diagnostic overlapping source is refused without writing it; other parse failures set it.
+/// Pass null to skip diagnostics. A diagnostic must be separate from the input. Success,
+/// OutOfMemory and OverlappingStorage leave it unchanged. Other failures set the byte offset, line
+/// and reason.
 pub fn parseAlloc(
     allocator: std.mem.Allocator,
     source: []const u8,

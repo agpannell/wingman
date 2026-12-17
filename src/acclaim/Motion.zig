@@ -1,10 +1,12 @@
-//! An AMC motion owns recorded frame numbers, dense channel values and copied header metadata.
-//! Construct through parseAlloc for a live Skeleton.View. ASF backing remains borrowed and must
-//! stay immutable; release clips and evaluators before their Skeleton. AMC input may retire after
-//! parsing. Copies alias ownership; release only one copy, with the construction allocator. Frames
-//! borrow backing storage rather than this descriptor's address; keep managed fields and backing
-//! unchanged while borrowed. No allocator is stored, and sparse omissions are already carried
-//! forward without interpolation or a guessed rate.
+//! One AMC recording for a parsed ASF skeleton. Each stored frame has a complete set of values,
+//! even if the file only listed the bones that changed. Original frame numbers are preserved. Gaps
+//! do not create extra frames.
+//!
+//! [parseAlloc](#wingman.acclaim.Motion.parseAlloc) copies the header and stores the numbers.
+//! Release the original AMC input whenever parsing succeeds. Keep the skeleton alive and unchanged.
+//! Frames borrow the stored arrays. Copies of the motion share those arrays, so call
+//! [deinit](#wingman.acclaim.Motion.deinit) once after the last use.
+
 const std = @import("std");
 const Skeleton = @import("Skeleton.zig");
 const Lexer = @import("Lexer.zig");
@@ -14,9 +16,10 @@ const Motion = @This();
 
 /// Immutable backing borrowed from the separately owned Skeleton; must outlive this Motion.
 skeleton: Skeleton.View,
-/// Owned, strictly increasing positive source frame numbers; array position is a separate index.
+/// Original positive AMC frame numbers in increasing order. Use the array index to call frame.
 frame_numbers: []const u32,
-/// Owned frame-major channel values; each frame has skeleton.channel_count consecutive entries.
+/// All frames in order, each with skeleton.channel_count numbers. Within a frame, bones follow ASF
+/// declaration order regardless of the order of AMC rows.
 values: []const f64,
 /// Owned original AMC prefix preceding the first frame marker.
 header: []const u8,
@@ -38,9 +41,10 @@ pub const Frame = struct {
     /// Unit used by this frame's rotation channels; may override ASF units.
     angle_unit: AngleUnit,
 
-    /// Borrows a bone's ordered values, or returns null for an invalid array index. Static bones
-    /// return an empty slice. Caller-created frames must supply the complete width described by
-    /// values.
+    /// Returns the values for one bone in
+    /// [channelOrder](#wingman.acclaim.Skeleton.Bone.channelOrder). Pass its array index. A static
+    /// bone gives an empty slice and an unknown index gives null. A caller-created frame must
+    /// supply all skeleton.channel_count values before this call.
     pub fn boneValues(self: Frame, bone_index: u32) ?[]const f64 {
         if (bone_index >= self.skeleton.bones.len) return null;
         const bone = self.skeleton.bones[bone_index];
@@ -48,7 +52,8 @@ pub const Frame = struct {
     }
 };
 
-/// Borrows a frame by zero-based array position, independent of its original frame number.
+/// Borrows a frame by zero-based array position. For a recording numbered 1 and 5, frame(1) returns
+/// the frame numbered 5. Returns null beyond the last stored frame.
 pub fn frame(self: *const Motion, index: usize) ?Frame {
     if (index >= self.frame_numbers.len) return null;
     const width = self.skeleton.channel_count;
@@ -68,14 +73,14 @@ pub fn deinit(self: *Motion, allocator: std.mem.Allocator) void {
     self.* = undefined;
 }
 
-/// Materializes complete frame-major channel values for a parsed immutable skeleton. AMC bytes can
-/// retire after success; skeleton backing must outlive this motion. Frame numbers are positive and
-/// strictly increasing, with gaps retained. FULLY-SPECIFIED requires all animated segments; other
-/// clips need a complete first frame and carry omitted segments forward. Duplicate/unknown names
-/// and any channel-count mismatch fail, including in the final frame. Failure frees partial
-/// allocations and publishes no owner. Success and OutOfMemory leave diagnostics unchanged. A
-/// diagnostic overlapping input is refused with OverlappingStorage without writing it; other parse
-/// failures set it.
+/// Reads an AMC clip for a live skeleton. Supply a complete first frame. With :FULLY-SPECIFIED
+/// every frame must name all animated bones. Otherwise a missing row repeats that bone’s previous
+/// values. Within a row every channel must be present. Frame numbers must be positive and strictly
+/// increasing.
+///
+/// The clip borrows the skeleton and owns its header, frame numbers and values. Failure frees
+/// partial allocations. Pass null to skip diagnostics. Success, OutOfMemory and OverlappingStorage
+/// leave the diagnostic unchanged. Other failures set it.
 pub fn parseAlloc(
     allocator: std.mem.Allocator,
     source: []const u8,

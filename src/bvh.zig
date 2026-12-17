@@ -1,15 +1,15 @@
-//! BVH skeletons and recorded movement for motion analysis and animation. A skeleton locates joints
-//! through parent links and offsets; a motion supplies position and rotation channels over time.
-//! End sites retain the endpoints of joint chains without adding animated channels.
+//! Read a BVH motion capture file. Its skeleton connects joints and describes their resting
+//! offsets. A channel is one changing quantity, such as a shoulder angle. Each recorded frame
+//! supplies one value per channel.
 //!
-//! `Motion.parseAlloc` returns an owner of the hierarchy and every frame; input bytes may retire.
-//! Frames preserve source coordinates and units, rotation degrees, channel order and the encoded
-//! interval in seconds. BVH identifies neither a universal length unit nor a complete rotational
-//! bind pose. World conversion, interpolation, retargeting and dataset trimming belong to callers.
-//! See the declaration-linked example at `Motion.parseAlloc` for ownership and frame access.
-//! `localPoseInto` and `globalPoseInto` convert a frame into caller-owned `wingman.RigidTransform`
-//! values without allocating. BVH's intrinsic rotation order and explicit position/scale options
-//! preserve the distinction between recorded channels and their interpretation.
+//! [Motion.parseAlloc](#wingman.bvh.Motion.parseAlloc) reads the whole clip. Borrow a
+//! [frame](#wingman.bvh.Motion.frame) to inspect the recorded numbers. Rotations are in degrees.
+//! The file supplies the interval in seconds but sets no universal unit of length.
+//!
+//! To locate joints, pass the frame and your own [RigidTransform](#wingman.RigidTransform) buffer
+//! to [localPoseInto](#wingman.bvh.localPoseInto) for positions relative to each parent or
+//! [globalPoseInto](#wingman.bvh.globalPoseInto) for positions in the file's coordinates. Both
+//! include unnamed endpoints. Release the clip once with [deinit](#wingman.bvh.Motion.deinit).
 
 const Lexer = @import("bvh/Lexer.zig");
 const pose = @import("bvh/pose.zig");

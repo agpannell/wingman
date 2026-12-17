@@ -92,26 +92,45 @@ pub const ParseLimits = struct {
     values: usize = 64 * 1024 * 1024,
 };
 
-/// Syntax, unsupported semantics, identity/hierarchy failures or explicit admission limits.
+/// Errors reported by the ASF and AMC parsers. Allocation failure is reported separately.
 pub const ParseError = error{
+    /// Invalid source bytes, line endings or identifier.
     InvalidText,
+    /// Malformed or out-of-range number, invalid geometry or reversed editing bounds.
     InvalidNumber,
+    /// The input ended before a required token.
     UnexpectedEnd,
+    /// A token was out of place, such as an invalid axis order.
     UnexpectedToken,
+    /// The ASF version is unsupported.
     UnsupportedVersion,
+    /// An unsupported field or a disallowed section appeared in the ASF.
     UnsupportedField,
+    /// The AMC directive is unknown or follows the first frame.
     UnsupportedDirective,
+    /// A required skeleton section or field is absent.
     MissingField,
+    /// A field, section or motion header setting was repeated.
     DuplicateField,
+    /// A bone name or ID conflicts with another bone or the root.
     DuplicateBone,
+    /// The hierarchy or recording names a bone absent from the skeleton.
     UnknownBone,
+    /// The parent links do not describe a single rooted tree.
     InvalidHierarchy,
+    /// A chain of parent links loops back on itself.
     CyclicHierarchy,
+    /// A frame marker is malformed or its number is zero or out of order.
     InvalidFrame,
+    /// No frame was found or required motion rows are missing.
     MissingChannels,
+    /// A channel is repeated on a bone or a bone occurs twice in one frame.
     DuplicateChannels,
+    /// The channel list or number of recorded values has the wrong size.
     ChannelCount,
+    /// A configured limit or representable storage size was exceeded.
     LimitExceeded,
+    /// The diagnostic overlaps the input. Both remain unchanged.
     OverlappingStorage,
 };
 

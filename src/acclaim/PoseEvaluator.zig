@@ -1,13 +1,15 @@
-//! Prepared Acclaim interpretation writes bone poses into caller storage. ASF directions describe
-//! segments in unrotated file axes; a bone's local transform locates its proximal joint, and its
-//! children start at its distal endpoint. Preparing static axis bases once lets many AMC clips
-//! share calibration without repeating its trigonometry.
+//! Turn recorded channels into bone positions and orientations. Each transform places the joint at
+//! the start of a bone. The next bone starts at its parent's endpoint.
 //!
-//! This value owns prepared bases/offsets and borrows the original immutable Skeleton. Release it
-//! with the construction allocator before releasing that Skeleton. Copies alias ownership. Keep
-//! managed fields and skeleton backing unchanged while live. Evaluation allocates nothing and may
-//! run concurrently with disjoint output storage, including frames from several clips sharing
-//! backing.
+//! [initAlloc](#wingman.acclaim.PoseEvaluator.initAlloc) prepares the static axes and offsets once.
+//! Reuse them with any recording parsed against the same skeleton. Choose
+//! [localPoseInto](#wingman.acclaim.PoseEvaluator.localPoseInto) for parent coordinates or
+//! [globalPoseInto](#wingman.acclaim.PoseEvaluator.globalPoseInto) for file coordinates.
+//!
+//! Keep the evaluator and skeleton unchanged. Evaluation allocates nothing and can run concurrently
+//! with separate output buffers. Copies share the prepared array. Release it once with the original
+//! allocator before releasing the skeleton.
+
 const std = @import("std");
 const overlaps = @import("../common/byte_ranges.zig").overlaps;
 const Skeleton = @import("Skeleton.zig");
@@ -22,11 +24,10 @@ const Matrix = [3][3]f64;
 const identity_matrix = RigidTransform.identity.rotation;
 const finite = RigidTransform.isFinite;
 
-/// Borrowed calibration identity: bone and traversal_order slice addresses and lengths, units and
-/// channel width. The descriptor is copied; its backing must remain live and immutable until
-/// deinit.
+/// View used during preparation. Each frame must refer to the same bone and traversal arrays and
+/// have matching units and channel count.
 skeleton: Skeleton.View,
-/// Owned preparation by declaration index. Read-only until deinit; copies share this allocation.
+/// Static rotations and offsets in bone array order. Leave these entries unchanged.
 prepared: []const PreparedBone,
 /// Fixed interpretation selected at preparation; read-only while this evaluator is live.
 root_orientation_policy: Options.RootOrientationPolicy,
@@ -50,27 +51,38 @@ pub const Options = struct {
 
     /// Interpretation of the root's static orientation C and ordered motion rotation M.
     pub const RootOrientationPolicy = enum {
-        /// Compose rest rotation with motion: C * M, as in McCann's native reader.
+        /// Apply motion and then the static root rotation (C * M). Zero motion retains the
+        /// orientation.
         rest,
-        /// Interpret orientation as a basis: C * M * transpose(C), following the axis rule.
+        /// Use the orientation to define motion axes (C * M * transpose(C)). Zero motion leaves the
+        /// root unrotated.
         basis,
     };
 };
 
 /// Preparation may fail to allocate, reject scale/unsupported channels, or overflow its geometry.
 pub const InitError = std.mem.Allocator.Error || error{
+    /// The length scale is zero, negative, infinite or NaN.
     InvalidScale,
+    /// A bone has a length channel or a nonroot translation. Raw frame access remains available.
     UnsupportedChannel,
+    /// Preparing static geometry produced an infinite value or NaN.
     NonFiniteResult,
 };
 
 /// Admission errors leave output unchanged; NonFiniteResult may leave completed bones. InvalidFrame
 /// identifies a frame with the wrong channel width or nonfinite values. Evaluation cannot allocate.
 pub const EvaluateError = error{
+    /// The frame and evaluator use different skeletons.
     WrongSkeleton,
+    /// The value count does not match the skeleton or a value is infinite or NaN.
     InvalidFrame,
+    /// The destination needs one transform for each bone, including the root.
     OutputTooSmall,
+    /// The output range in use overlaps the evaluator, preparation, bones, traversal order or frame
+    /// values.
     OverlappingStorage,
+    /// A transform overflowed. Earlier bones in evaluation order may already be written.
     NonFiniteResult,
 };
 
@@ -161,16 +173,14 @@ pub fn deinit(self: *PoseEvaluator, allocator: std.mem.Allocator) void {
     self.* = undefined;
 }
 
-/// Writes one `wingman.RigidTransform` per bone, including root, in declaration order. Its origin
-/// is the proximal joint; transform the scaled direction times length to obtain the distal
-/// endpoint. Root has no segment length. A nonroot rotation is `C * M * transpose(C)`; its
-/// translation is the scaled parent segment vector. Rotations apply in declared channel order, with
-/// the first rotation applied first. Returns the used destination prefix and leaves its tail
-/// untouched. Admission failures leave output unchanged; NonFiniteResult may leave a completed
-/// prefix. The failing bone and all unvisited output entries remain unchanged. The used output
-/// prefix must be disjoint from the evaluator descriptor, prepared array, bone and traversal_order
-/// arrays and frame values. Names and other skeleton metadata remain immutable by caller
-/// obligation. Admission checks the used prefix; unused capacity is not part of the check.
+/// Writes one parent-relative [RigidTransform](#wingman.RigidTransform) per bone, including root.
+/// To find a bone’s endpoint, transform its direction multiplied by length and length_scale. A
+/// child’s local translation is its parent’s scaled segment vector.
+///
+/// Returns the used prefix in bone array order. Keep it separate from the evaluator, prepared
+/// array, bones, traversal order and frame values. Extra capacity stays unchanged. Only
+/// NonFiniteResult can leave earlier bones written. The failing bone and unvisited entries stay
+/// unchanged.
 pub fn localPoseInto(
     self: *const PoseEvaluator,
     frame: Motion.Frame,
@@ -185,10 +195,12 @@ pub fn localPoseInto(
     return output;
 }
 
-/// Writes transforms into the root's file coordinate system, composing each parent with its child's
-/// local transform. Output indices still follow declaration order even when a parent was declared
-/// after its child. Shares localPoseInto's capacity, alias and failure contracts; a numeric failure
-/// may leave a partial set in hierarchy traversal order.
+/// Places each bone in file coordinates by composing the parent’s global transform with the child’s
+/// local transform. Visits parents first but writes each result at the bone’s original array index.
+///
+/// Storage rules match [localPoseInto](#wingman.acclaim.PoseEvaluator.localPoseInto). On
+/// NonFiniteResult, completed entries follow traversal_order and may be scattered across the output
+/// array.
 pub fn globalPoseInto(
     self: *const PoseEvaluator,
     frame: Motion.Frame,

@@ -1,25 +1,18 @@
-//! Read paired Acclaim skeletons and recorded motion for animation and motion analysis.
+//! Acclaim motion capture uses two files. An ASF skeleton lists bones, how they connect and which
+//! quantities can change. An AMC recording supplies those quantities for numbered frames.
 //!
-//! An ASF defines named bones, their hierarchy and ordered motion channels. An AMC provides
-//! numbered frames for that skeleton. Use `Skeleton.parseAlloc` once, then `Motion.parseAlloc` with
-//! its view for each recording. Bone zero is the implicit root; other bones retain ASF declaration
-//! order and numeric IDs.
+//! Start with [Skeleton.parseAlloc](#wingman.acclaim.Skeleton.parseAlloc). Pass the same skeleton's
+//! view to [Motion.parseAlloc](#wingman.acclaim.Motion.parseAlloc) for each clip. A
+//! [frame](#wingman.acclaim.Motion.frame) gives the recorded numbers. To turn them into positions
+//! and rotations, prepare a [PoseEvaluator](#wingman.acclaim.PoseEvaluator) once and reuse it
+//! across clips.
 //!
-//! Parsing preserves file values and coordinate axes. Length scales are metadata, not automatic
-//! conversions to metres. AMC angle declarations override the ASF angle unit. Frame numbers are
-//! retained without guessing a sampling rate, interpolating gaps or changing root motion.
+//! You can release each input file after parsing. Keep the skeleton alive and unchanged until you
+//! release every motion and evaluator. Each owner needs one deinit call with the allocator that
+//! created it. Failed construction frees partial allocations.
 //!
-//! Skeleton owners copy source so names and metadata survive input release. Motion owners copy
-//! header metadata and materialize binary64 channels; AMC source may retire. Motions borrow their
-//! skeleton's immutable backing. Release motions and evaluators before their skeleton, using each
-//! construction allocator. No owner retains an allocator. Failure returns no owner and releases
-//! partial storage.
-//!
-//! `PoseEvaluator` prepares a skeleton's axis bases once, then writes local or global transforms
-//! into caller storage. Select length conversion and nonzero root orientation explicitly through
-//! `PoseEvaluator.Options`; the default preserves file units and applies root orientation as a rest
-//! rotation. Length channels and nonroot translations remain available as raw data but cannot
-//! prepare a pose.
+//! Frame numbers can have gaps. The reader preserves them and leaves timing to the caller. Lengths
+//! stay in file units unless you choose a scale for pose evaluation.
 
 const Lexer = @import("acclaim/Lexer.zig");
 

@@ -1,22 +1,26 @@
-//! Retained BVH hierarchy: joint identities, static offsets and ordered channel meanings. A Motion
-//! owns this descriptor's joint records and copied hierarchy text; release the complete Motion.
-//! Descriptor copies and views alias that storage. Keep the descriptor and backing immutable while
-//! any view or frame uses them. Positions retain file units and axes; rotations are in degrees.
+//! The shape of a BVH skeleton and the meaning of its recorded channels. Use joint indices to
+//! follow parent links. Several joints can have the same name, and end sites have no name.
+//!
+//! The [Motion](#wingman.bvh.Motion) owns the joint array and the text behind the names. Copies of
+//! this skeleton and its views borrow those allocations. Leave them unchanged and release the
+//! motion after the last use.
+
 const Skeleton = @This();
 
-/// Joint records in source preorder, including roots and unnamed end sites. Parents precede
-/// children.
+/// Joints in file order. Each parent appears before its children. Roots and end sites also have
+/// indices.
 joints: []const Joint,
 /// Number of scalar channel values in every frame across all joints.
 channel_count: u32,
 /// Copied hierarchy prefix backing joint names; excludes the MOTION section. Owned by Motion.
 source: []const u8,
 
-/// One stored value's meaning. Position values retain source units; rotations are in degrees.
+/// Meaning of one recorded number. The tx, ty and tz channels are positions in file units along X,
+/// Y and Z. The rx, ry and rz channels are angles in degrees around those axes.
 pub const Channel = enum { tx, ty, tz, rx, ry, rz };
 
-/// One node in source preorder. A null name identifies an unanimated end site; every named node is
-/// a joint, including roots. Names need not be unique. Keep records immutable while borrowed.
+/// One entry in the hierarchy. The joint index also identifies its transform in a pose. An end site
+/// marks the tip of a chain and contributes an offset but no channels.
 pub const Joint = struct {
     /// Case-sensitive name borrowed from the hierarchy text, or null for an end site.
     name: ?[]const u8,
@@ -31,14 +35,16 @@ pub const Joint = struct {
     /// First value for this joint in a frame's channel array; static joints consume no values.
     channel_offset: u32 = 0,
 
-    /// Channel meanings in exactly the order used by each stored frame.
+    /// Borrows the first channel_count entries of channels. Pair them with
+    /// [jointValues](#wingman.bvh.Motion.Frame.jointValues) to interpret a frame. The order can
+    /// differ between joints.
     pub fn channelOrder(self: *const Joint) []const Channel {
         return self.channels[0..self.channel_count];
     }
 };
 
-/// Borrows immutable joint records and names from a live Motion. Array indices identify joints,
-/// including repeated names and unnamed end sites. Construct through Skeleton.view.
+/// Joint records and frame width borrowed from a motion. Obtain a view with
+/// [view](#wingman.bvh.Skeleton.view) or use the one in a frame.
 pub const View = struct {
     /// Borrowed source-preorder records, including unnamed end sites.
     joints: []const Joint,
