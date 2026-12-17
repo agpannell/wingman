@@ -14,13 +14,14 @@ manages the input position for you.
 
 A *fragment* is the slice you offer in one call. It can end anywhere, even
 inside a chunk header or a compressed row. The decoder can also pause before
-the end of a fragment to give you a row.
+the end of a fragment to request buffers or give you a row.
 
 1. Call `decoder.step(.{ .bytes = fragment, .final = last })`.
 2. Advance by `progress.consumed` bytes. Keep any remaining bytes in order.
 3. Handle `progress.event`. Copy a row you want to keep before the next call.
-4. After a row, offer the unused suffix. If all final bytes were consumed,
-   keep stepping with `.{}` until you get a terminal event.
+4. After supplying buffers or using a row, offer the unused suffix. If all
+   final bytes were consumed, keep stepping with `.{}` until you get a
+   terminal event.
 
 **Only `.complete` confirms success.** The last requested row can arrive
 before the checksum or end chunk. Even after IEND the decoder waits for
@@ -34,15 +35,17 @@ The same loop handles sequential PNG and Adam7. Sequential rows arrive as
 they are decoded. Adam7 spreads each picture over several passes, so the
 decoder reconstructs the selection before delivering rows.
 
-The test uses the header of a picture it just wrote to size the buffers.
-For an incoming file, see [planning before the first call](#plan-before-the-first-call).
+The decoder starts without buffers. It finishes checking the header five
+bytes into the fifth fragment. That leaves two bytes to offer again after
+`setStorage`. An arena keeps all buffers alive through the retry and frees
+them together when the test finishes with that picture.
 
 ```zig
 const std = @import("std");
 const png = @import("wingman").png;
 const Decoder = png.decode.StreamDecoder(u8);
 
-fn readPair(decoder: *Decoder, bytes: []const u8) ![8]u8 {
+fn readPair(arena: std.mem.Allocator, decoder: *Decoder, bytes: []const u8) ![8]u8 {
     var pixels: [8]u8 = undefined;
     var start: usize = 0;
     var end: usize = 0;
@@ -55,6 +58,19 @@ fn readPair(decoder: *Decoder, bytes: []const u8) ![8]u8 {
         start += progress.consumed;
         switch (progress.event) {
             .need_input => continue,
+            .need_storage => {
+                const header = decoder.header().?;
+                if (header.width != 1 or header.height != 2) return error.WrongSize;
+                const sizes = decoder.requirements().?;
+                const workspace = try png.decode.Workspace(u8).initAlloc(arena, header);
+                try decoder.setStorage(.{
+                    .raster = workspace.storage,
+                    .output_row = try arena.alloc(u8, sizes.output_row_samples),
+                    .reconstruction = try arena.alloc(u8, sizes.selected.reconstruction_samples),
+                    .palette = try arena.alloc([3]u8, sizes.palette_bytes / 3),
+                    .alpha = try arena.alloc(u8, sizes.alpha_bytes),
+                });
+            },
             .row => |row| {
                 if (row.x != 0 or row.y >= 2 or row.image.width != 1) return error.WrongSize;
                 const offset = row.y * 4;
@@ -78,36 +94,28 @@ test "decode seven bytes at a time and recover from truncation" {
         const bytes = try png.encode.alloc(allocator, input, .{ .interlace = method });
         defer allocator.free(bytes);
 
-        const header = try png.Header.fromIhdr(bytes[16..29], 4096);
-        const options: Decoder.Options = .{};
-        const sizes = try Decoder.plan(header, options);
-        var workspace = try png.decode.Workspace(u8).initAlloc(allocator, header);
-        defer workspace.deinit(allocator);
-        const selected = try allocator.alloc(u8, sizes.selected.reconstruction_samples);
-        defer allocator.free(selected);
-        var output: [4]u8 = undefined;
-        try std.testing.expectEqual(output.len, sizes.output_row_samples);
-        var decoder = try Decoder.init(.{
-            .raster = workspace.storage,
-            .reconstruction = selected,
-            .output_row = &output,
-        }, options);
-
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var decoder = try Decoder.init(null, .{});
         decoder.cancel();
         try std.testing.expect(decoder.step(.{}).event == .canceled);
         decoder.reset();
 
         // Leave out IEND. Never return the provisional pixels to the caller.
         const truncated = bytes[0 .. bytes.len - 12];
-        try std.testing.expectError(error.InvalidPng, readPair(&decoder, truncated));
+        try std.testing.expectError(
+            error.InvalidPng,
+            readPair(arena.allocator(), &decoder, truncated),
+        );
         const early_rows: u32 = if (method == .none) 2 else 0;
         try std.testing.expectEqual(early_rows, decoder.produced_rows);
         try std.testing.expect(decoder.step(.{}).event == .failed);
 
+        // The second attempt reuses the buffers from the first.
         decoder.reset();
         try std.testing.expectEqual(null, decoder.header());
         try std.testing.expectEqual(null, decoder.requirements());
-        const restored = try readPair(&decoder, bytes);
+        const restored = try readPair(arena.allocator(), &decoder, bytes);
         try std.testing.expectEqualSlices(u8, &pixels, &restored);
         try std.testing.expectEqual(bytes.len, decoder.input_bytes);
         try std.testing.expectEqual(2, decoder.header().?.height);
@@ -122,24 +130,28 @@ has already delivered both rows when the failure arrives. The Adam7 decoder
 has delivered none. `readPair` keeps its copy private until completion, so
 neither failure returns a partial picture.
 
-## Plan before the first call
+## Choose when to supply buffers
 
 Choose `u8` or `u16` per channel. Below, `Decoder` means
 `png.decode.StreamDecoder(Sample)` with that choice.
 
-If you do not know the geometry, collect the first 33 bytes. They contain
-the eight-byte signature and the complete IHDR chunk. Check the signature,
-chunk name, length and checksum with [`Chunk.Iterator`](png-chunks.md#read-a-record)
-by reading the first chunk and confirming its name is `"IHDR"`. Pass the
-13-byte payload to [`Header.fromIhdr`](png-inspection.md#check-the-file-structure).
-The example uses the known payload position in its own encoded fixture.
-**Feed the prefix again from byte zero** when starting the decoder.
+**If you learn the size from the stream**, start with `try Decoder.init(null, options)`.
+The decoder reads the signature and checks the first chunk (IHDR), including
+its checksum. It checks the dimensions, crop and resource limits before
+returning `.need_storage`. At that point `header().?` gives the picture
+dimensions and `requirements().?` gives the buffer sizes. You can release
+every byte already consumed, including the header.
 
-`try Decoder.plan(header, options)` reports `Decoder.Requirements` without
-allocating. `try Decoder.init(storage, options)` takes the buffers up front.
-It checks history and initial limits immediately. It checks row capacities
-after reading IHDR and indexed tables as their chunks arrive. The decoder
-does not pause to request a larger buffer.
+Supply the [buffers](#match-storage-to-the-plan) with `try decoder.setStorage(storage)`.
+Until you do, further steps with the same unused bytes repeat `.need_storage`
+and consume nothing. Resume with those bytes after the call succeeds.
+If the header ended exactly at the fragment boundary, offer the next fragment.
+
+**If you already know the header**, use `try Decoder.plan(header, options)`
+to get the same `Decoder.Requirements` without allocating. Pass the buffers
+to `try Decoder.init(storage, options)`. This checks the history immediately.
+Start at byte zero. The decoder checks row capacities against the incoming
+header and skips `.need_storage`. A short row buffer causes a failed step.
 
 ### Choose the selection and limits
 
@@ -198,6 +210,7 @@ a `Progress.Event` with one of these cases.
 | Event | Meaning |
 | --- | --- |
 | `.need_input` | Supply the next bytes or signal the end of input. |
+| `.need_storage` | Read `requirements().?`, call `setStorage` and offer the unused bytes again. |
 | `.row` | Use the attached `Decoder.Row` before the next mutating call. |
 | `.complete` | The file ended successfully and all selected rows were delivered. |
 | `.failed` | Handle the attached `Decoder.Error` and discard provisional results. |
@@ -220,21 +233,45 @@ was present. It does not verify the contents or apply a color transform.
 
 - `header()` gives `null` until the header is available, then a copy with the
   flags seen so far. Read it after `.complete` for the final flags.
-- `requirements()` gives `null` until the geometry and row buffers have passed
-  their checks, then a copy of the plan.
+- `requirements()` gives `null` until the plan is ready. It is available at
+  `.need_storage` even before you supply buffers.
 - `input_bytes` and `produced_rows` count accepted bytes and delivered rows
   since initialization or reset. `failure` records a persistent error.
 - `cancel()` stops processing. `reset()` restarts at the signature with the
   same options and storage. It clears progress without erasing the buffers.
-  Use a new decoder if the options or storage must change.
+  If you canceled before supplying buffers, the next picture will request
+  them. To size fresh buffers for a different picture, start again with
+  `Decoder.init(null, options)`.
 
 After completion, failure or cancellation, further steps return the same
 event and consume nothing until reset. Leave all decoder fields unchanged.
-Wingman manages the copied options, buffer views, cached requirements,
-chunk parser, checksum, decompression and end-of-input state.
+
+`setStorage` returns `Decoder.StorageError` directly. `StorageNotRequested`
+means the decoder was not waiting for buffers. For `HistoryTooSmall`,
+`RowsTooSmall`, `ConversionRowTooSmall`, `ReconstructionTooSmall` or
+`OutputRowTooSmall`, enlarge the indicated buffer and retry `setStorage`.
+A rejected call leaves the buffers untouched and keeps no new references.
+Both paths check indexed table sizes later, when the chunks arrive.
+A short table then causes a failed step and requires restarting the file.
 
 Planning and initialization return errors directly. `step` reports failures
 through `.failed`. Alongside the [shared errors](png-buffers.md#diagnose-a-buffer-failure),
 `Decoder.Error` includes `PaletteTooSmall`, `AlphaTooSmall` and `OutputRowTooSmall`.
 Check the corresponding storage field. An invalid final boundary, trailing
 bytes or a mismatched declared length gives `InvalidPng`.
+
+### Read a paused decoder in a debugger
+
+Use `step` events to drive the decoder. The fields below explain what it
+remembers between fragments. For example, `declared_bytes` can exceed
+`input_bytes` as soon as the decoder reads a chunk length. It has counted
+the cost of the whole chunk even if only the first few bytes have arrived.
+
+| Question | State the decoder keeps |
+| --- | --- |
+| Which buffers and limits apply? | `options` holds the chosen limits and crop. `region_plan` locates the selected pixels. `cached_requirements` backs `requirements()`. `storage` holds the borrowed buffers once supplied. |
+| Where did parsing stop? | `phase` identifies the next operation. `validator` checks chunk order and `kind` identifies the current chunk. `inline_filled` counts the bytes collected in `inline_data` for small fields that span fragments. |
+| How much of this chunk remains? | `payload_length` is the declared data size. `payload_remaining` counts unread data bytes. `crc` computes the checksum and `stored_crc` collects the checksum from the file for comparison. |
+| Is the picture complete? | `decoder` expands image data. `raster_done` records the end of compressed data and `raster_closed` marks the end of the image data chunks. Later checks can still fail. Wait for `.complete`. |
+| How much work is reserved? | `declared_bytes` includes the signature and announced chunks. `fixed_raster_work` covers the work known from the layout. Use `workUnits()` for the total including decompression so far. |
+| Did the last fragment end? | `final_input_remaining` is null until you signal the final fragment, then counts its unread bytes. `eof` becomes true once all of them have been consumed. |

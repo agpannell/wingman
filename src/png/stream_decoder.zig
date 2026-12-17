@@ -52,7 +52,7 @@ fn StreamStorage(comptime Sample: type) type {
 pub const StreamError = raster.Error || error{ PaletteTooSmall, AlphaTooSmall, OutputRowTooSmall };
 
 /// Input suspension, one complete selected row or persistent terminal result.
-const InternalStatus = enum { need_input, row, done, failed, canceled };
+const InternalStatus = enum { need_input, need_storage, row, done, failed, canceled };
 
 /// Copied geometry/costs available after IHDR without reserving output or reading pixels.
 const StreamRequirements = struct {
@@ -124,6 +124,9 @@ fn DecodeProgress(comptime Sample: type) type {
             /// Supply more input; the previous fragment's unconsumed suffix remains with the
             /// caller.
             need_input,
+            /// The header passed validation. Use `requirements()` to size the buffers, then call
+            /// `setStorage` before resubmitting the unused input.
+            need_storage,
             /// A complete selected row borrowing the reserved output row until the next mutating
             /// call.
             row: StreamDecoder(Sample).Row,
@@ -144,10 +147,11 @@ fn DecodeProgress(comptime Sample: type) type {
 /// Decodes the default PNG picture from fragments, one RGBA row at a time. Choose `u8` or `u16` per
 /// channel. Use [RowReader](#wingman.png.decode.RowReader) if the whole file is available.
 ///
-/// Use `plan(header, options)` to size buffers, then `init(storage, options)` to borrow them. Keep
-/// all working buffers stable and separate from each other and from every input fragment. Each
-/// `step` returns the number of bytes consumed and one event. Keep the unused suffix for the next
-/// call. Copy any row you need before the next call changes the output buffer.
+/// Start with `init(null, options)` to request buffers after reading the header. If the header is
+/// already known, use `plan(header, options)` and `init(storage, options)` instead. Keep all
+/// working buffers stable and separate from each other and from every input fragment. Each `step`
+/// returns the number of bytes consumed and one event. Keep the unused suffix for the next call.
+/// Copy any row you need before the next call changes the output buffer.
 ///
 /// Mark the last input with `.final = true`. After the decoder consumes it, keep stepping with
 /// empty input until `.complete` or a failure. Treat sequential rows as provisional until
@@ -163,6 +167,16 @@ pub fn StreamDecoder(comptime Sample: type) type {
         /// Errors returned by planning and initialization or carried by a failed step.
         pub const Error = StreamError;
 
+        const RowStorageError = error{
+            RowsTooSmall,
+            ConversionRowTooSmall,
+            ReconstructionTooSmall,
+            OutputRowTooSmall,
+        };
+
+        /// A misplaced `setStorage` call or a buffer too short for the checked geometry.
+        pub const StorageError = RowStorageError || error{ StorageNotRequested, HistoryTooSmall };
+
         /// Framing and selected-output policy; copied at initialization.
         pub const Options = StreamDecodeOptions;
         /// Supply `raster` from a full-width workspace and `output_row` with at least
@@ -176,11 +190,11 @@ pub fn StreamDecoder(comptime Sample: type) type {
         /// One borrowed fragment and its physical end-of-input marker.
         pub const Input = InputFragment;
         /// Advance by `consumed` bytes and keep the unused suffix. Switch on `event`. Supply more
-        /// bytes or signal the end on `.need_input`. Copy the borrowed `.row` before the next
-        /// mutating call, even when no input was consumed. Accept the picture on `.complete`. On
-        /// `.failed`, handle the attached error and discard provisional rows. The caller can stop
-        /// decoding with `cancel`, which gives `.canceled`. Terminal events repeat without
-        /// consuming input until `reset`.
+        /// bytes or signal the end on `.need_input`. On `.need_storage`, call `setStorage`. Copy
+        /// the borrowed `.row` before the next mutating call, even when no input was consumed.
+        /// Accept the picture on `.complete`. On `.failed`, handle the attached error and discard
+        /// provisional rows. The caller can stop decoding with `cancel`, which gives `.canceled`.
+        /// Terminal events repeat without consuming input until `reset`.
         pub const Progress = DecodeProgress(Sample);
 
         /// Computes buffer sizes for a checked header and selection without allocating. This does
@@ -224,7 +238,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
         /// Internal copied policy; do not modify while using the decoder.
         options: Options,
         /// Internal borrows of caller backing; do not replace while using the decoder.
-        storage: Storage,
+        storage: ?Storage,
         /// Internal chunk-order and structural admission state.
         validator: Chunk.Validator,
         /// Internal admitted geometry and selection.
@@ -260,6 +274,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
         /// Internal parser phase; change it only through decoder methods.
         phase: enum {
             signature,
+            need_storage,
             chunk_header,
             payload,
             crc,
@@ -272,35 +287,46 @@ pub fn StreamDecoder(comptime Sample: type) type {
         /// Persistent failure cause, or null until the decoder fails.
         failure: ?Error = null,
 
-        /// Borrows the buffers without allocating. Checks the history and initial byte and work
-        /// limits. Row capacities are checked after IHDR. Palette capacities are checked when the
-        /// corresponding chunks arrive.
-        pub fn init(storage: Storage, options: Options) Error!Self {
+        /// Pass null to pause at `.need_storage` after the header. With buffers supplied here,
+        /// initialization checks history immediately and `step` checks rows after the header. Both
+        /// paths check indexed table capacities when the corresponding chunks arrive.
+        pub fn init(storage: ?Storage, options: Options) Error!Self {
             const encoded_bytes = options.total_bytes orelse png_format.signature.len;
             if (encoded_bytes < png_format.signature.len) return error.InvalidPng;
             if (encoded_bytes > options.policy.maximum_encoded_bytes)
                 return error.EncodedBudgetExceeded;
             try png_format.admitWork(options.policy.limits, encoded_bytes);
-            if (storage.raster.history.len < raster.history_bytes) return error.HistoryTooSmall;
+            if (storage) |buffers| {
+                if (buffers.raster.history.len < raster.history_bytes) return error.HistoryTooSmall;
+            }
             return .{
                 .storage = storage,
                 .options = options,
-                .validator = Chunk.Validator.init(
-                    .{
-                        .maximum_source_extent = options.policy.maximum_source_extent,
-                        .maximum_records = options.policy.limits.maximum_records,
-                        .maximum_metadata_bytes = options.policy.limits.maximum_metadata_bytes,
-                    },
-                ),
+                .validator = Chunk.Validator.init(.{
+                    .maximum_source_extent = options.policy.maximum_source_extent,
+                    .maximum_records = options.policy.limits.maximum_records,
+                    .maximum_metadata_bytes = options.policy.limits.maximum_metadata_bytes,
+                }),
             };
+        }
+
+        /// Lends buffers to the decoder at `.need_storage`. A rejected call leaves the decoder and
+        /// buffers unchanged. Retry with larger buffers or cancel. On success, keep the buffers
+        /// alive across resets and resume with the unconsumed suffix.
+        pub fn setStorage(self: *Self, storage: Storage) StorageError!void {
+            if (self.phase != .need_storage) return error.StorageNotRequested;
+            if (storage.raster.history.len < raster.history_bytes) return error.HistoryTooSmall;
+            try checkRowStorage(storage, &self.cached_requirements.?);
+            self.storage = storage;
+            self.phase = .chunk_header;
         }
 
         /// Offers one fragment and returns at most one row. Advance by `consumed` even on a row
         /// event. The decoder keeps no pointer to the input. Resubmit any unused suffix.
         ///
         /// Set `final` on the last fragment, which may be empty. The decoder remembers its end
-        /// across row pauses. Once all bytes are consumed, pass empty input until completion or
-        /// failure. An error leaves the output row unchanged for this call.
+        /// across storage and row pauses. Once all bytes are consumed, pass empty input until
+        /// completion or failure. An error leaves the output row unchanged for this call.
         pub fn step(self: *Self, input: Input) Progress {
             if (self.phase == .done or self.phase == .failed or self.phase == .canceled)
                 return toProgress(
@@ -309,7 +335,10 @@ pub fn StreamDecoder(comptime Sample: type) type {
             if (self.final_input_remaining) |remaining| {
                 if (input.bytes.len > remaining or (input.final and input.bytes.len != remaining))
                     return toProgress(
-                        self.fail(0, error.InvalidPng),
+                        self.fail(
+                            0,
+                            error.InvalidPng,
+                        ),
                     );
             } else if (input.final) self.final_input_remaining = input.bytes.len;
 
@@ -318,6 +347,11 @@ pub fn StreamDecoder(comptime Sample: type) type {
                 self.final_input_remaining = remaining - result.consumed;
                 if (self.final_input_remaining.? == 0) {
                     self.eof = true;
+                    // No image data can follow a header that ends at EOF.
+                    if (result.status == .need_storage) return toProgress(self.fail(
+                        result.consumed,
+                        error.InvalidPng,
+                    ));
                     if (result.status == .need_input) {
                         const accepted = result.consumed;
                         result = self.process(&.{});
@@ -331,6 +365,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
         fn toProgress(result: InternalStep) Progress {
             return .{ .consumed = result.consumed, .event = switch (result.status) {
                 .need_input => .need_input,
+                .need_storage => .need_storage,
                 .row => .{ .row = result.image.? },
                 .done => .complete,
                 .failed => .{ .failed = result.failure.? },
@@ -355,6 +390,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
                     .failure = self.failure,
                 },
                 .canceled => return .{ .consumed = consumed, .status = .canceled },
+                .need_storage => return .{ .consumed = consumed, .status = .need_storage },
                 .signature => {
                     if (!(self.copyInline(
                         input,
@@ -483,7 +519,11 @@ pub fn StreamDecoder(comptime Sample: type) type {
                         err,
                     );
                     self.inline_filled = 0;
-                    self.phase = if (self.kind == .iend) .after_end else .chunk_header;
+                    self.phase = switch (self.kind) {
+                        .ihdr => if (self.storage == null) .need_storage else .chunk_header,
+                        .iend => .after_end,
+                        else => .chunk_header,
+                    };
                 },
                 .after_end => {
                     if (input.len != consumed) return self.fail(consumed, error.InvalidPng);
@@ -498,6 +538,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
                         .delivery;
                 },
                 .delivery => {
+                    const storage = self.storage.?;
                     const selected = self.region_plan.?;
                     if (self.produced_rows == selected.rectangle.height) {
                         self.phase = .done;
@@ -507,8 +548,8 @@ pub fn StreamDecoder(comptime Sample: type) type {
                     const count = selected.requirements.row_samples;
                     const offset = @as(usize, self.produced_rows) * count;
                     @memcpy(
-                        self.storage.output_row[0..count],
-                        self.storage.reconstruction[offset..][0..count],
+                        storage.output_row[0..count],
+                        storage.reconstruction[offset..][0..count],
                     );
                     self.produced_rows += 1;
                     return .{
@@ -526,8 +567,9 @@ pub fn StreamDecoder(comptime Sample: type) type {
             return self.validator.header;
         }
 
-        /// Returns a copy of the plan once the header and row storage checks succeed. Before that
-        /// it returns null. For unknown input length, `selected.encoded_bytes` stays zero.
+        /// Returns the plan at `.need_storage` or once the header and supplied rows pass their
+        /// checks. Returns null before then. For unknown input length, `selected.encoded_bytes`
+        /// stays zero.
         pub fn requirements(self: *const Self) ?Requirements {
             return self.cached_requirements;
         }
@@ -554,6 +596,16 @@ pub fn StreamDecoder(comptime Sample: type) type {
             self.* = init(storage, options) catch unreachable;
         }
 
+        fn checkRowStorage(storage: Storage, report: *const Requirements) RowStorageError!void {
+            if (storage.raster.packed_rows.len < report.selected.raster.packed_rows_bytes)
+                return error.RowsTooSmall;
+            if (storage.raster.conversion_row.len < report.selected.raster.conversion_row_samples)
+                return error.ConversionRowTooSmall;
+            if (storage.reconstruction.len < report.selected.reconstruction_samples)
+                return error.ReconstructionTooSmall;
+            if (storage.output_row.len < report.output_row_samples) return error.OutputRowTooSmall;
+        }
+
         fn prepareGeometry(self: *Self) Error!void {
             const source_header = self.validator.header.?;
             const report = try planHeader(Sample, source_header, self.options);
@@ -569,14 +621,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
                 },
                 .requirements = report.selected,
             };
-            if (self.storage.raster.packed_rows.len < report.selected.raster.packed_rows_bytes)
-                return error.RowsTooSmall;
-            if (self.storage.raster.conversion_row.len < report.selected.raster
-                .conversion_row_samples) return error.ConversionRowTooSmall;
-            if (self.storage.reconstruction.len < report.selected.reconstruction_samples)
-                return error.ReconstructionTooSmall;
-            if (self.storage.output_row.len < report.output_row_samples)
-                return error.OutputRowTooSmall;
+            if (self.storage) |buffers| try checkRowStorage(buffers, &report);
             const fixed = report.selected.row_fixed_work_units - report.selected.encoded_bytes;
             const budget = try self.inflationBudget(self.declared_bytes, fixed);
             if (budget < report.selected.raster.filtered_bytes) return error.WorkBudgetExceeded;
@@ -588,12 +633,13 @@ pub fn StreamDecoder(comptime Sample: type) type {
         fn prepareBacking(self: *Self, length: usize) Error!void {
             switch (self.kind) {
                 .plte,
-                => if (self.validator.header.?.color_type == 3 and self.storage.palette.len <
+                => if (self.validator.header.?.color_type == 3 and self.storage.?.palette.len <
                     length / 3) return error.PaletteTooSmall,
                 .trns,
-                => if (self.validator.header.?.color_type == 3 and self.storage.alpha.len < length)
-                    return error.AlphaTooSmall,
+                => if (self.validator.header.?.color_type == 3 and self.storage.?.alpha.len <
+                    length) return error.AlphaTooSmall,
                 .idat => if (self.decoder == null) {
+                    const storage = self.storage.?;
                     const source_header = self.validator.header.?;
                     const indexed = source_header.color_type == 3;
                     const converter: RgbaConverter = .{
@@ -602,9 +648,9 @@ pub fn StreamDecoder(comptime Sample: type) type {
                         .color_type = source_header.color_type,
                         .channel_count = source_header.channel_count,
                         .bits_per_pixel = source_header.bits_per_pixel,
-                        .palette = if (indexed) self.storage.palette[0..self.validator
+                        .palette = if (indexed) storage.palette[0..self.validator
                             .palette_entries] else &.{},
-                        .palette_alpha = if (indexed) self.storage.alpha[0..self.validator
+                        .palette_alpha = if (indexed) storage.alpha[0..self.validator
                             .alpha_entries] else &.{},
                         .transparent_gray = self.validator.transparent_gray,
                         .transparent_rgb = self.validator.transparent_rgb,
@@ -614,7 +660,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
                     ).init(
                         source_header,
                         converter,
-                        self.storage.raster,
+                        storage.raster,
                         .{
                             .maximum_encoded_bytes = self.options.policy.maximum_encoded_bytes,
                             .maximum_inflate_work_units = try self.inflationBudget(
@@ -653,11 +699,11 @@ pub fn StreamDecoder(comptime Sample: type) type {
             switch (self.kind) {
                 .ihdr => @memcpy(self.inline_data[offset..][0..fragment.len], fragment),
                 .plte => if (self.validator.header.?.color_type == 3) {
-                    const palette_bytes = std.mem.sliceAsBytes(self.storage.palette);
+                    const palette_bytes = std.mem.sliceAsBytes(self.storage.?.palette);
                     @memcpy(palette_bytes[offset..][0..fragment.len], fragment);
                 },
                 .trns => {
-                    const destination = if (self.validator.header.?.color_type == 3) self.storage
+                    const destination = if (self.validator.header.?.color_type == 3) self.storage.?
                         .alpha else self.inline_data[0..6];
                     @memcpy(destination[offset..][0..fragment.len], fragment);
                 },
@@ -669,18 +715,19 @@ pub fn StreamDecoder(comptime Sample: type) type {
             return switch (self.kind) {
                 .ihdr => self.inline_data[0..13],
                 .trns,
-                => if (self.validator.header.?.color_type == 3) self.storage.alpha[0..self
+                => if (self.validator.header.?.color_type == 3) self.storage.?.alpha[0..self
                     .payload_length] else self.inline_data[0..self.payload_length],
                 else => &.{},
             };
         }
 
         fn acceptRow(self: *Self, source_row: raster.Decoder(Sample).Row) ?Row {
+            const storage = self.storage.?;
             const selected = self.region_plan.?;
             if (selected.header.interlace_method != 0) {
                 selected.scatter(
                     source_row,
-                    self.storage.reconstruction[0..selected.requirements.samples],
+                    storage.reconstruction[0..selected.requirements.samples],
                 );
                 return null;
             }
@@ -689,7 +736,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
                 return null;
             const begin = @as(usize, rectangle.x) * 4;
             @memcpy(
-                self.storage.output_row[0..selected.requirements.row_samples],
+                storage.output_row[0..selected.requirements.row_samples],
                 source_row.texels[begin..][0..selected.requirements.row_samples],
             );
             self.produced_rows += 1;
@@ -705,7 +752,7 @@ pub fn StreamDecoder(comptime Sample: type) type {
                     .width = selected.rectangle.width,
                     .height = 1,
                     .source_header = self.validator.header.?,
-                    .texels = self.storage.output_row[0..selected.requirements.row_samples],
+                    .texels = self.storage.?.output_row[0..selected.requirements.row_samples],
                 },
                 .metadata_presence_complete = metadata_presence_complete,
             };
@@ -898,17 +945,20 @@ test "PNG suspended input retires fragments and delivers complete byte word crop
                     const copied_requirements = decoder.requirements().?;
                     try std.testing.expectEqual(16, copied_requirements.selected.samples);
                     try std.testing.expect(decoder.header().?.metadata_presence.text);
-                    for (band[8..]) |value| try std.testing.expectEqual(guard, value);
-                    for (conversion[12..]) |value| try std.testing.expectEqual(guard, value);
-                    for (packed_rows[8..]) |value| try std.testing.expectEqual(0xa5, value);
-                    for (
-                        reconstruction[if (picture.interlaced) @as(usize, 16) else 0..],
-                    ) |value| try std.testing.expectEqual(guard, value);
-                    for (
-                        history[raster.history_bytes..],
-                    ) |value| try std.testing.expectEqual(0xa5, value);
-                    for (palette) |rgb| try std.testing.expectEqual([3]u8{ 0xa5, 0xa5, 0xa5 }, rgb);
-                    for (alpha) |value| try std.testing.expectEqual(0xa5, value);
+                    for (band[8..]) |value|
+                        try std.testing.expectEqual(guard, value);
+                    for (conversion[12..]) |value|
+                        try std.testing.expectEqual(guard, value);
+                    for (packed_rows[8..]) |value|
+                        try std.testing.expectEqual(0xa5, value);
+                    for (reconstruction[if (picture.interlaced) @as(usize, 16) else 0..]) |value|
+                        try std.testing.expectEqual(guard, value);
+                    for (history[raster.history_bytes..]) |value|
+                        try std.testing.expectEqual(0xa5, value);
+                    for (palette) |rgb|
+                        try std.testing.expectEqual([3]u8{ 0xa5, 0xa5, 0xa5 }, rgb);
+                    for (alpha) |value|
+                        try std.testing.expectEqual(0xa5, value);
                     decoder.cancel();
                     try std.testing.expect(
                         decoder.step(.{ .bytes = picture.source }).event == .canceled,
@@ -991,7 +1041,8 @@ test "PNG suspended indexed tables use actual backing and preserve current bands
         try std.testing.expectEqual(1, rows_seen);
         try std.testing.expectEqual([3]u8{ 0xa5, 0xa5, 0xa5 }, palette[2]);
         try std.testing.expectEqual(0xa5, alpha[1]);
-        for (band[4..]) |value| try std.testing.expectEqual(guard, value);
+        for (band[4..]) |value|
+            try std.testing.expectEqual(guard, value);
         const variants = [_]struct {
             value: StreamStorage(Sample),
             expected: StreamError,
@@ -1041,7 +1092,8 @@ test "PNG suspended indexed tables use actual backing and preserve current bands
             );
             try std.testing.expect(short.step(.{ .final = true }).event == .failed);
             try std.testing.expectEqual(0, short.step(.{ .bytes = fixtures.palette_png }).consumed);
-            for (band) |value| try std.testing.expectEqual(guard, value);
+            for (band) |value|
+                try std.testing.expectEqual(guard, value);
         }
         @memset(&band, guard);
         var invalid = try StreamDecoder(
@@ -1068,7 +1120,8 @@ test "PNG suspended indexed tables use actual backing and preserve current bands
         }
         try std.testing.expect(failed);
         try std.testing.expectEqual(1, invalid.produced_rows);
-        for (band) |value| try std.testing.expectEqual(guard, value);
+        for (band) |value|
+            try std.testing.expectEqual(guard, value);
     }
 }
 
@@ -1278,14 +1331,97 @@ test "PNG palette recovery survives retired fragments and native byte word strea
                     }
                 }
                 try std.testing.expectEqual(3, rows);
-                for (band[68..]) |value| try std.testing.expectEqual(guard, value);
-                for (reconstruction[204..]) |value| try std.testing.expectEqual(guard, value);
+                for (band[68..]) |value|
+                    try std.testing.expectEqual(guard, value);
+                for (reconstruction[204..]) |value|
+                    try std.testing.expectEqual(guard, value);
                 try std.testing.expectEqual([3]u8{ 0xa5, 0xa5, 0xa5 }, palette[1]);
                 try std.testing.expectEqual(0xa5, alpha[1]);
                 owner.reset();
             }
         }
     }
+}
+
+test "a storage request preserves the final suffix at every header split" {
+    const allocator = std.testing.allocator;
+    const pixels = [_]u8{ 13, 42, 71, 255 };
+    const bytes = try png.encode.alloc(allocator, try png.ImageInput.rgba8(&pixels, 1, 1), .{});
+    defer allocator.free(bytes);
+    const Decoder = StreamDecoder(u8);
+    const header = (try png.Source.open(bytes, .{})).header();
+    var workspace = try png.decode.Workspace(u8).initAlloc(allocator, header);
+    defer workspace.deinit(allocator);
+    var output: [4]u8 = undefined;
+    const storage: Decoder.Storage = .{ .raster = workspace.storage, .output_row = &output };
+    const prefix = 33; // Signature and IHDR, including its CRC.
+    for (0..prefix + 1) |split| {
+        var decoder = try Decoder.init(null, .{});
+        const first = decoder.step(.{ .bytes = bytes[0..split] });
+        try std.testing.expectEqual(split, first.consumed);
+        try std.testing.expect(
+            if (split == prefix) first.event == .need_storage else first.event == .need_input,
+        );
+        const request = decoder.step(.{ .bytes = bytes[split..], .final = true });
+        try std.testing.expectEqual(prefix - split, request.consumed);
+        try std.testing.expect(request.event == .need_storage);
+        try std.testing.expectEqualDeep(try Decoder.plan(header, .{}), decoder.requirements().?);
+        const paused = decoder.step(.{ .bytes = bytes[prefix..] });
+        try std.testing.expectEqual(0, paused.consumed);
+        try std.testing.expect(paused.event == .need_storage);
+        try decoder.setStorage(storage);
+        const row = decoder.step(.{ .bytes = bytes[prefix..] });
+        try std.testing.expectEqualSlices(u8, &pixels, row.event.row.image.texels);
+        const end = decoder.step(.{ .bytes = bytes[prefix + row.consumed ..] });
+        try std.testing.expect(end.event == .complete);
+        try std.testing.expectEqual(bytes.len, decoder.input_bytes);
+    }
+
+    var decoder = try Decoder.init(null, .{});
+    try std.testing.expectError(error.StorageNotRequested, decoder.setStorage(storage));
+    try std.testing.expect(decoder.step(.{ .bytes = bytes }).event == .need_storage);
+    decoder.cancel();
+    try std.testing.expectError(error.StorageNotRequested, decoder.setStorage(storage));
+    decoder.reset();
+    try std.testing.expect(decoder.step(.{ .bytes = bytes }).event == .need_storage);
+    var short = storage;
+    short.raster.history = &.{};
+    try std.testing.expectError(error.HistoryTooSmall, decoder.setStorage(short));
+    short = storage;
+    short.raster.packed_rows = &.{};
+    try std.testing.expectError(error.RowsTooSmall, decoder.setStorage(short));
+    short = storage;
+    short.raster.conversion_row = &.{};
+    try std.testing.expectError(error.ConversionRowTooSmall, decoder.setStorage(short));
+    short = storage;
+    short.output_row = output[0..3];
+    try std.testing.expectError(error.OutputRowTooSmall, decoder.setStorage(short));
+    try decoder.setStorage(storage);
+    try std.testing.expectError(error.StorageNotRequested, decoder.setStorage(storage));
+    try std.testing.expectEqual(prefix, decoder.input_bytes);
+    try std.testing.expectEqual(error.InvalidPng, decoder.step(.{ .final = true }).event.failed);
+
+    // Reset retains the accepted buffers. A late checksum failure still reports progress.
+    decoder.reset();
+    bytes[bytes.len - 1] ^= 1;
+    const row = decoder.step(.{ .bytes = bytes, .final = true });
+    try std.testing.expect(row.event == .row);
+    const failed = decoder.step(.{ .bytes = bytes[row.consumed..] });
+    try std.testing.expectEqual(error.InvalidPng, failed.event.failed);
+    try std.testing.expectEqual(bytes.len - row.consumed, failed.consumed);
+
+    var truncated = try Decoder.init(null, .{});
+    const header_only = truncated.step(.{ .bytes = bytes[0..prefix], .final = true });
+    try std.testing.expectEqual(error.InvalidPng, header_only.event.failed);
+    try std.testing.expectEqual(prefix, header_only.consumed);
+    var limited = try Decoder.init(null, .{ .maximum_selected_extent = 0 });
+    try std.testing.expectEqual(error.InvalidPng, limited.step(.{ .bytes = bytes }).event.failed);
+    bytes[prefix - 1] ^= 1;
+    var corrupt = try Decoder.init(null, .{});
+    const rejected = corrupt.step(.{ .bytes = bytes });
+    try std.testing.expectEqual(error.InvalidPng, rejected.event.failed);
+    try std.testing.expectEqual(prefix, rejected.consumed);
+    try std.testing.expectEqual(null, corrupt.requirements());
 }
 
 test StreamDecoder {
@@ -1309,22 +1445,26 @@ test StreamDecoder {
             );
             defer allocator.free(reconstruction);
             var band: [5]Sample = @splat(0xa5);
-            var decoder = try png.decode.StreamDecoder(
-                Sample,
-            ).init(
-                .{
-                    .raster = workspace.storage,
-                    .output_row = &band,
-                    .reconstruction = reconstruction,
-                },
-                .{},
-            );
-            var consumed: usize = 0;
+            const Decoder = png.decode.StreamDecoder(Sample);
+            var decoder = try Decoder.init(null, .{ .total_bytes = encoded.len });
+            const request = decoder.step(.{ .bytes = encoded, .final = true });
+            try std.testing.expect(request.event == .need_storage);
+            var consumed = request.consumed;
+            @memset(encoded[0..consumed], 0xe5);
+            if (interlace == .adam7) {
+                try std.testing.expectError(
+                    error.ReconstructionTooSmall,
+                    decoder.setStorage(.{ .raster = workspace.storage, .output_row = &band }),
+                );
+            }
+            try decoder.setStorage(.{
+                .raster = workspace.storage,
+                .output_row = &band,
+                .reconstruction = reconstruction,
+            });
             var produced: usize = 0;
-            var final = true;
             while (true) {
-                const progress = decoder.step(.{ .bytes = encoded[consumed..], .final = final });
-                final = false;
+                const progress = decoder.step(.{ .bytes = encoded[consumed..] });
                 @memset(encoded[consumed..][0..progress.consumed], 0xe5);
                 consumed += progress.consumed;
                 switch (progress.event) {

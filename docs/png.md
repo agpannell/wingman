@@ -153,7 +153,10 @@ until `null` to check the rest of the picture.
 ### Decode fragments
 
 When bytes arrive in pieces, [feed the stream decoder](png-stream.md).
-`decode.StreamDecoder(Sample).step` tells you how many bytes it accepted and
+Use `decode.StreamDecoder(Sample).init(null, options)` to learn the buffer
+sizes from the header. At `.need_storage`, read `requirements()` and supply
+the buffers with `setStorage`. If you already have buffers, pass them to
+`init` instead. Each call to `step` tells you how many bytes it accepted and
 whether a row is ready. Save any unused bytes for the next call. Signal the
 end of input and wait for `.complete` before accepting the picture.
 
