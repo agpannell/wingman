@@ -1,6 +1,9 @@
-//! A borrowed embedded thumbnail selected from JFIF, JFXX or Exif IFD1. Packed and indexed RGB stay
-//! in their stored form. Exif owns its TIFF strip interpretation. An encoded thumbnail is a checked
-//! JPEG picture that can be passed to the ordinary decoder.
+//! A small preview embedded in a JPEG. Start with
+//! [Source.thumbnails](#wingman.jpeg.Source.thumbnails). Check `size()` before choosing a preview.
+//! For uncompressed storage, `rgbAt(x, y)` reads one pixel. Use
+//! [thumbnailAlloc](#wingman.jpeg.decode.thumbnailAlloc) or
+//! [thumbnailInto](#wingman.jpeg.decode.thumbnailInto) for RGBA pixels from any storage type. Keep
+//! the original JPEG alive and unchanged until you finish using the preview.
 
 const std = @import("std");
 const application_headers = @import("application_headers.zig");
@@ -9,14 +12,14 @@ const MarkerReader = @import("MarkerReader.zig");
 const Source = @import("Source.zig");
 const Thumbnail = @This();
 
-/// Application convention that supplied this view.
+/// The record that supplied this preview. Several previews can have the same origin.
 origin: Origin,
-/// Selected checked storage on its own top-left grid.
+/// Pixel data or an embedded JPEG. Coordinates start at the top left of the preview.
 storage: Storage,
 /// Immutable parent JPEG backing. Keep it live through every use of the view.
 parent_bytes: []const u8,
 
-/// Thumbnail declaration's application convention.
+/// Where the preview was found. Use `storage` to decide how to read the pixels.
 pub const Origin = enum {
     /// Inline thumbnail in the JFIF APP0 header.
     jfif,
@@ -26,15 +29,16 @@ pub const Origin = enum {
     exif,
 };
 
-/// Checked RGB, palette, embedded JPEG or TIFF strip storage.
+/// How the preview is stored. All four variants borrow bytes from the parent JPEG.
 pub const Storage = union(enum) {
     /// Three packed eight-bit RGB channels per pixel.
     rgb: Rgb,
     /// Eight-bit indices into a 256-entry RGB palette.
     indexed: Indexed,
-    /// Exact embedded JPEG with independent geometry and metadata.
+    /// A JPEG with its own dimensions and metadata. Opening checked its structure. Decoding still
+    /// needs to check the compressed pixels.
     jpeg: Source,
-    /// Uncompressed RGB or YCbCr strips admitted by the Exif facade.
+    /// Uncompressed strips of RGB or YCbCr pixels interpreted by the Exif reader.
     tiff: exif.ThumbnailRaster,
 };
 
@@ -68,7 +72,8 @@ pub const Size = struct {
     height: u32,
 };
 
-/// Returns the admitted dimensions of this selected thumbnail.
+/// Returns the stored dimensions without decoding any pixels. Use these dimensions when choosing a
+/// crop, even if the parent picture has a different orientation.
 pub fn size(self: Thumbnail) Size {
     return switch (self.storage) {
         .jpeg => |source| .{ .width = source.header.width, .height = source.header.height },
@@ -76,7 +81,8 @@ pub fn size(self: Thumbnail) Size {
     };
 }
 
-/// Reads an uncompressed thumbnail pixel. JPEG storage and out-of-grid coordinates return null.
+/// Reads one red, green and blue triple at zero-based coordinates. Returns null outside the preview
+/// or for `.jpeg` storage, where you need to decode the embedded picture first.
 pub fn rgbAt(self: Thumbnail, x: usize, y: usize) ?[3]u8 {
     const extent = self.size();
     if (x >= extent.width or y >= extent.height) return null;
@@ -88,7 +94,8 @@ pub fn rgbAt(self: Thumbnail, x: usize, y: usize) ?[3]u8 {
     };
 }
 
-/// Independent limits on embedded storage and Exif interpretation.
+/// Limits for the previews found by this iterator. The parent JPEG has already been checked against
+/// the limits passed to `Source.open`.
 pub const Options = struct {
     /// Bounds each embedded JPEG. Its dimension ceiling also applies to uncompressed thumbnails.
     image: Source.Limits = .{},
@@ -104,23 +111,24 @@ pub const Error = Source.OpenError || Source.Jfif.Error || exif.ThumbnailRaster.
     UnsupportedThumbnail,
 };
 
-/// Visits thumbnails in application record order without allocating.
+/// Finds previews in file order without allocating. Let `next` manage the cursor and flags.
 pub const Iterator = struct {
-    /// Admitted parent picture backing.
+    /// Source whose application records contain the previews.
     parent: Source,
-    /// Admission policy for the embedded data.
+    /// Limits and color defaults for this search.
     options: Options,
-    /// Next application record, including records between application spans.
+    /// Cursor through the parent picture's application records and any intervening data.
     records: MarkerReader,
     /// Whether the immediate JFIF 1.02 extension sequence is open.
     jfxx_allowed: bool = false,
     /// Whether a unique Exif declaration has been seen.
     saw_exif: bool = false,
-    /// Sticky error until a new iterator is opened.
+    /// First failure, returned again by every subsequent call to `next`.
     failure: ?Error = null,
 
-    /// Returns a checked thumbnail or null at the end. Results borrow the parent JPEG. A malformed
-    /// selected declaration ends iteration with a repeatable error.
+    /// Returns one borrowed preview or null at the end. An error ends this search. Start a new
+    /// iterator with `Source.thumbnails` to try different limits. Earlier results remain usable
+    /// while the parent JPEG stays alive and unchanged.
     pub fn next(self: *Iterator) Error!?Thumbnail {
         if (self.failure) |err| return err;
         return self.selectNext() catch |err| {

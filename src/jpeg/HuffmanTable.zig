@@ -15,11 +15,13 @@ symbols: [256]u8,
 zero_code: ShortCode,
 lookup: [1 << prefix_bits]Prefix,
 
-/// One JPEG Huffman definition in canonical wire order.
+/// A mapping from variable-length bit patterns to symbols. JPEG assigns the patterns in order from
+/// shortest to longest, so the counts and ordered symbols describe the entire mapping.
 pub const Definition = struct {
-    /// Number of codes at each length from one through sixteen bits.
+    /// Number of codes at each length. Index zero counts one-bit codes and index 15 counts
+    /// sixteen-bit codes.
     counts: [16]u8,
-    /// Symbols in length order. Only the prefix of length `sum(counts)` is used.
+    /// Symbols in code order. Add the counts to find how many entries are in use.
     symbols: [256]u8 = @splat(0),
 };
 

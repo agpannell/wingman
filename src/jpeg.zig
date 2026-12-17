@@ -1,7 +1,9 @@
-//! Inspect, decode and write JPEG-1 pictures. `Source.open` borrows one complete picture and
-//! reports its stored geometry, components and frame declarations. Frames describe the component
-//! layout, while scans carry coded data for selected components. Use `Source.openPrefix` when a
-//! containing format supplies bytes after the first picture's end marker.
+//! Read or write a JPEG picture. Start with [Source.open](#wingman.jpeg.Source.open) for one
+//! complete picture or [Source.openPrefix](#wingman.jpeg.Source.openPrefix) when more bytes follow.
+//! Read `source.header` for dimensions and precision. Use
+//! [rgbaAlloc](#wingman.jpeg.decode.rgbaAlloc) for display pixels or
+//! [nativeAlloc](#wingman.jpeg.decode.nativeAlloc) for the original sample layout. Keep the JPEG
+//! bytes alive and unchanged while using the source.
 //!
 //! Read display density from JFIF, color declarations from Adobe markers, and camera attributes
 //! such as orientation from Exif. Assemble ICC color profile fragments before calling

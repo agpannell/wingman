@@ -115,7 +115,7 @@ also had the same signature, looking up that name would still fail.
 
 ## Assemble a profile from JPEG
 
-A JPEG picture can split one profile across
+A [JPEG picture](jpeg-metadata.md#assemble-a-color-profile) can split one profile across
 numbered APP2 records. `try source.icc(maximum_profile_bytes)` returns `null`
 when absent. Otherwise it checks the numbering and total byte limit. This
 test writes a profile large enough to require two fragments, then joins

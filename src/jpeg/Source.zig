@@ -1,6 +1,11 @@
-//! A borrowed JPEG-1 picture through its end-of-image marker. Copied declarations describe the
-//! stored image before orientation or color conversion. Construct with `open` or `openPrefix` and
-//! keep the returned fields and backing unchanged through the last use of any derived view.
+//! A view of one JPEG picture. Use [open](#wingman.jpeg.Source.open) for a complete file or
+//! [openPrefix](#wingman.jpeg.Source.openPrefix) for a picture at the start of a larger buffer.
+//! Both check the structure without decoding pixels. Keep the view and the original bytes unchanged
+//! while using the source or any borrowed results.
+//!
+//! Copy [Header](#wingman.jpeg.Source.Header) to keep the stored dimensions after releasing the
+//! file. A component is one channel of the picture. A frame describes a set of components. One or
+//! more scans carry their compressed data. Several frames can build up a single still picture.
 
 const std = @import("std");
 const application_headers = @import("application_headers.zig");
@@ -11,26 +16,30 @@ const MarkerReader = @import("MarkerReader.zig");
 const Source = @This();
 const testing = std.testing;
 
-/// Complete admitted picture bytes, including any initial marker fill.
+/// Original bytes through the end-of-image marker, including any initial marker fill. After
+/// `openPrefix`, use `bytes.len` to find the first byte following this picture.
 bytes: []const u8,
 /// Copied geometry and coding declarations for the completed picture.
 header: Header,
 /// Borrowed layout component records. Use `component` for their decoded fields.
 component_records: []const u8,
-/// Borrowed range from the first application marker through the last, or an empty span.
+/// Bytes from the first application marker through the last, including any intervening data. Empty
+/// when none are present. Use the metadata methods to interpret individual records.
 application_span: []const u8,
-/// The first application marker immediately follows SOI, as required for JFIF selection.
+/// True when the first application marker immediately follows the start of the picture. The JFIF
+/// reader checks this placement.
 first_application_follows_soi: bool,
-/// Markers visited during structural admission, including SOI, EOI and restarts.
+/// Number of markers, including the start, end and any restarts within scans.
 marker_count: usize = 0,
-/// Combined APP and COM payload bytes visited during structural admission.
+/// Total payload bytes in application (APP) and comment (COM) records, even those you skip.
 metadata_bytes: usize = 0,
 
-/// Independent admission ceilings. A ceiling of zero allows none of the corresponding resource.
+/// Limits for inspecting a picture. Each limit is independent. Zero allows none of that resource.
+/// Decoding has separate storage and work limits.
 pub const Limits = struct {
     /// Maximum bytes from the initial marker fill or SOI through EOI, inclusive.
     maximum_encoded_bytes: usize = 160 * 1024 * 1024,
-    /// Maximum declared width or height, including DHP and DNL declarations.
+    /// Largest width or height, including the hierarchy layout and any later height declaration.
     maximum_dimension: u16 = 4096,
     /// Maximum markers, including SOI, EOI and in-scan restart markers.
     maximum_markers: usize = 1024 * 1024,
@@ -41,16 +50,21 @@ pub const Limits = struct {
 /// Malformed or truncated framing, an unsupported marker, trailing bytes after exact inspection, or
 /// an exceeded inspection ceiling.
 pub const OpenError = MarkerReader.Error || error{
+    /// The input to `open` or the picture sought by `openPrefix` exceeds the byte limit.
     EncodedBudgetExceeded,
+    /// A declared width or height exceeds `maximum_dimension`.
     DimensionBudgetExceeded,
+    /// The combined application and comment payloads exceed `maximum_metadata_bytes`.
     MetadataLimitExceeded,
+    /// More bytes follow the picture. Use `openPrefix` if you expect a suffix.
     TrailingData,
 };
 
 pub const Process = FrameDeclaration.Process;
 pub const Component = FrameDeclaration.Component;
 
-/// Picture-wide declarations that can outlive the input bytes.
+/// Stored layout of the complete picture, before any display rotation or color conversion. All
+/// fields are copies. In a hierarchy, individual frames can have smaller dimensions.
 pub const Header = struct {
     /// Stored image width, in samples of the widest component.
     width: u16,
@@ -62,18 +76,21 @@ pub const Header = struct {
     first_process: Process,
     /// Number of declared components in the completed picture.
     component_count: u8,
-    /// Number of frames in the picture.
+    /// Number of frames used to build this picture. A progressive picture can have many scans in
+    /// just one frame.
     frame_count: usize,
     /// Total number of scans across the frames.
     scan_count: usize,
-    /// The picture has a Define Hierarchical Progression (DHP) layout.
+    /// True when a Define Hierarchical Progression (DHP) marker describes the final layout.
     hierarchical: bool,
 };
 
-/// Checks one JPEG-1 picture without allocating. Its end-of-image marker must end `bytes` exactly.
-/// Inspection checks frame and scan structure, component order, interleaving and deferred height.
-/// Pixel decoders verify tables, scan parameters and coded samples. The metadata selection methods
-/// check their corresponding payloads.
+/// Checks one complete JPEG without allocating. The whole slice must fit `maximum_encoded_bytes`.
+/// If bytes follow the end marker, use [openPrefix](#wingman.jpeg.Source.openPrefix) instead.
+///
+/// Inspection checks frame declarations, scan component order and any deferred height. Decoding
+/// checks the tables, scan parameters and compressed samples. Use the metadata methods to check
+/// individual application records.
 pub fn open(bytes: []const u8, limits: Limits) OpenError!Source {
     if (bytes.len > limits.maximum_encoded_bytes) return error.EncodedBudgetExceeded;
     const source = try inspect(bytes, limits);
@@ -81,8 +98,9 @@ pub fn open(bytes: []const u8, limits: Limits) OpenError!Source {
     return source;
 }
 
-/// Inspects the first picture starting at the beginning of `bytes`. `source.bytes.len` is the
-/// consumed prefix through the end-of-image marker. The limits apply to that prefix.
+/// Reads a JPEG starting at the first byte, without allocating or searching for a later start. The
+/// byte limit applies only through the end of this picture. On success, `bytes[source.bytes.len..]`
+/// is the untouched suffix. The caller decides what follows.
 pub fn openPrefix(bytes: []const u8, limits: Limits) OpenError!Source {
     const available = @min(bytes.len, limits.maximum_encoded_bytes);
     return inspect(bytes[0..available], limits) catch |err| {
@@ -227,16 +245,19 @@ fn inspect(bytes: []const u8, limits: Limits) OpenError!Source {
     return error.TruncatedJpeg;
 }
 
-/// Copies one component from the picture layout, or returns null when `index` is out of range.
+/// Copies a component from the completed layout. Pass a zero-based position, independent of the
+/// component identifier stored in the file. Returns null outside `header.component_count`.
 pub fn component(self: Source, index: usize) ?Component {
     return FrameDeclaration.componentAt(self.component_records, index);
 }
 
-/// One frame's wire declaration, with borrowed component records. Header values are copied.
+/// The layout at the start of one frame. The component records borrow the original file. Use
+/// [Header](#wingman.jpeg.Source.Header) for the final dimensions.
 pub const Frame = struct {
     /// Declared frame width, which can be smaller than the completed hierarchical width.
     width: u16,
-    /// Height declared in the frame header. Zero defers the value to DNL after the first scan.
+    /// Original frame height. A Define Number of Lines (DNL) marker after the first scan can supply
+    /// a deferred height (zero) or revise a previously declared height.
     declared_height: u16,
     /// Native sample precision, in bits.
     precision: u8,
@@ -246,7 +267,8 @@ pub const Frame = struct {
     component_count: u8,
     /// Borrowed component records in wire order. Use `component` for their decoded fields.
     component_records: []const u8,
-    /// Expansion of the reference components before this differential frame, if declared.
+    /// How to enlarge earlier components before applying this frame's corrections. Null means no
+    /// expansion marker. An explicit marker can leave both axes unchanged.
     expansion: ?Expansion,
 
     /// Axes on which the EXP marker asks the decoder to double reference component resolution.
@@ -263,7 +285,7 @@ pub const Frame = struct {
     }
 };
 
-/// Iterates admitted wire frame declarations in order without allocating.
+/// Walks frame headers in file order without allocating. Let `next` manage both fields.
 pub const FrameIterator = struct {
     /// Unvisited bytes of the picture. Keep unchanged except through `next`.
     remaining_bytes: []const u8,
@@ -300,15 +322,17 @@ pub const FrameIterator = struct {
     }
 };
 
-/// Returns a new iterator over the frame declarations. Its frames borrow `self.bytes`.
+/// Starts a fresh traversal of the frame declarations. Each frame borrows the original JPEG
+/// independently of the iterator. Advancing leaves earlier frames usable.
 pub fn frames(self: Source) FrameIterator {
     return .{ .remaining_bytes = self.bytes, .remaining_frames = self.header.frame_count };
 }
 
 pub const Jfif = application_headers.Jfif;
 
-/// Selects a unique `JFIF` APP0 immediately after SOI and checks its density and inline thumbnail.
-/// Returns null when the JFIF signature is absent. Other APP0 identifiers stay opaque.
+/// Reads the pixel density and optional RGB preview. A JFIF record must appear exactly once,
+/// immediately after the start-of-image marker, if present. Returns null when no APP0 record
+/// carries the JFIF signature. The preview borrows the JPEG bytes.
 pub fn jfif(self: Source) Jfif.Error!?Jfif {
     var reader: MarkerReader = .{ .bytes = self.application_span };
     var found: ?Jfif = null;
@@ -322,8 +346,9 @@ pub fn jfif(self: Source) Jfif.Error!?Jfif {
 
 pub const Adobe = application_headers.Adobe;
 
-/// Selects the fixed fields of an Adobe APP14 segment, or returns null if absent. Repeated
-/// declarations must agree on all fixed fields. Additional bytes after those fields stay opaque.
+/// Copies the Adobe color declaration from APP14, or returns null when absent. Interpret
+/// `transform` together with `header.component_count`. Repeated records must agree on the version,
+/// both flags and the transform. Extra bytes are ignored.
 pub fn adobe(self: Source) Adobe.Error!?Adobe {
     var reader: MarkerReader = .{ .bytes = self.application_span };
     var found: ?Adobe = null;
@@ -335,14 +360,17 @@ pub fn adobe(self: Source) Adobe.Error!?Adobe {
 
 pub const Thumbnail = @import("Thumbnail.zig");
 
-/// Visits JPEG, JFIF RGB/palette and supported Exif strip thumbnails in application order.
+/// Starts a fresh search for previews in file order. Call `try iterator.next()` until it returns
+/// null. Each [Thumbnail](#wingman.jpeg.Source.Thumbnail) borrows the original JPEG and remains
+/// usable after the iterator advances. Use [MultiPicture](#wingman.jpeg.MultiPicture) for an index
+/// of complete pictures.
 pub fn thumbnails(self: Source, options: Thumbnail.Options) Thumbnail.Iterator {
     return .{ .parent = self, .options = options, .records = .{ .bytes = self.application_span } };
 }
 
-/// Selects Exif TIFF bytes from a unique APP1 with the Exif signature. Returns null if absent.
-/// Malformed or repeated Exif returns an error. The metadata view borrows the picture, and reading
-/// its orientation leaves the stored picture unchanged.
+/// Opens the TIFF data from one Exif APP1 record. Returns null when absent and `InvalidExif` for
+/// duplicate records. The result borrows the JPEG bytes. Call `metadata.orientation()` to read the
+/// display instruction. Your application decides whether to rotate the pixels.
 pub fn exif(self: Source, limits: ExifMetadata.Limits) ExifMetadata.Error!?ExifMetadata {
     var reader: MarkerReader = .{ .bytes = self.application_span };
     var selected_tiff: ?[]const u8 = null;
@@ -355,9 +383,13 @@ pub fn exif(self: Source, limits: ExifMetadata.Limits) ExifMetadata.Error!?ExifM
     return if (selected_tiff) |bytes| try ExifMetadata.open(bytes, limits) else null;
 }
 
-/// Selects ICC.1 APP2 fragments. Missing ICC returns null. Fragments can occur in any wire order;
-/// their sequence numbers must be unique and complete, with a consistent total count.
-/// `maximum_profile_bytes` bounds their combined profile data before assembly or allocation.
+/// Locates the pieces of an embedded color profile without allocating. Returns null when no ICC
+/// fragments are present. The fragments can occur in any order, but each sequence number must
+/// appear once and all fragments must agree on the total count.
+///
+/// `maximum_profile_bytes` limits the combined profile data, excluding fragment headers. Use
+/// [assembleInto](#wingman.jpeg.Source.IccChunks.assembleInto) or
+/// [assembleAlloc](#wingman.jpeg.Source.IccChunks.assembleAlloc) to join the pieces.
 pub fn icc(self: Source, maximum_profile_bytes: usize) IccChunks.Error!?IccChunks {
     var reader: MarkerReader = .{ .bytes = self.application_span };
     var seen: std.bit_set.StaticBitSet(256) = .empty;
@@ -376,10 +408,11 @@ pub fn icc(self: Source, maximum_profile_bytes: usize) IccChunks.Error!?IccChunk
     return .{ .source = self, .chunk_count = chunk_count, .byte_count = byte_count };
 }
 
-/// Borrowed complete set of ICC fragments. Assemble their data in sequence order before passing it
-/// to `wingman.icc.Profile.open`. Keep the source live and unchanged through assembly.
+/// The numbered pieces of one ICC profile. Keep the original JPEG alive and unchanged through
+/// assembly. The assembled bytes are independent of the JPEG. Use
+/// [Profile.open](#wingman.icc.Profile.open) to inspect their contents.
 pub const IccChunks = struct {
-    /// Admitted picture containing the fragments.
+    /// Borrowed picture containing the original APP2 records.
     source: Source,
     /// Number of fragments, 1–255.
     chunk_count: u8,
@@ -403,8 +436,8 @@ pub const IccChunks = struct {
         return output;
     }
 
-    /// Allocates the assembled profile bytes. Free them with the supplied allocator. Assembly joins
-    /// the fragment data; `icc.Profile.open` checks the assembled profile's structure.
+    /// Joins the fragments in sequence order in a new allocation. Keep the bytes while using any
+    /// profile that borrows them, then free them with the supplied allocator.
     pub fn assembleAlloc(
         self: IccChunks,
         allocator: std.mem.Allocator,

@@ -1,5 +1,7 @@
-//! Lends rows from a verified JPEG picture. Opening reconstructs its native component planes.
-//! Iteration converts one row at a time and reuses the same RGBA storage.
+//! Lends rows from a verified JPEG picture. Initialization reconstructs its native component
+//! planes. Iteration converts one row at a time and reuses the same RGBA storage. Choose this
+//! reader to avoid allocating a complete RGBA image when you already have all the encoded bytes.
+//! For input arriving in pieces, use `StreamDecoder`.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
@@ -21,10 +23,11 @@ native: FrameDecoder.Storage,
 pub const Format = RgbaRowConverter.Format;
 pub const Row = RgbaRowConverter.Row;
 
-/// Validates and reconstructs the whole JPEG before returning a row reader. The source may be
-/// released on success. When supplied, reusable tables are updated before the reader is returned.
-/// Use the same allocator to release the reader after the last use of a borrowed row.
-pub fn open(
+/// Validates and reconstructs the whole JPEG. On success you can release the encoded bytes and use
+/// any updated coding tables. A crop narrows the output row but the reader still keeps the full
+/// native planes. The row must fit `maximum_row_bytes` and counts toward the scratch limit. Use the
+/// same allocator to release the reader after the last use of a borrowed row.
+pub fn initAlloc(
     allocator: std.mem.Allocator,
     source: Source,
     format: Format,
@@ -77,8 +80,8 @@ pub fn open(
     return .{ .native = native, .rows = rows };
 }
 
-/// Returns the next selected row or null after the last one. The row borrows the reader's pixel
-/// buffer until the next `next` or `deinit` call. Iteration allocates nothing.
+/// Returns rows from top to bottom, then null. Copy any pixels you need to keep before calling
+/// `next` or `deinit` again. Iteration allocates nothing.
 pub fn next(self: *RowReader) ?Row {
     return self.rows.next(self.native);
 }

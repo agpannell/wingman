@@ -17,24 +17,29 @@ compiled_dc: u4,
 compiled_ac: u4,
 quantizer_versions: [4]usize,
 
-/// Quantizers and Huffman definitions that abbreviated JPEG pictures can share. Read a tables-only
-/// stream with `open`, or start empty with `.{}`. This set owns its definitions. A successful
-/// decode updates them for later pictures.
+/// Definitions shared by a sequence of JPEG pictures. An abbreviated picture names a table by
+/// number but leaves its definition to an earlier picture or a separate tables-only stream.
+///
+/// Start with `.{}` to collect definitions from a complete picture or call `open` to read a
+/// tables-only stream. Pass a pointer to this set in the decode options. A successful decode
+/// replaces the slots the picture defines and preserves the others. Copy the set by value to let
+/// independent decoders start with the same definitions.
 pub const Tables = struct {
-    /// Quantizers at destinations 0–3. Null means that the destination has no definition.
+    /// Quantization steps for each of four numbered slots. A null slot has no definition.
     quantizers: [4]?Quantizer = @splat(null),
-    /// DC Huffman definitions at destinations 0–3.
+    /// Huffman codes for differences in block averages (DC) or predictive sample values.
     dc: [4]?Huffman = @splat(null),
-    /// AC Huffman definitions at destinations 0–3.
+    /// Huffman codes for variations within a block (AC).
     ac: [4]?Huffman = @splat(null),
 
     pub const Huffman = HuffmanTable.Definition;
 
-    /// One quantization matrix with the encoded DQT precision.
+    /// Step sizes for reconstructing the average and detail in an eight-by-eight block.
     pub const Quantizer = struct {
-        /// Nonzero quantization values in natural row-major frequency order.
+        /// Nonzero steps in row order, starting with the average at index zero. The decoder has
+        /// already undone the zigzag ordering used in the file.
         values: [64]u16,
-        /// True for a DQT using sixteen-bit entries. Eight-bit pictures require byte entries.
+        /// True for sixteen-bit entries. Eight-bit pictures require one-byte entries.
         wide: bool,
     };
 
@@ -49,9 +54,10 @@ pub const Tables = struct {
     /// Malformed or unsupported table specification, excess input, or a resource refusal.
     pub const OpenError = MarkerReader.Error || error{ EncodedBudgetExceeded, TrailingData };
 
-    /// Reads an exact SOI-through-EOI JPEG table specification without allocating. Later DQT/DHT
-    /// definitions replace their destination. APP and COM are opaque. Restart intervals and
-    /// arithmetic conditioning reset at each picture's SOI.
+    /// Copies definitions from one tables-only stream without allocating. The bytes can be released
+    /// on return. Include the start and end markers and no trailing bytes or picture data. The last
+    /// definition of each kind and slot wins. Comments and application data are ignored. Restart
+    /// intervals and arithmetic coding settings start fresh for each picture.
     pub fn open(bytes: []const u8, limits: Limits) OpenError!Tables {
         if (bytes.len > limits.maximum_encoded_bytes) return error.EncodedBudgetExceeded;
         var reader: MarkerReader = .{ .bytes = bytes, .remaining_markers = limits.maximum_markers };
@@ -118,6 +124,8 @@ pub fn loadQuantizers(self: *CodingTables, payload: []const u8) DefinitionError!
         const entry_bytes: usize = 1 + @as(usize, precision);
         if (remaining.len < 64 * entry_bytes) return error.InvalidJpeg;
         var values: dct.Quantization = undefined;
+        // The file groups low frequencies first. Callers and the inverse transform both index the
+        // matrix by row and column, so undo the zigzag order once as each table arrives.
         for (dct.zigzag, 0..) |position, index| {
             const value = if (entry_bytes == 1) remaining[index] else std.mem.readInt(
                 u16,

@@ -1,5 +1,5 @@
-//! Application marker signatures for JPEG metadata and the fields used to interpret component
-//! colors and display density.
+//! Application markers can serve several purposes. Check the signature inside the marker before
+//! interpreting its payload as JFIF, Adobe, Exif or ICC data.
 
 const std = @import("std");
 
@@ -14,9 +14,11 @@ pub fn exifTiff(payload: []const u8) ?[]const u8 {
     return payload[exif_signature.len..];
 }
 
-/// The JFIF display density and optional inline RGB thumbnail from APP0.
+/// Pixel density and an optional small preview from [Source.jfif](#wingman.jpeg.Source.jfif). For a
+/// physical unit, divide the picture width by `horizontal_density` to get its intended width in
+/// that unit. With `.aspect_ratio`, only the shape of a pixel is known.
 pub const Jfif = struct {
-    /// Major and minor version bytes. JFIF 1.00, 1.01 and 1.02 are admitted.
+    /// Major and minor version bytes. The reader accepts 1.00, 1.01 and 1.02.
     version: [2]u8,
     /// Interpretation of the two density values.
     density_unit: DensityUnit,
@@ -24,7 +26,8 @@ pub const Jfif = struct {
     horizontal_density: u16,
     /// Stored vertical pixel density. Always nonzero.
     vertical_density: u16,
-    /// Borrowed inline thumbnail. Either zero dimension declares no thumbnail.
+    /// Preview stored inside the JFIF record. Null when either dimension is zero. Its RGB bytes
+    /// borrow the original JPEG.
     thumbnail: ?Thumbnail,
 
     /// Physical units or an indication that only the density ratio has meaning.
@@ -76,7 +79,8 @@ pub const Jfif = struct {
     }
 };
 
-/// Copied Adobe APP14 declarations. Callers choose how to interpret stored components.
+/// Color information copied by [Source.adobe](#wingman.jpeg.Source.adobe). The same transform can
+/// have different meanings for three and four components.
 pub const Adobe = struct {
     /// Encoded Adobe marker version.
     version: u16,
@@ -84,7 +88,8 @@ pub const Adobe = struct {
     flags0: u16,
     /// Second flags word, preserved as encoded.
     flags1: u16,
-    /// Encoded color transform selector. Unrecognized values are preserved.
+    /// Zero indicates RGB for three components or inverted CMYK for four. One indicates YCbCr and
+    /// two indicates YCCK. The reader preserves other codes for the caller to interpret.
     transform: u8,
 
     /// Truncated Adobe fields or conflicting repeated declarations.

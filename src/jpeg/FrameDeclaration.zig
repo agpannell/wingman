@@ -13,7 +13,9 @@ component_records: []const u8,
 pub const Error = error{ InvalidJpeg, DimensionBudgetExceeded };
 pub const ComponentIds = std.bit_set.StaticBitSet(256);
 
-/// Coding process declared by a start-of-frame marker. Process values are their JPEG marker codes.
+/// How a frame stores its samples. Sequential and progressive processes describe blocks of
+/// frequencies. Lossless processes store differences from predicted samples. A differential frame
+/// corrects an earlier image in a hierarchy. The numbers are start-of-frame marker codes.
 pub const Process = enum(u8) {
     /// Baseline 8-bit sequential DCT with Huffman coding.
     baseline = 0xc0,
@@ -43,15 +45,18 @@ pub const Process = enum(u8) {
     arithmetic_differential_lossless = 0xcf,
 };
 
-/// Copied declaration for one native component of the image or a frame.
+/// One channel of a picture or frame. Compare its sampling factors with the largest factors on each
+/// axis to see how much detail it stores. For example, a horizontal factor of 1 beside a maximum of
+/// 2 gives half as many samples across, rounded up.
 pub const Component = struct {
-    /// Component identifier used by scan headers.
+    /// Identifier used by scan headers. Look up the component by position, then read this value.
     id: u8,
     /// Horizontal sampling factor, 1–4.
     horizontal_sampling: u8,
     /// Vertical sampling factor, 1–4.
     vertical_sampling: u8,
-    /// Quantization-table selector, 0–3. Zero where no quantizer is declared.
+    /// Index of the table that sets the rounding steps for frequency values, from 0 through 3.
+    /// Predictive coding uses no such table and stores zero here.
     quantization_table: u8,
 };
 

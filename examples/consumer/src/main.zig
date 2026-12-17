@@ -159,7 +159,7 @@ test "JPEG package selects metadata, a thumbnail and rows from an abbreviated pi
     try std.testing.expectEqual(2, crop.pixels.len);
     try std.testing.expectEqual([4]u16{ 0, 0, 0, 0 }, caller_pixels[2]);
 
-    var rows = try jpeg.decode.RowReader.open(allocator, source, .rgba16, options);
+    var rows = try jpeg.decode.RowReader.initAlloc(allocator, source, .rgba16, options);
     defer rows.deinit(allocator);
     const row = rows.next().?;
     try std.testing.expectEqual(1, row.x);
@@ -216,7 +216,7 @@ test "JPEG package retains sixteen-bit hierarchical predictive samples" {
     defer native.deinit(allocator);
     try std.testing.expectEqual(16, native.precision);
     try std.testing.expectEqualSlices(u16, &.{32768}, native.plane(0).?.samples);
-    var rows = try jpeg.decode.RowReader.open(allocator, source, .rgba16, .{});
+    var rows = try jpeg.decode.RowReader.initAlloc(allocator, source, .rgba16, .{});
     defer rows.deinit(allocator);
     try std.testing.expectEqual(
         [4]u16{ 32768, 32768, 32768, 65535 },
@@ -242,7 +242,7 @@ test "JPEG package prepares a predictive picture and writes caller storage" {
         .{ .arithmetic = .{ .dc = .{ .{ .upper = 3 }, .{}, .{}, .{} } } },
     };
     for (coding) |entropy| {
-        var prepared = try jpeg.encode.Prepared.init(
+        var prepared = try jpeg.encode.Prepared.initAlloc(
             allocator,
             input,
             .{

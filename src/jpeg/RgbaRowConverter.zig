@@ -21,7 +21,9 @@ pub const Format = enum {
     rgba16,
 };
 
-/// Borrowed top-left RGBA output. The row's producer controls the lifetime and validation point.
+/// One borrowed row of the selected rectangle. Coordinates start at zero in the full stored
+/// picture, before Exif orientation. For a crop starting at (2, 1), the first row has `x = 2` and
+/// `y = 1`. Copying the row structure alone still shares the reader's pixel buffer.
 pub const Row = struct {
     /// First column on the stored picture grid.
     x: u32,
@@ -30,7 +32,8 @@ pub const Row = struct {
     /// Tightly packed pixels in increasing column order.
     pixels: Pixels,
 
-    /// Normalized red, green, blue and alpha pixels.
+    /// Read the field matching the requested format. Red, green, blue and alpha each use the full
+    /// channel range. Alpha is always 255 for `rgba8` and 65535 for `rgba16`.
     pub const Pixels = union(Format) {
         /// Borrows eight-bit RGBA pixels.
         rgba8: []const [4]u8,

@@ -2,8 +2,9 @@
 //! sequential and progressive scans. Predictive coding records differences from neighboring samples
 //! and can recover the original codes exactly when its point transform is zero.
 //!
-//! Use `alloc` for owned bytes, `into` for caller storage, or `Prepared.init` to count once and
-//! emit repeatedly. Supply components with the desired sampling and color meaning before encoding.
+//! Use `alloc` for owned bytes, `into` for caller storage, or `Prepared.initAlloc` to count once
+//! and emit repeatedly. Supply components with the desired sampling and color meaning before
+//! encoding.
 
 const std = @import("std");
 const dct = @import("dct.zig");
@@ -20,7 +21,8 @@ pub const ArithmeticConditioning = @import("ArithmeticConditioning.zig");
 pub const HuffmanDefinition = HuffmanTable.Definition;
 pub const Quantization = dct.Quantization;
 
-/// Storage and work ceilings for preparing a picture and emitting one complete JPEG.
+/// Bounds for one picture. The output limit applies even when the caller provides a larger
+/// destination. Check the dimensions and total pixel count before raising either limit.
 pub const Limits = struct {
     /// Maximum stored width or height.
     maximum_dimension: u16 = 4096,
@@ -30,7 +32,8 @@ pub const Limits = struct {
     maximum_output_bytes: usize = 160 * 1024 * 1024,
     /// Maximum simultaneously live heap bytes for coefficients and progressive table preparation.
     maximum_scratch_bytes: usize = 192 * 1024 * 1024,
-    /// Maximum application and comment bytes, including marker framing.
+    /// Maximum application and comment bytes, including marker and length bytes. This also counts
+    /// an Adobe marker added by the writer for the selected color model.
     maximum_metadata_bytes: usize = 1024 * 1024,
     /// Maximum scans in a custom script or generated progression.
     maximum_scans: usize = 1024,
@@ -39,11 +42,14 @@ pub const Limits = struct {
     maximum_unit_visits: usize = 64 * 1024 * 1024,
 };
 
-/// Canonical Huffman definitions indexed by destination. Only destinations used by scans emit DHT.
+/// Codes for the symbols the encoder will write. Fill the slots selected by the components'
+/// `dc_table` and `ac_table` indices. Leave unused slots null. A picture can need symbols that were
+/// absent from another picture even if both have the same dimensions.
 pub const HuffmanTables = struct {
-    /// DC differences and predictive sample categories.
+    /// Categories describing the size of a difference between block averages or between a sample
+    /// and its prediction. Predictive coding uses only these slots.
     dc: [4]?HuffmanDefinition = @splat(null),
-    /// DCT AC run and magnitude symbols.
+    /// Symbols describing runs of zeros and the size of the next nonzero detail coefficient.
     ac: [4]?HuffmanDefinition = @splat(null),
 };
 
@@ -52,26 +58,33 @@ pub const Huffman = union(enum) {
     /// Build deterministic codes of at most sixteen bits from the emitted symbols. Progressive AC
     /// scans can share or replace tables according to estimated size, within the scratch limit.
     optimized,
-    /// Use the supplied canonical definitions. Keep them live through preparation.
+    /// Use the supplied definitions for all scans. Each selected table must cover every symbol its
+    /// scans need. Preparation copies the tables, so the originals can be released after
+    /// `Prepared.initAlloc` succeeds.
     custom: *const HuffmanTables,
 };
 
-/// Entropy coding applied to all scans of the picture.
+/// How to pack the coefficients or prediction differences into bits. This choice applies to every
+/// scan. It can change the file size without changing the recovered samples.
 pub const Entropy = union(enum) {
     /// Use canonical Huffman codes.
     huffman: Huffman,
-    /// Use adaptive arithmetic coding. Only changed conditioning destinations used by the picture
-    /// emit DAC records. Use `.{}` for the standard defaults.
+    /// Adapt probability estimates as the scan progresses. Use `.{}` for the JPEG defaults.
+    /// Baseline JPEG requires Huffman coding. Automatic DCT switches to extended sequential coding
+    /// when you choose arithmetic coding.
     arithmetic: ArithmeticConditioning,
 };
 
-/// DCT coding and scan order.
+/// Compresses eight-by-eight blocks. The discrete cosine transform (DCT) describes each block by
+/// its average (DC) and 63 amounts of detail (AC). Quantization rounds these coefficients. Scans
+/// determine how the file carries the rounded values.
 pub const Dct = struct {
     /// Frame coding process. Automatic uses baseline when precision, coding and selectors fit.
     process: Process = .automatic,
     /// Component grouping or progressive scan script.
     scans: Scans = .automatic,
-    /// One through four quantizers in destination order. Coefficients use natural 8×8 order.
+    /// One to four tables in slot order. Each component selects one with `quantization_table`.
+    /// Larger steps round away more detail. Eight-bit pictures require steps from 1 to 255.
     quantization_tables: []const Quantization = &default_quantizers,
     /// Rounding for AC coefficients. DC always rounds to nearest.
     ac_rounding: AcRounding = .nearest,
@@ -87,7 +100,8 @@ pub const Dct = struct {
 
     /// DCT frame organization. Extended sequential and progressive support either entropy coder.
     pub const Process = enum {
-        /// Baseline for eight-bit Huffman samples and slots zero and one. Extended otherwise.
+        /// Baseline for eight-bit Huffman coding with DC and AC slots 0 or 1. Otherwise use
+        /// extended sequential coding.
         automatic,
         /// SOF0, eight-bit sequential coding.
         baseline,
@@ -97,30 +111,36 @@ pub const Dct = struct {
         progressive,
     };
 
-    /// Generated grouping or a complete explicit scan script.
+    /// A scan carries some or all of the coefficients for selected components. Sequential scans
+    /// carry complete blocks. Progressive scans can separate averages from detail and send
+    /// additional bits of the same coefficients later.
     pub const Scans = union(enum) {
         /// Group sequential components or progressive DC together. With optimized progressive
         /// Huffman coding, split full-precision AC bands when they are likely to use fewer bits.
         automatic,
-        /// Group sequential components or progressive DC together. Progressive AC is separate.
+        /// Use one sequential scan, or one progressive DC scan followed by one AC scan per
+        /// component.
         interleaved,
         /// Give each component its own sequential or DC scan.
         separate,
-        /// Generate DC and AC first scans at bit one, then refine to bit zero.
+        /// Progressive only. Send DC and AC down to bit one, then send the remaining low bits.
         successive_approximation,
         /// Process these scans in order, using zero-based frame indices.
         custom: []const Scan,
     };
 
-    /// One sequential or progressive DCT scan. Bit positions follow JPEG successive approximation.
+    /// One pass in a custom script. In progressive pictures send each component's DC value before
+    /// its AC bands. Each AC scan covers one component. Finish every coefficient at bit zero,
+    /// including any bands split across several passes.
     pub const Scan = struct {
-        /// Nonempty, increasing indices of selected frame components.
+        /// Increasing zero-based indices into `ImageInput.components`. Select at least one.
         components: []const u2,
         /// First coefficient in JPEG zigzag order.
         spectral_start: u8 = 0,
         /// Last coefficient in JPEG zigzag order, inclusive.
         spectral_end: u8 = 63,
-        /// Prior bit position of a refinement. Zero starts a band.
+        /// Zero for a band's first scan. For a refinement, supply the previous lowest bit and set
+        /// `current_bit` one lower.
         previous_bit: u4 = 0,
         /// Lowest bit carried by this scan. Sequential scans use zero.
         current_bit: u4 = 0,
@@ -174,9 +194,11 @@ pub const Dct = struct {
     }
 };
 
-/// Predictor, point transform and scan grouping for 2–16-bit native samples.
+/// Encodes the difference between each sample and a prediction from its neighbors. The predictor
+/// can change the file size. Only the point transform discards sample bits.
 pub const Predictive = struct {
-    /// Neighbor predictor for generated scans, from 1 through 7.
+    /// Neighbor predictor for generated scans, from 1 through 7. The default uses the sample on the
+    /// left where available.
     predictor: u3 = 1,
     /// Low bits erased in generated scans. Zero preserves every sample.
     point_transform: u4 = 0,
@@ -189,13 +211,14 @@ pub const Predictive = struct {
         interleaved,
         /// Give each component its own scan.
         separate,
-        /// Partition the components into these scans.
+        /// Include each component exactly once. Each scan supplies its own predictor and point
+        /// transform, independent of the settings for generated scans.
         custom: []const Scan,
     };
 
     /// One predictive scan with an independent predictor and point transform.
     pub const Scan = struct {
-        /// Nonempty, increasing indices of selected frame components.
+        /// Increasing zero-based indices into `ImageInput.components`. Select at least one.
         components: []const u2,
         /// Neighbor predictor, from 1 through 7.
         predictor: u3 = 1,
@@ -206,18 +229,24 @@ pub const Predictive = struct {
     };
 };
 
-/// Application and comment records to write before the frame.
+/// Optional records written before the frame. Keep borrowed slices unchanged through encoding,
+/// including repeated writes from a prepared encoder. The input color model determines whether the
+/// writer adds an Adobe marker.
 pub const Metadata = struct {
-    /// Optional JFIF 1.02 declaration for standard eight-bit grayscale or YCbCr.
+    /// JFIF 1.02 for eight-bit grayscale or YCbCr. Component identifiers must start at one and
+    /// increase by one in frame order.
     jfif: ?Jfif = null,
-    /// TIFF payload for one Exif APP1, excluding the Exif signature. Empty omits the record.
+    /// TIFF bytes without the Exif signature. The writer adds the signature and copies the bytes
+    /// without parsing the directories. Empty omits the record.
     exif: []const u8 = &.{},
-    /// Complete opaque ICC profile, split as needed across APP2 records. Empty omits the profile.
+    /// Original ICC bytes. The writer splits them into numbered APP2 records without checking the
+    /// profile contents. Empty omits the profile.
     icc_profile: []const u8 = &.{},
-    /// Comment payloads in emission order. Each fits a single COM segment.
+    /// Raw comments in file order. Each has its own COM record and can hold up to 65533 bytes.
     comments: []const []const u8 = &.{},
 
-    /// JFIF density and optional inline RGB8 preview.
+    /// Pixel density and an optional preview. The default ratio of one to one describes square
+    /// pixels without specifying a print size.
     pub const Jfif = struct {
         /// Interpretation of both density fields.
         density_unit: Source.Jfif.DensityUnit = .aspect_ratio,
@@ -228,7 +257,8 @@ pub const Metadata = struct {
         /// Optional packed thumbnail stored alongside the density fields.
         thumbnail: ?Thumbnail = null,
 
-        /// Top-left packed RGB thumbnail.
+        /// Preview supplied as RGB triples, starting at the top left. Supply the preview pixels
+        /// separately from the main picture.
         pub const Thumbnail = struct {
             /// Nonzero width in pixels.
             width: u8,
@@ -246,7 +276,8 @@ pub const Options = struct {
     coding: Coding = .{ .dct = .{} },
     /// Entropy coding and its table policy for all scans.
     entropy: Entropy = .{ .huffman = .optimized },
-    /// Default restart interval in scan MCUs. Zero disables restart markers.
+    /// Number of minimum coded units (MCUs) between resets of the coding state. For predictive
+    /// coding, choose a whole number of scan rows. Zero disables restart markers.
     restart_interval: u16 = 0,
     /// Optional metadata emitted alongside the frame declarations.
     metadata: Metadata = .{},
@@ -290,9 +321,10 @@ pub const WriteError = error{ DestinationTooSmall, OverlappingStorage };
 /// Preparation or caller storage failure.
 pub const IntoError = AllocError || WriteError;
 
-/// Encodes a complete JPEG into a growing destination bounded by the output limit. Free the
-/// returned bytes with `allocator`. Single-scan sequential arithmetic DCT uses fixed-size
-/// coefficient workspace on the stack.
+/// Allocates and returns one complete JPEG. Pass `.{}` for sequential DCT with optimized Huffman
+/// codes. The result can outlive the input samples. Free it with `allocator`. The buffer grows up
+/// to the output limit. Single-scan sequential arithmetic DCT uses fixed-size coefficient workspace
+/// on the stack.
 pub fn alloc(allocator: std.mem.Allocator, image: ImageInput, options: Options) AllocError![]u8 {
     var writer = PictureWriter.growing(allocator, options.limits.maximum_output_bytes);
     defer writer.deinit();
@@ -305,16 +337,17 @@ pub fn alloc(allocator: std.mem.Allocator, image: ImageInput, options: Options) 
     return writer.toOwnedSlice();
 }
 
-/// Writes one complete JPEG and returns the used prefix of caller storage. Spare capacity keeps its
-/// contents. Failure preserves the entire destination. The scratch allocator supplies temporary
-/// storage disjoint from the input and destination.
+/// Writes one JPEG into caller storage. Save or send just the returned slice. It borrows the start
+/// of `destination` and leaves spare capacity untouched. Failure preserves the entire buffer. Keep
+/// output and scratch storage separate from each other and from the input. Use `Prepared` directly
+/// to learn the exact size before choosing a buffer.
 pub fn into(
     scratch_allocator: std.mem.Allocator,
     image: ImageInput,
     destination: []u8,
     options: Options,
 ) IntoError![]u8 {
-    var prepared = try Prepared.init(scratch_allocator, image, options);
+    var prepared = try Prepared.initAlloc(scratch_allocator, image, options);
     defer prepared.deinit(scratch_allocator);
     return prepared.writeInto(destination);
 }
@@ -376,7 +409,7 @@ test "one-block baseline JPEG matches authored marker and entropy bytes" {
         [_]u8{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9 };
 
     const allocator = testing.allocator;
-    var prepared = try Prepared.init(allocator, image, options);
+    var prepared = try Prepared.initAlloc(allocator, image, options);
     defer prepared.deinit(allocator);
     try testing.expectEqual(expected.len, prepared.encodedSize());
     var destination: [expected.len + 1]u8 = @splat(0xa5);
@@ -436,7 +469,7 @@ test "owned output grows within its limit and frees partial allocations" {
         .entropy = .{ .arithmetic = .{} },
         .metadata = .{ .comments = &.{ &comment, &comment, &comment } },
     };
-    var prepared = try Prepared.init(allocator, image, options);
+    var prepared = try Prepared.initAlloc(allocator, image, options);
     defer prepared.deinit(allocator);
     const expected = try allocator.alloc(u8, prepared.encodedSize());
     defer allocator.free(expected);
@@ -476,7 +509,7 @@ test "one arithmetic DCT block emits the independently selected interval" {
         [_]u8{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0xb8, 0xff, 0xd9 };
 
     const allocator = testing.allocator;
-    var prepared = try Prepared.init(allocator, image, options);
+    var prepared = try Prepared.initAlloc(allocator, image, options);
     defer prepared.deinit(allocator);
     var destination: [expected.len + 1]u8 = @splat(0xa5);
     try testing.expectEqual(expected.len, prepared.encodedSize());
@@ -547,7 +580,7 @@ test "owned single-scan arithmetic DCT matches prepared output with padded MCUs 
         .restart_interval = 7,
         .metadata = .{ .comments = &.{&comment} },
     };
-    var prepared = try Prepared.init(allocator, image, options);
+    var prepared = try Prepared.initAlloc(allocator, image, options);
     defer prepared.deinit(allocator);
     const destination = try allocator.alloc(u8, prepared.encodedSize());
     defer allocator.free(destination);
@@ -568,7 +601,10 @@ test "owned single-scan arithmetic DCT matches prepared output with padded MCUs 
 
     var no_remap = testing.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
     try testing.checkAllAllocationFailures(no_remap.allocator(), encodeOne, .{ image, options });
-    try testing.expectError(error.ScratchBudgetExceeded, Prepared.init(allocator, image, options));
+    try testing.expectError(
+        error.ScratchBudgetExceeded,
+        Prepared.initAlloc(allocator, image, options),
+    );
     options.limits.maximum_output_bytes -= 1;
     try testing.expectError(error.OutputBudgetExceeded, alloc(allocator, image, options));
     options.limits.maximum_output_bytes = expected.len;
@@ -833,7 +869,7 @@ test "progressive table updates survive counted replay and fall back within the 
         .coding = .{ .dct = .{ .process = .progressive, .scans = .successive_approximation } },
         .restart_interval = 7,
     };
-    var prepared = try Prepared.init(allocator, image, options);
+    var prepared = try Prepared.initAlloc(allocator, image, options);
     defer prepared.deinit(allocator);
     try testing.expect(prepared.picture.entropy.huffman.progressive.updates().len != 0);
     const owned = try alloc(allocator, image, options);
@@ -881,7 +917,7 @@ test "automatic sparse progression preserves samples, table choices and scan lim
     const source = try Source.open(automatic, .{});
     try testing.expectEqual(3, source.header.scan_count);
 
-    var prepared = try Prepared.init(allocator, image, options);
+    var prepared = try Prepared.initAlloc(allocator, image, options);
     defer prepared.deinit(allocator);
     for ([_][2]u8{ .{ 0, 0 }, .{ 1, 1 }, .{ 2, 63 } }, 0..) |band, index| {
         const scan = try prepared.picture.scans.get(index);

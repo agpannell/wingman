@@ -8,7 +8,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Block = [64]i16;
-/// Positive JPEG quantizer steps. Parsed tables use row-major frequency order.
+/// One positive rounding step for each of the 64 coefficients in a block. Supply the steps in row
+/// order, with the block average at index zero. Scan ranges use a different, zigzag order.
 pub const Quantization = [64]u16;
 
 /// Maps increasing spectral position to natural row-major frequencies in the block.

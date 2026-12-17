@@ -24,7 +24,7 @@ present exactly once. Wingman checks that the range is nonempty and fits
 in the TIFF bytes. The JPEG decoder checks its contents.
 
 If you're already reading a JPEG and want a preview from any supported
-source, JPEG thumbnail iteration also covers
+source, [JPEG thumbnail iteration](jpeg-thumbnails.md) also covers
 JFIF and JFXX previews.
 
 ## Read strips and pixels

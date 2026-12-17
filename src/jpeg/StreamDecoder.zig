@@ -1,6 +1,9 @@
-//! Decodes one JPEG from fragments. The caller can discard the consumed prefix after each step. The
-//! decoder keeps native planes and lends selected RGBA rows after the end-of-image marker. Wait for
-//! `.complete` to use row copies as verified output.
+//! Reads one JPEG from successive byte slices. Start with `.{}`, call `reset`, then call `step`
+//! until `.complete`. Keep the same allocator through `deinit`.
+//!
+//! The end-of-image marker tells the decoder it can convert the stored component planes to RGBA
+//! rows. Only the caller knows when the input ends. A later byte can still invalidate the picture,
+//! so copy each row you need and wait for `.complete` before accepting the copies.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
@@ -48,7 +51,8 @@ pub const Row = RgbaRowConverter.Row;
 pub const Input = struct {
     /// Bytes valid throughout this call. Resubmit any suffix the decoder has not consumed.
     bytes: []const u8 = &.{},
-    /// Physical EOF follows these bytes. The decoder records EOF after consuming the span.
+    /// Set when no more bytes will follow, even if this fragment is empty. Once the decoder
+    /// consumes the entire final fragment, it remembers the end of input while lending rows.
     final: bool = false,
 };
 
@@ -62,10 +66,11 @@ pub const Progress = struct {
 
 /// Output and continuation events.
 pub const Event = union(enum) {
-    /// Supply more input, or signal EOF with a final empty fragment.
+    /// Provide another fragment or set `final` on an empty one at the end of input. This request
+    /// can also follow the last row if the decoder still needs that confirmation.
     need_input,
-    /// Borrows a row until the next step, successful reset, cancellation or deinit. Publish only
-    /// after receiving `complete`.
+    /// Use or copy the pixels before the next step, successful reset, cancellation or deinit. Call
+    /// `step` with empty input to get the next row or learn how the picture ended.
     row: Row,
     /// All rows have been delivered and physical EOF has been verified. The supplied reusable table
     /// set, if any, now contains the final definitions.
@@ -150,8 +155,10 @@ fn release(self: *StreamDecoder, allocator: std.mem.Allocator) void {
     self.options.rgba.decode.tables = null;
 }
 
-/// Consumes records or scan bytes until an event is ready. An error during active decoding is
-/// sticky until reset or cancellation. Table changes are published only at completion.
+/// Returns one event and the number of bytes consumed from this fragment. Supply bytes separate
+/// from the decoder, its buffers and any shared tables. Extra bytes after the picture cause
+/// `TrailingData` during decoding. Ending the input too early causes `TruncatedJpeg`. An active
+/// decode repeats its first error until reset, cancellation or deinitialization.
 pub fn step(self: *StreamDecoder, allocator: std.mem.Allocator, input: Input) StepError!Progress {
     switch (self.phase) {
         .idle => return error.InvalidState,
@@ -198,6 +205,8 @@ fn advance(self: *StreamDecoder, allocator: std.mem.Allocator, input: Input) Ste
         }
     }
     if (consumed != input.bytes.len) return error.TrailingData;
+    // The last input byte can arrive with the first output row. Remember it across the empty calls
+    // that drain the remaining rows before we can commit the shared tables.
     self.saw_eof = self.saw_eof or input.final;
     if (self.rows.?.next(
         self.decoder.raster().samples,

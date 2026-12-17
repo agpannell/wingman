@@ -30,13 +30,16 @@ color: color_conversion.Model,
 horizontal: [4]Axis = undefined,
 vertical: [4]Axis = undefined,
 
-/// Sampling policy for converting reduced-resolution planes to the stored picture grid.
+/// How to fill in missing values when a component has fewer samples than the picture has pixels.
+/// Both linear methods blend neighboring samples. They can differ when a plane rounds up to a whole
+/// sample, such as three samples covering five pixels at half the horizontal rate.
 pub const Upsampling = enum {
-    /// Center samples from their logical plane extents, as in JFIF. Replicate the edge.
+    /// Space sample centers evenly across the full picture. Repeat the outermost values at the
+    /// edges.
     linear_extent,
-    /// Center samples using the declared sampling-factor ratio. Replicate the edge.
+    /// Use the declared spacing even for a partial final interval. Repeat values at the edges.
     linear_sampling,
-    /// Select the nearest sample using the declared sampling-factor ratio. Replicate the edge.
+    /// Copy the closest sample using the declared spacing, without blending.
     nearest,
 };
 

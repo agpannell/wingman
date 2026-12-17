@@ -40,7 +40,7 @@ pub const Limits = struct {
     /// Maximum bytes in one borrowed RGBA row from RowReader or StreamDecoder. The default fits a
     /// maximum-width RGBA16 row.
     maximum_row_bytes: usize = 512 * 1024,
-    /// Maximum simultaneously live temporary allocations. Fixed-size stack state is separate.
+    /// Maximum total bytes in live temporary allocations. Fixed-size stack state is separate.
     maximum_scratch_bytes: usize = 192 * 1024 * 1024,
     /// Maximum visits across scans and reference reconstruction. Each coded block or predictive
     /// sample counts on each pass through a scan, including padding and refinements. Each stored
@@ -52,9 +52,10 @@ pub const Limits = struct {
 pub const Options = struct {
     /// Bounds on the source grid, decoded storage, temporary allocations and coded work.
     limits: Limits = .{},
-    /// Fills in quantizers and Huffman definitions omitted from an abbreviated JPEG. This set can
-    /// start empty to collect tables for later pictures. Successful decoding writes back the final
-    /// definitions. Keep the set exclusive and disjoint from input and output during decoding.
+    /// Supplies definitions omitted from an abbreviated JPEG and collects new ones. Leave null for
+    /// a standalone picture. A successful whole-picture decode or `RowReader.initAlloc` updates the
+    /// set on return. `StreamDecoder` waits for `.complete`. Keep the set exclusive and separate
+    /// from input and output during decoding.
     tables: ?*Tables = null,
 };
 
@@ -67,11 +68,15 @@ pub const RgbaOptions = struct {
     /// Sample positioning and interpolation on the stored picture grid. The default centers samples
     /// using each plane's logical extent.
     upsampling: Upsampling = .linear_extent,
-    /// Rectangle on the stored image grid. Null selects the complete image.
+    /// Rectangle in stored pixels before Exif orientation. Null selects the complete image. A crop
+    /// reduces output storage, but the source pixel limit still covers the whole image.
     region: ?ImageRegion = null,
 };
 
-/// Unsupported coding or color, invalid data, missing tables or an exceeded decode ceiling.
+/// Failures while interpreting the picture or checking storage and resource limits.
+/// `MissingJpegTable` means a referenced table was absent from both the picture and the supplied
+/// definitions. For native output, `SamplePrecisionTooWide` means the sample type cannot hold the
+/// stored precision. Use `u16` to keep every bit.
 pub const Error = PictureDecoder.Error || RgbaRenderer.Error || ImageRegion.Error || error{
     SamplePrecisionTooWide,
     OutputBudgetExceeded,
@@ -85,7 +90,9 @@ pub const AllocError = Error || std.mem.Allocator.Error;
 /// A decode or allocation error, or a destination smaller than the requested layout.
 pub const IntoError = AllocError || error{DestinationTooSmall};
 
-/// An owned top-left RGBA raster. `Channel` is `u8` or `u16` and spans the full channel range.
+/// Owned rows of red, green, blue and alpha channels, starting at the top left. White is 255 for
+/// `u8` and 65535 for `u16`, regardless of the source precision. Rows and views borrow the same
+/// pixels and reflect edits to them until `deinit`.
 pub fn RgbaImage(comptime Channel: type) type {
     requireSample(Channel);
     return struct {
@@ -140,7 +147,9 @@ pub fn RgbaImage(comptime Channel: type) type {
     };
 }
 
-/// Owned planes in frame component order. Codes are unscaled and retain their encoded polarity.
+/// One array of samples per component, all owned by this image. Values keep their original scale
+/// and polarity. For example, twelve-bit grayscale white remains 4095 in a `u16`. Use each plane's
+/// own dimensions when the JPEG stores fewer color samples than pixels.
 pub fn NativeImage(comptime Sample: type) type {
     requireSample(Sample);
     return struct {
@@ -175,13 +184,14 @@ pub fn NativeImage(comptime Sample: type) type {
             }
         };
 
-        /// Returns a component plane by declared order, or null when it is absent.
+        /// Borrows a plane by its zero-based position in the frame, or returns null if absent. The
+        /// first component can have identifier 1 and still be at index 0.
         pub fn plane(self: Self, index: usize) ?Plane {
             if (index >= self.planes.len) return null;
             return self.planes[index];
         }
 
-        /// Releases the sample allocation with the original allocator after all plane views retire.
+        /// Frees all samples with the original allocator. Finish using planes and rows first.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.storage);
             self.* = .{
@@ -269,11 +279,11 @@ pub fn rgbaAlloc(
 }
 
 /// Decodes into caller storage with `stride` pixels between row starts. Zero chooses the width.
-/// Only visible pixels are written. Padding and any unused suffix retain their content. The used
-/// span must be disjoint from the encoded source and reusable tables. Failure preserves the
-/// destination and tables. The scratch allocator supplies disjoint temporary storage. The returned
-/// view borrows only the destination through its last visible pixel. Its `row` method skips the
-/// padding.
+/// Allow at least `(height - 1) * effective_stride + width` pixels for the selected region. Only
+/// visible pixels are written. Padding and any unused suffix retain their content. The used span
+/// must be disjoint from the encoded source and reusable tables. Failure preserves the destination
+/// and tables. The scratch allocator supplies disjoint temporary storage. The returned view borrows
+/// only the destination through its last visible pixel. Its `row` method skips the padding.
 pub fn rgbaInto(
     comptime Channel: type,
     scratch_allocator: std.mem.Allocator,
@@ -292,8 +302,10 @@ pub fn rgbaInto(
     return plan.target.view(Channel, output);
 }
 
-/// Decodes a selected thumbnail to owned RGBA. Embedded JPEG uses the normal decoder. Raw
-/// thumbnails use their admitted RGB interpretation with the same crop and output limits.
+/// Decodes one [preview](#wingman.jpeg.Source.Thumbnail) into an owned RGBA image. Choose `u8` or
+/// `u16` channels. Any crop uses the preview's own coordinates. For uncompressed previews, leave
+/// `color` at `.automatic` or select `.rgb`. Embedded JPEGs use the ordinary decoder. The result
+/// can outlive the parent JPEG. Release it with `image.deinit(allocator)`.
 pub fn thumbnailAlloc(
     comptime Channel: type,
     allocator: std.mem.Allocator,
@@ -316,10 +328,12 @@ pub fn thumbnailAlloc(
     };
 }
 
-/// Decodes a thumbnail crop into caller storage and lends a view through the last visible pixel.
-/// Failure preserves the destination. Success preserves row padding and spare capacity. Keep the
-/// used span disjoint from the parent picture and reusable tables. Embedded JPEG uses the scratch
-/// allocator and reusable tables as in rgbaInto.
+/// Writes a preview or a crop into caller storage. Measure `stride` in pixels, or pass zero for
+/// tightly packed rows. Keep the output separate from the parent JPEG and reusable tables. Embedded
+/// JPEGs can use temporary allocations. Uncompressed previews use the stored pixels.
+///
+/// The returned view borrows the destination through the last visible pixel. Success leaves row
+/// padding and spare capacity unchanged. Failure leaves the whole destination unchanged.
 pub fn thumbnailInto(
     comptime Channel: type,
     scratch_allocator: std.mem.Allocator,
@@ -945,7 +959,7 @@ test "crop and borrowed rows use the original coordinates and preserve caller pa
         output,
     );
 
-    var rows = try RowReader.open(allocator, source, .rgba8, options);
+    var rows = try RowReader.initAlloc(allocator, source, .rgba8, options);
     defer rows.deinit(allocator);
     for (0..2) |y| {
         const row = rows.next().?;
@@ -973,7 +987,7 @@ test "source, raster and row ceilings count their own geometry" {
     try testing.expectError(error.PixelBudgetExceeded, rgbaAlloc(u8, allocator, source, options));
     try testing.expectError(
         error.PixelBudgetExceeded,
-        RowReader.open(allocator, source, .rgba8, options),
+        RowReader.initAlloc(allocator, source, .rgba8, options),
     );
 
     options.decode.limits.maximum_source_pixels = source_pixels;
@@ -982,13 +996,13 @@ test "source, raster and row ceilings count their own geometry" {
     try testing.expectEqual(4, image.pixels.len);
     try testing.expectError(
         error.OutputBudgetExceeded,
-        RowReader.open(allocator, source, .rgba8, options),
+        RowReader.initAlloc(allocator, source, .rgba8, options),
     );
 
     options.decode.limits.maximum_output_bytes = 0;
     options.decode.limits.maximum_row_bytes = 8;
     try testing.expectError(error.OutputBudgetExceeded, rgbaAlloc(u8, allocator, source, options));
-    var rows = try RowReader.open(allocator, source, .rgba8, options);
+    var rows = try RowReader.initAlloc(allocator, source, .rgba8, options);
     defer rows.deinit(allocator);
     for (0..2) |index|
         try testing.expectEqualSlices([4]u8, image.row(index).?, rows.next().?.pixels.rgba8);

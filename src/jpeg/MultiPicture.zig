@@ -1,6 +1,10 @@
-//! A borrowed MPF/MPO index. Each entry names one exact JPEG span. Open checks the spans and their
-//! dependency declarations before exposing them. Bytes between indexed spans remain opaque gaps.
-//! See CIPA DC-007 for the MP index and offset origin.
+//! A Multi-Picture Format (MPF) index identifies complete JPEGs in one file, often called an MPO.
+//! Pass the entire file to [open](#wingman.jpeg.MultiPicture.open). Choose a zero-based position
+//! and call [picture](#wingman.jpeg.MultiPicture.picture) to get a JPEG source for decoding. Keep
+//! the file alive and unchanged while using the collection or any selected source.
+//!
+//! For small previews stored inside a single picture, use
+//! [Source.thumbnails](#wingman.jpeg.Source.thumbnails). See CIPA DC-007 for the MP index format.
 
 const std = @import("std");
 const ExifMetadata = @import("../exif.zig").Metadata;
@@ -10,20 +14,21 @@ const MultiPicture = @This();
 
 /// Complete MPO bytes. Keep them unchanged through all entry and picture uses.
 bytes: []const u8,
-/// Structurally admitted first picture.
+/// First JPEG, which contains the index. Also returned by `picture(0)`.
 first: Source,
-/// Number of admitted index entries in their declared order.
+/// Number of pictures in index order. The order can differ from their positions in the file.
 picture_count: usize,
 /// Checked sixteen-byte MP entries.
 entry_records: []const u8,
-/// Endian field position in the complete source. Later picture offsets use this origin.
+/// Absolute position of the index byte-order field. Later entries measure their offsets from here.
+/// Use `Entry.offset` for a position relative to the beginning of the file.
 offset_base: usize,
 /// Byte order of the MP index.
 endian: std.builtin.Endian,
 /// Policy used to re-open a selected picture.
 limits: Limits,
 
-/// Admission ceilings for a complete indexed collection.
+/// Limits for opening the whole collection. These checks run before you select a picture.
 pub const Limits = struct {
     /// Aggregate bytes, markers and APP/COM payload across the collection. The dimension limit
     /// applies to each picture.
@@ -32,7 +37,8 @@ pub const Limits = struct {
     index: ExifMetadata.Limits = .{},
     /// Maximum number of indexed pictures.
     maximum_pictures: usize = 1024,
-    /// Maximum entry, dependency and overlap checks. Monotone spans require linear work.
+    /// Two checks per picture plus comparisons with earlier entries when the pictures appear out of
+    /// file order.
     maximum_index_work: usize = 1024 * 1024,
 };
 
@@ -60,7 +66,8 @@ pub const Attributes = packed struct(u32) {
     dependent_parent: bool,
 };
 
-/// Copied index entry. Dependency numbers are one-based. Zero means absent.
+/// One copied index record. The dependency fields number pictures starting at one. Zero means
+/// absent. For a nonzero number, subtract one before calling `entry` or `picture`.
 pub const Entry = struct {
     /// Type and relationship declarations.
     attributes: Attributes,
@@ -76,8 +83,10 @@ pub const Entry = struct {
     dependent_image_2: u16,
 };
 
-/// Opens the MP index in the first JPEG and checks each indexed picture without allocation. The
-/// furthest indexed EOI must end the supplied bytes. A Baseline MP Primary Image can stand alone.
+/// Reads the MPF index in the first JPEG and checks the structure of every indexed picture without
+/// allocating. Pictures may have gaps between them but cannot overlap. The last picture in file
+/// order must end at the end of the slice. A single indexed picture is valid. Decode a selected
+/// picture to verify its compressed pixels.
 pub fn open(bytes: []const u8, limits: Limits) OpenError!MultiPicture {
     if (bytes.len > limits.jpeg.maximum_encoded_bytes) return error.EncodedBudgetExceeded;
     const first = try Source.openPrefix(bytes, limits.jpeg);
@@ -210,14 +219,15 @@ fn readEntry(self: MultiPicture, index: usize) error{InvalidMultiPicture}!Entry 
     };
 }
 
-/// Copies an admitted index entry, or returns null outside the index.
+/// Copies the record at a zero-based index. Returns null outside `picture_count`. The copy can
+/// outlive the file.
 pub fn entry(self: MultiPicture, index: usize) ?Entry {
     if (index >= self.picture_count) return null;
     return self.readEntry(index) catch unreachable;
 }
 
-/// Borrows an admitted picture, or returns null outside the index. Keep the collection bytes
-/// unchanged. The selected picture uses the same structural checks as `Source.open`.
+/// Returns the JPEG at a zero-based index, or null outside `picture_count`. The result borrows the
+/// file. Pass it directly to [rgbaAlloc](#wingman.jpeg.decode.rgbaAlloc) to recover pixels.
 pub fn picture(self: MultiPicture, index: usize) ?Source {
     const selected = self.entry(index) orelse return null;
     if (index == 0) return self.first;
