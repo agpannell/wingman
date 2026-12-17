@@ -22,7 +22,7 @@ pub const Metadata = struct {
     exposure: ?f64 = null,
     /// Per-component multipliers already applied to the samples.
     color_correction: ?[3]f64 = null,
-    /// Producer's transfer declaration.
+    /// Gamma declared by the producer. Writing this value does not raise samples to a power.
     gamma: ?f64 = null,
     /// Pixel height divided by pixel width.
     pixel_aspect_ratio: ?f64 = null,

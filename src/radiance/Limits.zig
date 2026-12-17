@@ -9,16 +9,17 @@ maximum_encoded_bytes: usize = 160 * 1024 * 1024,
 maximum_header_bytes: usize = 1024 * 1024,
 /// Maximum nonempty header lines between the optional identifier and the blank separator.
 maximum_header_records: usize = 4096,
-/// Maximum logical pixels in an encoded image or selected decoded output.
+/// Maximum pixels in the image being encoded or the rectangle being decoded. A crop counts only
+/// visible pixels here, even though its decoder still reads the whole file.
 maximum_pixels: usize = 32 * 1024 * 1024,
-/// Maximum addressed decoded bytes, including padding between rows of caller output. Row delivery
-/// charges the tightly packed selection even when it reuses backing.
+/// Maximum bytes through the last visible output pixel, including gaps between rows. Row readers
+/// count the entire tightly packed selection even when they reuse the same output buffer.
 maximum_decoded_bytes: usize = 384 * 1024 * 1024,
-/// Maximum live bytes of adopted temporary backing. Row decoding charges one raw scanline plus its
-/// converted backing. A stream charges its offered header scratch in the earlier header phase.
-/// Writing charges one scanline and its temporary packet and component storage.
+/// Maximum temporary bytes in use at once. Image decoding needs one full stored scanline. Row
+/// readers also need space for converted pixels. During header parsing a stream counts the supplied
+/// header buffer. Writing counts a scanline and its packet and component storage.
 maximum_scratch_bytes: usize = 192 * 1024 * 1024,
-/// Maximum work per operation. Opening charges header bytes. Decoding also charges packet bytes,
-/// reconstructed samples and converted samples. Encoding charges bytes and scanline visits, with
-/// additional source traversal for repacking. Repeated passes count toward the total.
+/// Maximum work per operation. Count header bytes, then packet bytes and pixels reconstructed or
+/// converted on each decode pass. Encoding counts bytes and scanline visits. Repacking also counts
+/// the work of reading the source.
 maximum_work_units: usize = 1024 * 1024 * 1024,

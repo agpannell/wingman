@@ -1,6 +1,7 @@
-//! Decodes one Radiance picture from disposable fragments. Reset with header scratch, supply
-//! backing when requested, and drive step through complete. The decoder retains only copied state
-//! and caller backing. Calls are serialized. Move the state only as an exclusive transfer.
+//! Reads one Radiance picture from input that arrives in pieces. Call reset before the first step.
+//! After each step, discard only the consumed bytes and handle the event before continuing. Keep
+//! going until complete, even after the last row. Call the methods one at a time. If you move a
+//! decoder, stop using the original.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
@@ -15,14 +16,14 @@ const testing = std.testing;
 
 /// Copied policy for the current picture. Change it through reset.
 options: Options,
-/// Internal phase and live reservations. Advance only through the decoder's methods.
+/// Current phase and borrowed buffers. Use the decoder methods to change state.
 state: State,
-/// Admitted header, retained independently of the input and workspace.
+/// Geometry and metadata copied from the input. Read them through header.
 source_header: ?Source.Header = null,
 /// Bytes still to accept before physical EOF, or null before a final fragment is declared.
 final_bytes_left: ?usize = null,
 
-/// Policy for header admission and selected row decoding.
+/// Settings copied by reset for one picture.
 pub const Options = struct {
     /// Header, legacy-format and resource policy.
     source: Source.Options = .{},
@@ -34,11 +35,12 @@ pub const Options = struct {
 pub const Input = struct {
     /// Bytes starting at the next unconsumed position.
     bytes: []const u8 = &.{},
-    /// Physical EOF follows these bytes. An empty fragment can declare EOF.
+    /// True when the picture must end exactly after these bytes. An empty final input signals that
+    /// the previous bytes were the last. The decoder remembers this boundary across calls.
     final: bool = false,
 };
 
-/// Exact accepted prefix and the reason step suspended.
+/// How much input step accepted and what the caller should do next.
 pub const Progress = struct {
     /// Accepted bytes from this call. Resubmit the unused suffix before supplying new bytes.
     consumed: usize,
@@ -50,7 +52,8 @@ pub const Progress = struct {
 pub const Event = union(enum) {
     /// All offered bytes were accepted. Supply more input or declare EOF.
     need_input,
-    /// The header is admitted. Supply the requested row backing with setStorage.
+    /// The header is ready. Reuse the header buffer if desired and supply both row buffers through
+    /// setStorage. The payload gives their minimum lengths in elements.
     need_storage: RowReader.Requirements,
     /// One complete logical row. Copy it before the next mutating decoder call.
     row: RowReader.Row,
@@ -111,13 +114,15 @@ pub fn reset(self: *StreamDecoder, header_storage: []u8, options: Options) Reset
     };
 }
 
-/// Returns copied geometry and metadata after the header has been admitted.
+/// Returns null until the resolution line has been parsed. The copied header remains available
+/// through completion, cancellation or a later failure until the next successful reset.
 pub fn header(self: *const StreamDecoder) ?Source.Header {
     return self.source_header;
 }
 
-/// Adopts caller backing after a need_storage event. The offered spans must stay live and disjoint
-/// from the decoder and future input until this decode ends. A refusal leaves the request pending.
+/// Supplies both buffers requested by need_storage. Keep their full slices separate from each
+/// other, the decoder and future input until decoding ends. If a buffer is too small or overlaps,
+/// correct it and retry without resending the header.
 pub fn setStorage(self: *StreamDecoder, storage: RowReader.Storage) StorageError!void {
     if (self.state != .storage) return error.StorageNotRequested;
     const plan = self.state.storage;
@@ -140,10 +145,13 @@ pub fn setStorage(self: *StreamDecoder, storage: RowReader.Storage) StorageError
     };
 }
 
-/// Accepts bytes up to one event. A declared EOF stays in force across storage and row pauses. A
-/// final suffix may be resubmitted in smaller fragments. Earlier row views expire on this call.
-/// Y-major rows remain provisional until complete. X-major rows appear after verified EOF. Failure
-/// can modify backing. Complete and canceled states accept zero bytes.
+/// Accepts input through one event. Pass the unused bytes again after supplying storage or
+/// processing a row. If the last row used all the final input, call step with empty input to reach
+/// complete. Rows delivered before the file ends are provisional until then. Files stored by
+/// columns can deliver several rows without consuming more input.
+///
+/// Each call invalidates the previous row. An error can leave both buffers changed. After
+/// completion or cancellation, further calls repeat the event and consume zero bytes.
 pub fn step(self: *StreamDecoder, input: Input) Error!Progress {
     switch (self.state) {
         .complete => return .{ .consumed = 0, .event = .complete },
@@ -159,7 +167,8 @@ pub fn step(self: *StreamDecoder, input: Input) Error!Progress {
     return progress;
 }
 
-/// Ends an active decode and releases its backing. Terminal outcomes persist until reset.
+/// Stops an active decode and releases the borrowed buffers. The next step reports canceled.
+/// Calling cancel after completion or failure leaves that result unchanged.
 pub fn cancel(self: *StreamDecoder) void {
     switch (self.state) {
         .complete, .canceled, .failed => {},

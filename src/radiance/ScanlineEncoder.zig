@@ -11,7 +11,9 @@ words: [][4]u8,
 plane: []u8,
 packets: []u8,
 
-/// Scanline coding for the whole picture. Every mode uses the same RGBE or XYZE FORMAT record.
+/// How to store pixels after quantization. Run-length encoding (RLE) stores a repeated value with a
+/// count. Scanline length means width for rows and height for columns. Every mode uses the same
+/// RGBE or XYZE FORMAT record.
 pub const PacketMode = enum {
     /// Component RLE for scanlines 17 through 32767 samples long, flat elsewhere.
     automatic,

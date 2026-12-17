@@ -1,6 +1,8 @@
-//! An inspected Radiance picture with copied header facts and borrowed bytes. Opening establishes
-//! geometry and metadata. Scanline traversal establishes packet validity and the exact picture
-//! boundary. Keep the admitted fields and backing unchanged while any derived view is in use.
+//! A Radiance picture in memory. Opening reads the header and resolution. To check the pixel data
+//! too, decode the picture or call `Scanlines.next` until it returns null.
+//!
+//! Keep the encoded bytes alive and unchanged while using the source or any borrowed records. A
+//! copy of `header` can outlive the bytes.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
@@ -23,7 +25,7 @@ record_bytes: []const u8,
 /// The policy established at open, also used for scanline traversal.
 limits: Limits,
 
-/// Meaning of the three mantissas before the common exponent byte.
+/// Which three color components share the fourth byte as their exponent.
 pub const Format = enum {
     /// Radiance RGB.
     rgbe,
@@ -31,13 +33,13 @@ pub const Format = enum {
     xyze,
 };
 
-/// Copied, admitted geometry and declarations. This value retains no backing.
+/// Picture layout and declarations copied from the header. These fields own no slices.
 pub const Header = struct {
     /// Image dimensions and order of samples in the encoded scanlines.
     layout: ScanLayout,
     /// Declared or explicitly assumed storage basis.
     format: Format,
-    /// First packet byte's offset from the start of the picture.
+    /// Byte offset just past the resolution line, where pixel data should begin.
     pixel_data_offset: usize,
     /// Numeric declarations about the stored picture.
     metadata: Metadata,
@@ -280,9 +282,9 @@ pub const Record = struct {
     }
 };
 
-/// Traversal of admitted records. Each value borrows the source independently of advancement.
+/// Visits header lines in file order. Earlier records stay valid as long as the source bytes do.
 pub const RecordIterator = struct {
-    /// Unvisited admitted record bytes. Advance with next.
+    /// Header bytes still to read. Advance with `next`.
     remaining: []const u8,
 
     /// Returns the next complete line, or null after the last record.
@@ -309,9 +311,10 @@ pub const ScanlinesError = error{
     SizeOverflow,
 };
 
-/// Adopts enough caller backing for one encoded scanline without reading packets. The required
-/// number of four-byte samples is header.layout.scanlineLength(). All offered backing must be
-/// disjoint from the encoded input. Only the required prefix is used.
+/// Starts reading exact four-byte samples in file order. Supply at least
+/// `header.layout.scanlineLength()` elements, enough for a full row or column. Keep the entire
+/// slice separate from the source bytes. The iterator uses only the required prefix and starts
+/// reading packets on its first call to `next`.
 pub fn scanlines(self: Source, storage: [][4]u8) ScanlinesError!Scanlines {
     const count: usize = self.header.layout.scanlineLength();
     const size = std.math.mul(usize, count, @sizeOf([4]u8)) catch return error.SizeOverflow;
@@ -402,9 +405,9 @@ test "scanline traversal checks storage, truncation and trailing bytes" {
     try testing.expectError(error.InvalidPacket, iterator.next());
 }
 
-/// Allocation-free traversal in encoded order. Preserve the state, source and adopted backing
-/// through the traversal. A returned scanline borrows storage until the next call to next,
-/// including a call that fails. Consume through null to verify the exact picture boundary.
+/// Reads rows or columns without allocating. Keep the source and scratch buffer alive throughout
+/// the traversal. Each call to `next` can overwrite the previous scanline, even on failure. Call it
+/// once more after the last scanline to check for trailing bytes.
 pub const Scanlines = struct {
     /// Unconsumed pixel packets and any trailing bytes.
     remaining: []const u8,
@@ -423,7 +426,8 @@ pub const Scanlines = struct {
     pub const Scanline = struct {
         /// Zero-based file index. Use ScanLayout to locate these pixels in the image.
         index: u32,
-        /// Three mantissas and the shared exponent per pixel, in file order.
+        /// Three component bytes and their shared exponent, in file order. Copy these samples
+        /// before advancing if you need to keep them.
         pixels: []const [4]u8,
     };
 

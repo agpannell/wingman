@@ -1,5 +1,6 @@
-//! Lends left-to-right floating-point rows from an opened Radiance picture. Use requirements to
-//! size caller backing. Traverse through null to verify the whole picture.
+//! Reads left-to-right rows from an opened Radiance picture. A file stored by rows needs room for
+//! one converted row. A file stored by columns needs room for the entire selection because each
+//! column contributes to several rows. Call next until it returns null to verify the file.
 
 const std = @import("std");
 const ImageRegion = @import("../common/ImageRegion.zig");
@@ -27,17 +28,16 @@ pub const Options = struct {
     interpretation: DecodeOptions = .{},
 };
 
-/// Minimum lengths of the two row backing slices, in pixels.
+/// Minimum slice lengths for Storage. Each count is in elements of the corresponding slice.
 pub const Requirements = struct {
     /// One encoded row or column of four-byte stored samples.
     scanline_pixels: usize,
-    /// Three-component pixels for one selected row in Y-major order or the selected rectangle in
-    /// X-major order.
+    /// One selected row when the file stores rows, or the entire selection when it stores columns.
     row_storage_pixels: usize,
 };
 
-/// Caller backing for row decoding. Both full offered spans must stay disjoint from each other and
-/// from encoded input. Only the required prefixes are written.
+/// Keep both buffers alive and available to the reader throughout decoding. Their full lengths must
+/// be disjoint from each other and the input, even when only a prefix is needed.
 pub const Storage = struct {
     /// Raw samples for one encoded scanline.
     scanline: [][4]u8,
@@ -45,19 +45,20 @@ pub const Storage = struct {
     pixels: [][3]f32,
 };
 
-/// Left-to-right pixels in one logical row. The slice borrows the reader's backing until the next
-/// advancement, cancellation or reset. Copy it first if it must outlive that call.
+/// A left-to-right row shared by RowReader and StreamDecoder. Copy pixels you need to keep before
+/// advancing either reader or cancelling or resetting a stream.
 pub const Row = struct {
     /// Left edge of the selection in top-left source coordinates.
     x: u32,
-    /// Row coordinate in the original top-left raster. Y-major pictures follow the file's vertical
-    /// direction, so the coordinate can decrease between calls.
+    /// Distance from the top of the original picture. Subtract the region's y for a crop index.
+    /// This coordinate decreases when the file stores rows from bottom to top.
     y: u32,
     /// Converted samples in the stated color interpretation.
     pixels: []const [3]f32,
     /// Basis, transfer and units of the pixels.
     color: ColorDescription,
-    /// True while future packets or the picture boundary can still fail validation.
+    /// True for files stored by rows. Wait for successful completion before committing results.
+    /// Files stored by columns have already passed validation when the first row arrives.
     provisional: bool,
 };
 
@@ -77,14 +78,14 @@ pub const InitError = PlanError || StorageError;
 /// Packet or value failure during traversal.
 pub const Error = Source.Scanlines.Error || SampleConverter.TransformError;
 
-/// Plans backing from the inspected header and policy, without reading packets.
+/// Checks the region, color options and resource limits without reading packets. Use the same
+/// options for init, which also checks whether the packet bytes fit the remaining work limit.
 pub fn requirements(source: Source, options: Options) PlanError!Requirements {
     return (try RowBuffer.Plan.init(source.header, source.limits, options)).sizes;
 }
 
-/// Borrows an inspected source and adopts disjoint caller backing without allocation. Preserve the
-/// source bytes and keep backing live through the traversal. Work includes the complete packet
-/// span, all reconstructed samples, and interpretation of the selected pixels.
+/// Starts a single pass without allocating. Keep the source bytes unchanged and both storage slices
+/// available until you finish reading. Initialize a new reader to start over.
 pub fn init(source: Source, storage: Storage, options: Options) InitError!RowReader {
     const plan: RowBuffer.Plan = try .init(source.header, source.limits, options);
     if (source.bytes.len - source.header.pixel_data_offset > plan.packet_budget)
@@ -96,9 +97,10 @@ pub fn init(source: Source, storage: Storage, options: Options) InitError!RowRea
     return .{ .scanlines = scanlines, .output = output };
 }
 
-/// Lends the next selected row, or null after verifying exact EOF and delivering every row. Y-major
-/// rows arrive in file order and remain provisional until null. X-major rows arrive top to bottom
-/// after EOF has been verified. A later error can change backing and persists on subsequent calls.
+/// Returns the next selected row or null after all rows and the exact end of input are verified.
+/// Files stored by rows follow the file's vertical direction. Files stored by columns yield rows
+/// from top to bottom. Each call invalidates the previous pixel slice, even if the call fails. A
+/// failure can change either buffer. Subsequent calls repeat the same error.
 pub fn next(self: *RowReader) Error!?Row {
     if (self.failure) |err| return err;
     return self.read() catch |err| {

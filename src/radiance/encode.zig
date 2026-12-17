@@ -1,6 +1,6 @@
-//! Writes Radiance RGBE and XYZE pictures from stored floating-point samples. Choose allocator
-//! ownership, transactional caller storage or StreamEncoder for file-order scanlines. Repacking
-//! keeps the exact stored words and preserves an admitted source's header.
+//! Writes Radiance RGBE and XYZE pictures. Use alloc for an owned file, into for a caller buffer or
+//! StreamEncoder for one row or column at a time in file order. To change compression while
+//! preserving the original header and four-byte pixels, repack an opened source.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
@@ -25,17 +25,18 @@ pub const PlanError = EncodingPlan.Error;
 
 /// Packet coding, sample quantization, header declarations and resource policy.
 pub const Options = struct {
-    /// Coding used consistently across the picture.
+    /// How to store the four-byte pixels. Changing packet mode does not change their values.
     packets: PacketMode = .automatic,
     /// Black cutoff for floating-point input.
     quantization: Quantization = .radiance,
-    /// Declarations describing the stored samples.
+    /// Header values describing adjustments already applied to the pixels.
     metadata: Metadata = .{},
     /// Independent output, geometry, header, workspace and work ceilings.
     limits: Limits = .{},
 };
 
-/// Packet coding and output policy for an exact-word repack.
+/// Changes how an opened picture stores its pixels. The header, scan order and four-byte pixel
+/// values come from the source.
 pub const RepackOptions = struct {
     /// One coding for every output scanline.
     packets: PacketMode = .automatic,
@@ -67,15 +68,16 @@ pub const RepackIntoError = RepackError || error{DestinationTooSmall};
 /// A repack failure or allocator failure.
 pub const RepackAllocError = RepackError || std.mem.Allocator.Error;
 
-/// Returns bytes of temporary backing for one scanline, its packets and any component plane. The
-/// same reservation works for a complete picture, a stream or repacking with this layout.
+/// Returns the temporary byte count for one row or column and its packet buffers. Use the same
+/// layout, packet mode and limits when writing. Header and pixel values are checked separately.
 pub fn scratchBytes(layout: ScanLayout, packets: PacketMode, limits: Limits) PlanError!usize {
     const plan: EncodingPlan = try .init(layout, packets, limits, 1, 0);
     return plan.scanline.scratch_bytes;
 }
 
-/// Validates the picture and returns its exact encoded size. Scratch can change. The work allowance
-/// covers one pass. Into independently budgets validation and replay.
+/// Validates the picture and counts all file bytes, including the header. Keep the pixels and
+/// options unchanged to use this size with into. Scratch can change. This call budgets one pass,
+/// while into requires a work allowance for two.
 pub fn encodedSize(image: ImageInput, scratch: []u8, options: Options) Error!usize {
     const raster: Raster = try .init(image, options.quantization);
     const picture = try prepareImage(image, options, 1);
@@ -83,25 +85,26 @@ pub fn encodedSize(image: ImageInput, scratch: []u8, options: Options) Error!usi
     return render(picture, raster, scratch, null);
 }
 
-/// Encodes into disjoint caller storage. Every error preserves the destination. Success writes its
-/// returned prefix and preserves spare capacity. Scratch can change. When the upper bound fits the
-/// destination and policy, preflight checks samples without counting packets.
+/// Returns the part of destination containing the file. Spare capacity stays untouched and every
+/// error preserves the entire destination. Scratch can change. Keep both full buffers separate from
+/// each other, the input pixels, the metadata records and their text.
 pub fn into(image: ImageInput, destination: []u8, scratch: []u8, options: Options) IntoError![]u8 {
     const raster: Raster = try .init(image, options.quantization);
     const picture = try prepareImage(image, options, 2);
     return encodeInto(picture, raster, destination, scratch);
 }
 
-/// Allocates the picture using one encoding pass and a bounded provisional destination. Scratch is
-/// released before return. Free the exact returned slice with the same allocator.
+/// Allocates the file and temporary storage. The encoder reserves room for the output before
+/// writing and releases scratch before returning. Free the returned slice with the same allocator.
 pub fn alloc(allocator: std.mem.Allocator, image: ImageInput, options: Options) AllocError![]u8 {
     const raster: Raster = try .init(image, options.quantization);
     const picture = try prepareImage(image, options, 1);
     return allocate(allocator, picture, raster, null);
 }
 
-/// Allocates the picture using disjoint caller scratch. The allocator supplies only the result.
-/// Free the exact returned slice with the same allocator.
+/// Allocates the file and borrows reusable scratch sized by scratchBytes. Keep scratch separate
+/// from the input pixels, the metadata records and their text. Free the exact returned slice with
+/// the same allocator.
 pub fn allocWithScratch(
     allocator: std.mem.Allocator,
     image: ImageInput,
@@ -113,15 +116,18 @@ pub fn allocWithScratch(
     return allocate(allocator, picture, raster, scratch);
 }
 
-/// Returns the exact repacked byte count after verifying the complete source. Scratch can change.
+/// Checks every source packet and the end of the file while counting the new file bytes. Size
+/// scratch with scratchBytes using the source layout and the requested output settings. Scratch can
+/// change.
 pub fn repackedSize(source: Source, scratch: []u8, options: RepackOptions) RepackError!usize {
     const picture = try prepareSource(source, options, 1);
     try checkStorage(picture, source, scratch, &.{});
     return render(picture, source, scratch, null);
 }
 
-/// Rewrites only the packets, preserving the source's exact stored words and header bytes,
-/// including record order and any legacy header form. Every error preserves the destination.
+/// Returns the written prefix of destination. The original header bytes and four-byte pixels are
+/// preserved. Keep the entire source, destination and scratch slices separate. On failure the
+/// destination stays unchanged, but scratch can change.
 pub fn repackInto(
     source: Source,
     destination: []u8,
@@ -132,8 +138,8 @@ pub fn repackInto(
     return encodeInto(picture, source, destination, scratch);
 }
 
-/// Allocates a repacked picture with unchanged stored words and header. Free the exact returned
-/// slice with the same allocator.
+/// Allocates a complete file with the original header and four-byte pixels. The result is
+/// independent of the source. Free the returned slice with the same allocator.
 pub fn repackAlloc(
     allocator: std.mem.Allocator,
     source: Source,

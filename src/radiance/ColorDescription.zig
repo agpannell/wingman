@@ -1,6 +1,6 @@
-//! The meaning of a decoded Radiance sample triple. Basis identifies the components, transfer
-//! describes their relationship to light, and units reflect the selected exposure and correction
-//! policy. This value has no borrowed backing.
+//! Describes the three numbers in each decoded pixel. Check `basis` for the meaning of each
+//! component, `transfer` before doing arithmetic with light, and `units` before comparing
+//! brightness across pictures. A copy can outlive both the source and the decoded pixels.
 
 /// RGB primaries or CIE 1931 XYZ.
 basis: Basis,
@@ -9,7 +9,8 @@ transfer: Transfer,
 /// Brightness scale of the decoded values.
 units: Units,
 
-/// The component basis of a Radiance sample triple.
+/// The color coordinates of the result. These can differ from the file's components when the caller
+/// selects a target color space.
 pub const Basis = union(enum) {
     /// Three RGB components using these chromaticities.
     rgb: Primaries,
@@ -17,7 +18,8 @@ pub const Basis = union(enum) {
     xyz,
 };
 
-/// CIE 1931 chromaticities. Each pair is in x, y order.
+/// The colors represented by the red, green and blue channels and their reference white. Each pair
+/// gives CIE 1931 x and y coordinates, which describe color independently of brightness.
 pub const Primaries = struct {
     /// Red primary.
     red: [2]f64,
@@ -28,7 +30,8 @@ pub const Primaries = struct {
     /// White point that unit RGB represents.
     white: [2]f64,
 
-    /// Default Radiance picture primaries and equal-energy white.
+    /// Used for RGBE input without a PRIMARIES record. The equal-energy white has equal X, Y and Z
+    /// components.
     pub const radiance: Primaries = .{
         .red = .{ 0.640, 0.330 },
         .green = .{ 0.290, 0.600 },
@@ -39,15 +42,17 @@ pub const Primaries = struct {
 
 /// How a sample relates to linear light.
 pub const Transfer = union(enum) {
-    /// The components describe linear light.
+    /// Doubling a component represents twice as much light in that component.
     linear,
-    /// Values retain an uninterpreted, non-unit GAMMA declaration.
+    /// The producer declared this non-unit GAMMA. The decoder kept the values without applying a
+    /// power. Check the producer's convention before treating them as linear.
     producer_gamma: f64,
 };
 
 /// Brightness scale after applying the selected correction policy.
 pub const Units = enum {
-    /// The file's scale, including any exposure and color corrections already applied.
+    /// Exposure and color corrections remain in the values, even if the component basis changed.
+    /// Check the source metadata before comparing brightness across files.
     stored,
     /// Original Radiance RGB scale in watts per square meter per steradian.
     radiometric,

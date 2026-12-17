@@ -16,16 +16,20 @@ const testing = std.testing;
 pub const RowReader = @import("RowReader.zig");
 pub const StreamDecoder = @import("StreamDecoder.zig");
 
-/// Interpretation of decoded values. By default the file's components and brightness are kept.
+/// Choose how to interpret the stored samples. By default, decoding keeps the original components
+/// and any brightness adjustments. When requested, the decoder first converts values to linear
+/// light, then removes corrections in the source channels and finally converts to the target color
+/// space. The result's `color` describes the returned pixels.
 pub const Options = struct {
-    /// Desired component basis.
+    /// Which three components to return for each pixel.
     target: Target = .stored,
     /// How to interpret a non-unit producer GAMMA declaration.
     gamma: Gamma = .preserve,
     /// Whether to undo the file's cumulative exposure and channel multipliers.
     corrections: Corrections = .stored,
-    /// Optional Sharp adaptation between different white points during a basis conversion. XYZ uses
-    /// equal-energy white for this purpose.
+    /// Select `.sharp` to map the source white to the target white during conversion. The default
+    /// `.none` leaves the source white unchanged in XYZ. XYZ uses equal-energy white for
+    /// adaptation.
     white_adaptation: enum { none, sharp } = .none,
 
     /// Component basis selection.
@@ -38,9 +42,11 @@ pub const Options = struct {
         rgb: ColorDescription.Primaries,
     };
 
-    /// Explicit producer-specific linearization policy. An absent or unit GAMMA is linear.
+    /// How the producer related stored values to linear light. Use a power only when you know the
+    /// producer's convention. A missing GAMMA or a value of one means linear light.
     pub const Gamma = enum {
-        /// Keep the producer values. Basis and correction changes require a linear policy.
+        /// Keep the expanded values. With a non-unit GAMMA, changing the basis or removing
+        /// corrections returns `NonlinearSamples` until you choose a linear interpretation.
         preserve,
         /// Treat the stored values as linear even with a non-unit declaration.
         assume_linear,
@@ -54,7 +60,8 @@ pub const Options = struct {
     pub const Corrections = enum {
         /// Keep exposure and color correction already applied to the stored image.
         stored,
-        /// Divide out exposure and per-component corrections in the source basis.
+        /// Divide each linear component by the product of EXPOSURE and its COLORCORR factor. The
+        /// result uses radiometric units for RGB or photometric units for XYZ.
         original,
     };
 };
@@ -67,11 +74,13 @@ pub const IntoOptions = struct {
     interpretation: Options = .{},
 };
 
-/// Required capacities for a complete output or a selected crop.
+/// Minimum slice lengths for a complete picture or crop. The destination holds floating-point
+/// pixels. Scratch holds one row or column in the file's four-byte format.
 pub const Requirements = struct {
-    /// Minimum destination length in three-component samples, including padding between rows.
+    /// Number of `[3]f32` elements through the last visible pixel. Count the gaps between rows but
+    /// no padding after the last row.
     destination_pixels: usize,
-    /// Minimum scratch length in four-byte stored samples for one encoded scanline.
+    /// Number of `[4]u8` elements for a full stored scanline, even when decoding a crop.
     scanline_pixels: usize,
 };
 
@@ -92,8 +101,9 @@ pub const IntoError = Error || error{DestinationTooSmall};
 /// A decode failure or an allocation failure.
 pub const AllocError = Error || std.mem.Allocator.Error;
 
-/// Sizes output and scratch without reading packets or preparing color conversion. A null region
-/// selects the whole image. Stride is measured in pixels and zero selects the output width.
+/// Checks geometry and storage limits without reading packets or preparing color conversion. Pass
+/// null for the whole picture. Use the same region and stride when decoding. A stride of zero packs
+/// the rows tightly. Otherwise, allow at least the selected width in pixels.
 pub fn requirements(
     source: Source,
     region: ?ImageRegion,
@@ -112,8 +122,9 @@ pub fn alloc(
     return allocateImage(allocator, source, null, options);
 }
 
-/// Allocates the image using disjoint caller scratch for its stored scanline. The allocator
-/// supplies only the result. The workspace may be reused after the call.
+/// Allocates only the returned image. Supply at least `source.header.layout.scanlineLength()`
+/// scratch elements separate from the encoded bytes. You can reuse scratch immediately after the
+/// call. Release the image with the same allocator using `DecodedImage.deinit`.
 pub fn allocWithScratch(
     allocator: std.mem.Allocator,
     source: Source,
@@ -123,8 +134,9 @@ pub fn allocWithScratch(
     return allocateImage(allocator, source, scratch, options);
 }
 
-/// Decodes the whole picture into caller storage. As with regionInto, every error preserves the
-/// destination. On success, row padding and spare capacity are preserved.
+/// Decodes the whole picture without allocating. The returned view borrows only `destination`. Keep
+/// the full source, destination and scratch slices separate. Every error preserves the destination
+/// but may change scratch. Success preserves row padding and spare capacity.
 pub fn into(
     source: Source,
     destination: [][3]f32,
@@ -134,10 +146,11 @@ pub fn into(
     return decodeInto(source, null, destination, scratch, options);
 }
 
-/// Decodes a nonempty top-left source rectangle. All packets are checked. Only selected samples
-/// undergo color interpretation. Source, destination and scratch must stay live and disjoint. On
-/// error, the destination is preserved and scratch may change. Success preserves destination
-/// padding and spare capacity.
+/// Decodes a rectangle measured from the top left, regardless of file order. The returned view
+/// starts at the first selected pixel and borrows only `destination`. Keep all three slices
+/// separate, including unused capacity. The decoder checks every packet but converts only the
+/// selected pixels. Failure preserves the destination and can change scratch. Success leaves row
+/// padding and spare capacity untouched.
 pub fn regionInto(
     source: Source,
     region: ImageRegion,
@@ -195,10 +208,11 @@ fn decodeInto(
     try checkDestination(source, destination, scratch);
 
     var scanlines = try source.scanlines(scratch);
+    // Check the whole picture before touching caller pixels. Starting both passes from the same
+    // iterator state lets us reuse one scanline instead of staging a second image.
     var replay = scanlines;
     try rasterize(&scanlines, output, &converter, null);
     const pixels = destination[0..output.sizes.destination_pixels];
-    // Replay uses the input, interpretation and workspace that already passed validation.
     rasterize(&replay, output, &converter, pixels) catch unreachable;
     return .{
         .width = output.selection.region.width,

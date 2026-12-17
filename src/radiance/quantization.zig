@@ -28,8 +28,9 @@ const upper_limit_bits = @as(u32, @bitCast(@as(f32, 0x1p127)));
 const sign_bit = @as(u32, 1) << 31;
 const shared_exponent_bias = 128;
 
-/// Converts a single stored triple to an exact RGBE or XYZE word. Negative zero is zero. A nonblack
-/// result has at least one mantissa of 128 or more.
+/// Packs one RGB or XYZ pixel into four bytes. The largest component sets the scale for all three,
+/// so small components can lose precision. Negative zero is zero. A nonblack result has at least
+/// one component byte of 128 or more.
 pub fn quantize(samples: [3]f32, policy: Quantization) Error![4]u8 {
     const values: Float3 = samples;
     const maximum = try maximumBits(values);

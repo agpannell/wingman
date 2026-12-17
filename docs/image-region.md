@@ -78,7 +78,7 @@ A small crop can still require reading or validating the entire file.
 | --- | --- | --- |
 | [PNG](png.md#decode-a-crop) | Pass the rectangle to `Source.decodeRegionInto` or `decode.regionInto`. | 16 consecutive RGBA samples, each `u8` or `u16`. |
 | [JPEG](jpeg-decoding.md#reuse-a-buffer-for-a-crop) | Set `decode.RgbaOptions.region` for `rgbaAlloc` or `rgbaInto`. | Four RGBA pixels, each `[4]u8` or `[4]u16`. |
-| Radiance | Pass the rectangle to `decode.requirements` and `decode.regionInto`. | Four `[3]f32` pixels in the chosen color basis. |
+| [Radiance](radiance-decoding.md#decode-a-crop-with-padding) | Pass the rectangle to `decode.requirements` and `decode.regionInto`. | Four `[3]f32` pixels in the chosen color basis. |
 
 JPEG and Radiance allow extra space between output rows. The *stride* is the
 distance in pixels from one row's start to the next. A stride of zero requests
@@ -87,7 +87,7 @@ position 2 is padding, and K and L occupy positions 3 and 4.
 
 ### Match rows to the source
 
-[PNG](png-rows.md), [JPEG](jpeg-rows.md) and Radiance
+[PNG](png-rows.md), [JPEG](jpeg-rows.md) and [Radiance](radiance-rows.md)
 row readers report the source coordinates of each row's first pixel.
 Subtract the crop's origin to find where the row belongs in the output.
 

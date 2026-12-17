@@ -1,122 +1,124 @@
 # Radiance HDR
 
-Radiance pictures store light intensities in four bytes per pixel for uses such as environment
-lighting and rendered HDR images. RGBE stores red, green and blue mantissas. XYZE uses the same
-layout for CIE XYZ. Both use one exponent byte shared by the three components. The resolution
-record describes dimensions and which rows or columns the file stores first.
-[Radiance picture format](https://radsite.lbl.gov/radiance/refer/filefmts.pdf#page=28).
+A high dynamic range (HDR) picture can record a dim room and the bright
+sky outside its window in the same image. A renderer can use those
+intensities to light a scene. Values above 1 are useful here, so
+Wingman returns floating-point numbers for each pixel.
 
-Run `zig build radiance-example` to write a small RGBE picture, open its header and verify the
-decoded pixels. [Executable example](../examples/radiance.zig).
+Use `@import("wingman").radiance` to inspect, read or write a
+[Radiance picture](https://radsite.lbl.gov/radiance/refer/filefmts.pdf#page=28).
 
-| Task | Public API |
-| --- | --- |
-| Inspect an immutable picture and its original header records | `Source.open`, `Source.records` |
-| Recover exact four-byte samples in file order | `Source.scanlines` |
-| Decode a whole image or a crop | `decode.alloc`, `decode.into`, `decode.regionInto` |
-| Consume rows from complete or incremental input | `decode.RowReader`, `decode.StreamDecoder` |
-| Write floating-point pixels as a picture | `ImageInput`, `encode.alloc`, `encode.into` |
-| Write one file-order scanline at a time | `encode.StreamEncoder` |
-| Re-encode packets while preserving the header and words | `encode.repackAlloc`, `encode.repackInto` |
+## Read your first picture
 
-## Inspect and decode
+This test builds a two-pixel picture directly from its bytes. The
+text at the start describes the picture. The blank line ends the
+header records. The resolution line `-Y 1 +X 2` says there is one
+row with two pixels, read from left to right.
 
-`Source.open` checks the header and resolution record. Keep its encoded bytes live and unchanged
-while using the source, its record slices or its raw scanline iterator. `Source.header` copies the
-layout and numeric metadata. `Source.Options.assume_legacy_rgbe` accepts missing `FORMAT` only
-for an identified `RADIANCE` or `RGBE` header. A complete decode or a scanline traversal through
-`null` verifies the packet stream and exact end of the picture.
-
-`decode.alloc` returns a tightly packed, top-left raster of `[3]f32` pixels. Release it with
-`DecodedImage.deinit` and the allocator that created it. For reusable storage, ask
-`decode.requirements` for the destination and raw scanline lengths in pixels. A caller-buffer
-decode preserves the destination on failure and leaves row padding and spare capacity untouched.
-Cropping checks every packet and converts only the selected pixels.
+Run it with the [package setup](../README.md#use-it-in-a-project).
 
 ```zig
 const std = @import("std");
-const wingman = @import("wingman");
-const radiance = wingman.radiance;
+const radiance = @import("wingman").radiance;
 
-pub fn loadCrop(
-    allocator: std.mem.Allocator,
-    bytes: []const u8,
-    region: wingman.ImageRegion,
-    pixels: [][3]f32,
-) !radiance.DecodedImage.View {
-    const source = try radiance.Source.open(bytes, .{});
-    const sizes = try radiance.decode.requirements(source, region, 0);
-    const scratch = try allocator.alloc([4]u8, sizes.scanline_pixels);
-    defer allocator.free(scratch);
-    return radiance.decode.regionInto(source, region, pixels, scratch, .{});
+test "read a bright pixel and a black pixel" {
+    const header = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n";
+    const picture = header ++ [_]u8{ 128, 32, 16, 130, 0, 0, 0, 0 };
+    const source = try radiance.Source.open(picture, .{});
+    try std.testing.expectEqual(2, source.header.layout.width);
+    try std.testing.expectEqual(1, source.header.layout.height);
+
+    const allocator = std.testing.allocator;
+    var image = try radiance.decode.alloc(allocator, source, .{});
+    defer image.deinit(allocator);
+    const bright = [3]f32{ 128.5 / 64.0, 32.5 / 64.0, 16.5 / 64.0 };
+    try std.testing.expectEqual(bright, image.pixels[0]);
+    try std.testing.expectEqual([3]f32{ 0, 0, 0 }, image.pixels[1]);
 }
 ```
 
-The crop view borrows `pixels` independently of the temporary scanline. Supply at least
-`sizes.destination_pixels` triples. A stride of zero packs the rows tightly. The pixel at
-`region.x, region.y` becomes the first pixel of the returned view.
+### Why four bytes become three numbers
+
+In **RGBE**, the first three bytes give red, green and blue values.
+The fourth, E, is an exponent that sets the scale for all three.
+There is no alpha channel. **XYZE** uses the same packing for X, Y
+and Z, the three components of the CIE XYZ color system.
+
+In the first pixel, the exponent 130 sets a step of 1/64. The red
+byte 128 represents an interval from 128/64 up to 129/64. Wingman
+returns its midpoint, 128.5/64, just over 2. The green and blue bytes
+use that same step. A brighter pixel can have a larger step, which
+leaves less precision for its weaker channels.
+
+For any nonzero exponent, each component expands to
+`(component_byte + 0.5) × 2^(exponent - 136)`. Even a zero component
+byte then gives a small positive value. A zero **exponent** makes
+the whole pixel black, as in the second pixel.
+
+From a checkout, run `zig build radiance-example` to
+[write and read these intensities](../examples/radiance.zig).
+
+## Choose a workflow
+
+| What you need | Where to start |
+| --- | --- |
+| Dimensions, exposure or original header lines | [Inspect a picture](radiance-inspection.md) |
+| Exact four-byte pixels in file order | [Read stored scanlines](radiance-inspection.md#read-stored-scanlines) |
+| A complete image or a crop in your own memory | [Decode a picture or crop](radiance-decoding.md) |
+| A different color space or brightness scale | [Interpret stored color](radiance-color.md) |
+| One row at a time or input arriving in pieces | [Consume rows](#consume-rows) |
+| A new picture or a change in packet storage | [Write or repack](#write-or-repack) |
+| Bounds on memory and work | [Resource limits](#resource-limits) |
+
+## Inspect and decode
+
+`Source.open` borrows the input bytes. Keep them alive and unchanged
+through decoding. [Header inspection](radiance-inspection.md) can
+succeed even when the pixels are incomplete.
+
+Use `decode.alloc` for an image that owns its pixels. If you already
+have memory for the output, use `decode.into` for the whole picture
+or `decode.regionInto` for a crop. [Decode a picture or crop](radiance-decoding.md)
+shows how to size both buffers and read the result one row at a time.
 
 ## Interpret stored color
 
-By default, decoded samples preserve the file's component basis and brightness. Each nonblack
-component expands to the midpoint `(mantissa + 0.5) * 2^(exponent - 136)`. An exponent byte of
-zero produces black. RGBE with omitted primaries uses the Radiance defaults.
-
-`decode.Options` lets the caller choose a target basis, how to interpret a producer's `GAMMA`
-record, and whether to undo cumulative `EXPOSURE` and `COLORCORR`. Undoing corrections divides
-by their factors in the source basis after any requested linearization. A conversion between
-different white points can use Sharp adaptation. The returned `ColorDescription` identifies the
-basis, transfer and units. Explicit conversion can yield signed values and reports finite-range
-failures. [Radiance RGB and XYZ conversion](https://radsite.lbl.gov/radiance/man_html/ra_xyze.1.html).
+The default decoder keeps the file's color components and brightness
+adjustments. Check `image.color` before comparing pictures or adding
+their light together. [Interpret Radiance color](radiance-color.md)
+shows how to handle gamma, undo exposure and channel adjustments,
+and convert between RGB and XYZ.
 
 ## Consume rows
 
 `Source.scanlines` yields exact stored words from one encoded row or column at a time.
 `ScanLayout.rasterPosition` maps its scanline and sample indices to top-left coordinates.
-`decode.RowReader` instead lends left-to-right floating-point rows from an opened source. Size
-its backing with `RowReader.requirements` and use each row before calling `next` again.
 
-When the file stores rows, the reader can lend them as it decodes them. Their `y` coordinates
-follow the file's vertical direction and the rows are provisional until verification reaches
-the end. When the file stores columns, the reader accumulates the selected rectangle and lends
-top-to-bottom rows after it verifies the boundary.
+To read floating-point pixels from an opened picture, follow
+[Read one row at a time](radiance-rows.md). It shows how to size
+the buffers, place a crop and tell when the file has passed validation.
 
-For disposable fragments, reset a `decode.StreamDecoder` with scratch for the longest split
-header line, including its terminator. Call `step` and retire the accepted prefix reported in
-`consumed`. Resubmit any unconsumed suffix. At `need_storage`, supply disjoint scanline and pixel
-backing through `setStorage`. A final fragment can include data or be empty. Continue through
-row events to `complete` to verify physical EOF. Row views expire at the next advance.
+If the file arrives in pieces, [decode input fragments](radiance-streaming.md)
+with `decode.StreamDecoder`. Keep the bytes it has yet to consume and
+continue until it reports `complete`.
 
 ## Write or repack
 
-Describe top-left row-major samples with `ImageInput`. Its layout selects file order and its
-basis selects RGBE or XYZE. Float input must be finite and nonnegative, with each value below 2^127.
-Metadata declares the color and brightness the supplied samples already have. The default
-black cutoff is the Radiance cutoff at 1e-32. Use `encode.Quantization.full_range` to preserve
-greatest components down to 2^-128.
+To save floating-point pixels, [write a Radiance picture](radiance-writing.md).
+The guide builds the two-pixel example above, explains the precision
+of the stored values and shows how to reuse output buffers.
 
-The default traversal is `-Y +X`. Automatic packet selection uses component RLE for scanlines
-17 through 32767 pixels long and flat storage elsewhere. Explicit component RLE also supports
-lengths from 8 through 16. Flat and legacy RLE can write wider scanlines under the selected
-limits. The packet mode stays uniform throughout the picture.
+If you produce pixels a row or column at a time,
+[write scanlines to a writer](radiance-scanlines.md). Supply them in
+file order and check the picture before flushing the writer.
 
-Use `encode.scratchBytes` to size workspace and `encode.encodedSize` for the exact byte count.
-`encode.alloc` returns an exact-length allocation after encoding into a bounded reservation.
-Free the returned bytes with the original allocator. `encode.into` preserves the destination
-on failure and returns the used prefix on success.
-
-`encode.StreamEncoder` sends complete rows or columns in file order to a caller's
-`std.Io.Writer`. It validates each scanline before writing it. An I/O failure can leave a prefix
-and ends the session. `finish` checks that the declared number of scanlines was supplied. The
-caller flushes the writer.
-
-Use repacking to change packet coding while keeping the original header, record order and exact
-stored words. When a flat or legacy literal would be interpreted as a packet marker, the repack
-reports `ReservedPacketMarker`. Component RLE can represent those words at supported lengths.
+To change compression while keeping the original header and every
+four-byte pixel, [repack an existing picture](radiance-repacking.md).
 
 ## Resource limits
 
-`Limits` bounds dimensions, encoded and decoded sizes, header bytes and record count, scratch and
-work. Stage scratch separately from immutable input and caller output. Work counts bytes and
-codec passes, including verification before a transactional write. Header inspection can succeed
-before a later packet or color failure. [Limit fields](../src/radiance/Limits.zig).
+Set `radiance.Limits` to bound memory and work. A successful
+[header inspection](radiance-inspection.md#check-inspection-limits-and-errors)
+can still leave too little room for [decoded pixels and scratch](radiance-decoding.md#check-memory-and-work-limits).
+A zero limit permits no use of that resource.
+[All limit fields](../src/radiance/Limits.zig).

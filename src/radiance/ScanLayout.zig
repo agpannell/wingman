@@ -97,13 +97,15 @@ pub fn scanlineLength(self: ScanLayout) u32 {
     return if (self.order.scanlines == .rows) self.width else self.height;
 }
 
-/// Exact number of pixels before applying storage limits. Both u32 extents fit in the product.
+/// Exact number of pixels before applying storage limits. The product of two u32 dimensions fits in
+/// u64.
 pub fn pixelCount(self: ScanLayout) u64 {
     return @as(u64, self.width) * self.height;
 }
 
-/// Maps a zero-based encoded scanline and offset within it to the top-left raster. Returns null
-/// when either index is outside the image.
+/// Maps a file scanline and a pixel within it to coordinates measured from the top left. Both
+/// inputs start at zero. For `+X 4 +Y 3`, the first column runs from bottom to top, so `(0, 0)`
+/// maps to `(0, 2)`. Returns null if either input is out of range.
 pub fn rasterPosition(self: ScanLayout, scanline: u32, pixel: u32) ?Position {
     if (scanline >= self.scanlineCount() or pixel >= self.scanlineLength()) return null;
     const columns = self.order.scanlines == .columns;

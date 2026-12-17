@@ -1,11 +1,14 @@
-//! Radiance HDR pictures store RGB or CIE XYZ intensities using three mantissas and a shared
-//! exponent per pixel. Floating-point decodes recover each stored bin's midpoint.
+//! Radiance HDR pictures can represent dim and bright light in the same image. Each pixel stores
+//! three color values and one shared scale in four bytes. RGBE uses red, green and blue. XYZE uses
+//! the three components of CIE XYZ.
 //!
-//! `Source` borrows a picture for header inspection and exact stored scanlines. The `decode`
-//! namespace produces top-left images, crops or borrowed logical rows from complete or fragmented
-//! input. The caller chooses whether to preserve stored color values or interpret exposure,
-//! transfer and basis. The `encode` namespace writes a borrowed `ImageInput`, repacks exact stored
-//! samples or sends file-order scanlines to a caller's writer.
+//! Start with `Source.open` to inspect a header. Use `decode.alloc` for floating-point pixels
+//! arranged in rows from the top left. Use `Source.scanlines` for the exact four-byte samples in
+//! file order, which can run down columns or along rows.
+//!
+//! The `decode` namespace also supports crops, borrowed rows and fragmented input. The `encode`
+//! namespace writes floating-point pictures, accepts scanlines or repacks stored samples without
+//! changing them.
 
 pub const ColorDescription = @import("radiance/ColorDescription.zig");
 pub const decode = @import("radiance/decode.zig");

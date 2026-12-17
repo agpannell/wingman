@@ -1,6 +1,6 @@
-//! Writes a Radiance picture as successive scanlines in declared file order. The caller owns the
-//! destination writer, its backing and any flushing. The encoder borrows one scanline workspace and
-//! validates each complete row or column before writing its packets.
+//! Writes one complete row or column at a time to a borrowed writer. Supply both the scanlines and
+//! their pixels in the order specified by the layout. Call finish to check the picture, then flush
+//! the writer yourself.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
@@ -17,15 +17,16 @@ const testing = std.testing;
 
 /// Writer borrowed until finish or the end of use.
 writer: *std.Io.Writer,
-/// Internal pixel, packet and work admission state.
+/// Layout, packet mode and resource limits fixed by init.
 plan: EncodingPlan,
-/// Complete offered workspace. Only the required prefix is used.
+/// Borrowed workspace for one scanline. Keep the full slice separate from input and output.
 scratch: []u8,
 /// Shared-exponent quantization policy for float input.
 quantizer: quantization.Quantization,
 /// Number of declared scanlines still to supply.
 remaining: u32,
-/// Header and complete packet bytes handed to the writer.
+/// Bytes accepted for the header and complete scanlines. This excludes any partial scanline left by
+/// a writer failure and does not indicate how many bytes have been flushed.
 written: usize,
 /// An I/O failure ends the picture because the writer may have accepted a partial scanline.
 failed: bool = false,
@@ -52,9 +53,10 @@ pub const WriteStoredError = ScanlineError || ScanlineEncoder.StoredError;
 /// Picture ended early, or its writer has failed.
 pub const FinishError = std.Io.Writer.Error || error{IncompletePicture};
 
-/// Adopts disjoint caller scratch sized by encode.scratchBytes and writes a checked header. Keep
-/// the writer, its backing and workspace live and disjoint throughout this operation. Metadata
-/// records may retire after this call. An I/O error can leave a header prefix.
+/// Checks the layout, metadata and buffers, then writes the header. A writer error can leave part
+/// of the header in the output. Size scratch with encode.scratchBytes. Keep the writer, its buffer
+/// and scratch alive and separate throughout encoding. The metadata records and their text are
+/// borrowed only for this call.
 pub fn init(
     writer: *std.Io.Writer,
     layout: ScanLayout,
@@ -89,9 +91,10 @@ pub fn init(
     };
 }
 
-/// Quantizes one complete scanline in file order. Input and workspace must be disjoint. A sample,
-/// length, resource or overlap refusal leaves this scanline pending. A writer failure can leave a
-/// packet prefix and ends the session.
+/// Quantizes one row or column in file order. Supply exactly layout.scanlineLength() pixels
+/// separate from scratch, the writer and its buffer. You can reuse the pixels on return. Validation
+/// errors leave this scanline pending. A writer failure can leave a partial scanline in the output
+/// and ends the session.
 pub fn writeScanline(self: *StreamEncoder, pixels: []const [3]f32) WriteError!void {
     try self.checkInput(pixels.len, std.mem.sliceAsBytes(pixels));
     var scanline: ScanlineEncoder = .init(self.plan.scanline, self.scratch);
@@ -102,9 +105,10 @@ pub fn writeScanline(self: *StreamEncoder, pixels: []const [3]f32) WriteError!vo
     try self.writePackets(scanline.encode());
 }
 
-/// Writes exact stored words in file order, including noncanonical black samples. Flat and legacy
-/// modes refuse words that would be interpreted as packet markers. Length, retry and I/O behavior
-/// match writeScanline.
+/// Writes a row or column of four-byte RGBE or XYZE pixels without quantizing them. Even the
+/// component bytes of a black pixel with exponent zero are preserved. Flat and legacy modes reject
+/// words that resemble packet markers. The input lifetime, order and retry rules are the same as
+/// for writeScanline.
 pub fn writeStoredScanline(self: *StreamEncoder, words: []const [4]u8) WriteStoredError!void {
     try self.checkInput(words.len, std.mem.sliceAsBytes(words));
     var scanline: ScanlineEncoder = .init(self.plan.scanline, self.scratch);
@@ -113,8 +117,8 @@ pub fn writeStoredScanline(self: *StreamEncoder, words: []const [4]u8) WriteStor
     try self.writePackets(scanline.encode());
 }
 
-/// Confirms that every declared scanline was supplied. An incomplete picture can still accept
-/// scanlines and finish later. The caller flushes the writer.
+/// Checks that the writer accepted every scanline. After IncompletePicture, supply the missing
+/// scanlines and try again. This call writes no bytes and leaves flushing to the caller.
 pub fn finish(self: *const StreamEncoder) FinishError!void {
     if (self.failed) return error.WriteFailed;
     if (self.remaining != 0) return error.IncompletePicture;

@@ -43,6 +43,8 @@ pub fn prepare(header: Source.Header, options: Options) PrepareError!SampleConve
         options.white_adaptation == .sharp,
     );
     const gamma = header.metadata.gamma orelse 1;
+    // A GAMMA record alone does not tell us which power the producer used. We can pass the values
+    // through, but mixing channels or reversing exposure requires linear light.
     if (gamma != 1 and options.gamma == .preserve) {
         if (conversion != null or options.corrections == .original) {
             return error.NonlinearSamples;
@@ -166,6 +168,8 @@ fn reciprocalProduct(first: f64, second: f64) PrepareError!f64 {
 
 const identity_matrix: Matrix = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
 const equal_energy = Primaries.radiance.white;
+// Radiance uses 179 lumens per watt to relate its RGB scale to the luminance of XYZ white. Apply
+// this factor only when crossing between the two scales.
 const white_efficacy = 179.0;
 
 fn basisMatrix(source: Basis, target: Basis, adapt_white: bool) PrepareError!?Matrix {
