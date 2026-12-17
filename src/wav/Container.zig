@@ -1,8 +1,11 @@
-//! Header-admitted RIFF/WAVE or RF64 container. Construct with parse and keep the complete source
-//! unchanged while borrowed, preserving the admitted field values. Later chunk extents remain
-//! fallible during traversal. Each active RF64 iterator needs exclusive caller scratch; small
-//! directories scan directly, while larger directories sort lazily by ID and authored ordinal to
-//! preserve repeated-ID consumption.
+//! Inspect a RIFF/WAVE or RF64 file without decoding audio. Call
+//! [parse](#wingman.wav.Container.parse) to check the outer header, then
+//! [iterator](#wingman.wav.Container.iterator) to visit chunks. Later chunks can still be
+//! malformed. Keep the file bytes unchanged while using any borrowed data.
+//!
+//! RF64 can move large chunk sizes into a directory. Each active pass needs its own
+//! [scratchCount](#wingman.wav.Container.scratchCount) entries to track which sizes it has already
+//! used.
 
 const std = @import("std");
 const riff = @import("../riff.zig");
@@ -12,15 +15,17 @@ const Container = @This();
 
 /// Complete borrowed container, including the outer header and word padding.
 source: []const u8,
-/// First traversed chunk offset; RF64 traversal begins after its required `ds64`.
+/// Byte offset of the first chunk visited. RF64 starts after the required ds64 directory.
 chunks_start: usize,
-/// Validated borrowed RF64 metadata, or null for RIFF.
+/// Copied RF64 sizes and a borrowed directory, or null for RIFF.
 rf64: ?Rf64Metadata,
 
 /// Malformed WAVE/RF64 framing, metadata, chunk extents or replacement-size consumption.
 pub const Error = error{InvalidWave};
 
-/// RF64 `ds64` metadata. The directory borrows complete twelve-byte records from the source.
+/// Values from the first RF64 chunk, ds64. A 32-bit field of 0xffffffff is a sentinel that requests
+/// a replacement. Explicit lengths take precedence. Repeated chunk IDs consume matching table
+/// records in file order.
 pub const Rf64Metadata = struct {
     /// Replacement container length minus eight, used only when the outer u32 size is a sentinel.
     riff_size: u64,
@@ -28,7 +33,7 @@ pub const Rf64Metadata = struct {
     data_size: u64,
     /// Decoded frame count used by complete-file decoding when an ADPCM fact count is a sentinel.
     frame_count: u64,
-    /// Borrowed twelve-byte records: four ID bytes followed by a little-endian u64 length.
+    /// Borrowed records of four ID bytes followed by a little-endian u64 length.
     table: []const u8,
 };
 
@@ -38,9 +43,9 @@ pub fn scratchCount(self: Container) usize {
     return if (self.rf64) |sizes| sizes.table.len / 12 else 0;
 }
 
-/// Starts an exclusive traversal using at least scratchCount() entries. Capacity/overlap failures
-/// precede clearing. Extra entries are untouched. Retire the pass before reusing its used scratch;
-/// copying an active iterator does not create independent state.
+/// Starts a pass with at least scratchCount() entries. Only the required entries are used.
+/// Insufficient space or overlap with the file leaves the entries untouched. Keep them exclusive to
+/// this pass. Copying the iterator shares its scratch.
 pub fn iterator(
     self: Container,
     directory_index: []Iterator.IndexEntry,
@@ -53,9 +58,9 @@ pub fn iterator(
     return .{ .container = self, .offset = self.chunks_start, .directory_index = scratch };
 }
 
-/// Validates the outer size and mandatory first RF64 directory without allocation. Later chunk
-/// boundaries remain fallible during iterator traversal. The source must contain exactly one
-/// container, without trailing bytes.
+/// Checks that the slice contains exactly one WAVE container with no trailing bytes. For RF64, also
+/// reads the first ds64 directory. The result borrows the file.
+/// [Iterator.next](#wingman.wav.Container.Iterator.next) checks each subsequent boundary.
 pub fn parse(source: []const u8) Error!Container {
     if (source.len < 12 or (!std.mem.eql(
         u8,
@@ -86,10 +91,9 @@ pub fn parse(source: []const u8) Error!Container {
     return .{ .source = source, .chunks_start = chunks_start, .rf64 = rf64 };
 }
 
-/// One mutable traversal borrowing its Container's source and the caller's scratch. Construct with
-/// `Container.iterator`; copying an active iterator shares its scratch and does not create an
-/// independent traversal. Traversal methods manage all fields; leave them unchanged while the pass
-/// is active.
+/// Walks top-level chunks in file order. Start with [iterator](#wingman.wav.Container.iterator).
+/// Let the methods manage all fields and scratch entries. Use a separate scratch buffer for each
+/// simultaneous pass.
 pub const Iterator = struct {
     /// Insufficient directory scratch or overlap with the borrowed source.
     pub const InitError = error{ InsufficientScratch, OverlappingStorage };
@@ -105,7 +109,7 @@ pub const Iterator = struct {
         next_match: u32 align(1),
     };
 
-    /// Borrowed header-admitted container used by this pass.
+    /// Container being traversed. Its source still borrows the file.
     container: Container,
     /// Current chunk offset, advanced only after a successful `next` call.
     offset: usize,
@@ -126,10 +130,9 @@ pub const Iterator = struct {
         return .{ .id = chunk.id, .data = chunk.data, .padding = chunk.padding };
     }
 
-    /// Reports consumption of an encoded RF64 directory ordinal, or null when out of range.
-    /// Ordinary chunk sizes and the separate data-size field do not consume table entries. This
-    /// iterator and its exclusive scratch must remain alive and unchanged by another pass. The
-    /// query allocates nothing and does not advance traversal.
+    /// Reports whether this pass consumed the RF64 table record at the given zero-based index.
+    /// Returns null outside the table. Explicit sizes and the separate data size consume no
+    /// records. This query leaves the iterator in place.
     pub fn tableEntryUsed(self: *const Iterator, ordinal: usize) ?bool {
         if (ordinal >= self.directory_index.len) return null;
         if (self.directory_index.len <= 32) {
@@ -149,9 +152,9 @@ pub const Iterator = struct {
         return position < self.directory_index[first].next_match;
     }
 
-    /// Restarts a successfully completed pass, retaining prepared directory ordering. The last pass
-    /// must have reached the container end without error. Keep the same immutable source and
-    /// exclusive scratch alive; after a failed pass, construct a fresh iterator instead.
+    /// Starts over after a successful pass reached the end. Resets size consumption and keeps any
+    /// prepared directory ordering. Keep the same file and exclusive scratch. After a failed next
+    /// call, construct a fresh iterator instead.
     pub fn restart(self: *Iterator) void {
         std.debug.assert(self.offset == self.container.source.len);
         self.offset = self.container.chunks_start;

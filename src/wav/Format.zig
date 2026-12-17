@@ -1,8 +1,10 @@
-//! Parsed WAVE sample representation, rate, channel count and optional speaker mask. Construct with
-//! parse and preserve its admitted metadata. Each encoding carries the raw codec description used
-//! for conversion; frame and block queries describe encoded geometry without validating samples or
-//! applying a file's fact prefix. Microsoft coefficient bytes borrow the immutable fmt payload.
-//! Copying this value copies that borrow. No allocation or cleanup is required.
+//! Describes how to interpret a WAVE data chunk. Pass the payload of the "fmt " chunk to
+//! [parse](#wingman.wav.Format.parse). Its four-byte name ends in a space. Use
+//! [frameCount](#wingman.wav.Format.frameCount) for one chunk or
+//! [decodeRequirements](#wingman.wav.decodeRequirements) for a whole file.
+//!
+//! Microsoft ADPCM prediction coefficients borrow the format payload. Keep those bytes unchanged
+//! while using any copy of the format. No cleanup is needed.
 
 const std = @import("std");
 const lpcm = @import("../lpcm.zig");
@@ -14,33 +16,34 @@ const testing = std.testing;
 
 /// Source frame rate in frames per second.
 sample_rate: u32,
-/// Raw extensible speaker mask; null for ordinary formats, zero for unspecified speakers.
+/// Raw extensible speaker mask. Null for ordinary formats, zero for unspecified speakers.
 channel_mask: ?u32 = null,
-/// Admitted codec and its complete sample or block description, including channel count.
+/// Codec and its complete sample or block description, including channel count.
 encoding: Encoding,
 
-/// InvalidWave is malformed format metadata; UnsupportedWave is an unimplemented encoding or
-/// admitted-profile choice.
+/// InvalidWave indicates malformed metadata. UnsupportedWave indicates an encoding or layout
+/// outside the reader's supported formats.
 pub const Error = error{ InvalidWave, UnsupportedWave };
 
 /// Incomplete encoded frames/blocks or a decoded frame count that cannot fit usize.
 pub const CountError = error{ InvalidWave, SizeOverflow };
 
-/// Encoded channel count. Decoding permits any nonzero extensible count; writePcm16 supports mono
-/// and stereo. Use @backingInt for frame width; admitted multichannel values need not have a named
-/// enum tag. This count carries no speaker-mask mapping.
+/// Number of samples in a frame. Use @backingInt to get the count. Extensible WAVE can have more
+/// than two channels, so handle unnamed values when switching on this enum. PCM16 writing accepts
+/// only mono and stereo.
 pub const Channels = enum(u16) { mono = 1, stereo = 2, _ };
 
-/// Validated representation selecting the conversion kernel. Only the active description applies.
+/// The active tag selects the sample or block description. Use
+/// [channels](#wingman.wav.Format.channels) to get the channel count for any tag.
 pub const Encoding = union(enum) {
-    /// Little-endian integer PCM or binary32 containers; conversion checks finite float values.
+    /// Little-endian integer PCM or binary32 containers. Conversion checks finite float values.
     lpcm: Lpcm,
     /// Eight-bit A-law or mu-law samples in interleaved channel order.
     g711: G711,
-    /// Complete Microsoft or IMA/DVI WAVE blocks; coefficient bytes remain borrowed.
+    /// Complete Microsoft or IMA/DVI WAVE blocks. Coefficient bytes remain borrowed.
     adpcm: adpcm.Format,
 
-    /// Channel layout and admitted raw LPCM representation.
+    /// Channel count and the storage format of each linear sample.
     pub const Lpcm = struct {
         /// Interleaved sample values per decoded frame.
         channels: Channels,
@@ -48,7 +51,7 @@ pub const Encoding = union(enum) {
         sample_format: lpcm.Format,
     };
 
-    /// Channel layout and admitted companding law.
+    /// Channel count and the rule for expanding each voice byte.
     pub const G711 = struct {
         /// Interleaved sample values per decoded frame.
         channels: Channels,
@@ -57,8 +60,8 @@ pub const Encoding = union(enum) {
     };
 };
 
-/// One independent encoded unit. LPCM/G.711 units represent one frame; ADPCM units are complete
-/// blocks containing seed headers and several frames.
+/// The smallest unit a data chunk can contain. LPCM and G.711 store one frame per unit. ADPCM
+/// stores complete blocks including their starting samples.
 pub const BlockLayout = struct {
     /// Complete encoded unit extent, including ADPCM headers.
     block_bytes: usize,
@@ -75,7 +78,8 @@ pub fn channels(self: Format) Channels {
     };
 }
 
-/// Returns the complete unit used for data-chunk admission and parallel partitioning.
+/// Returns the byte size and frame count of one unit. Each data chunk and each parallel job must
+/// contain whole units.
 pub fn blockLayout(self: Format) BlockLayout {
     return switch (self.encoding) {
         .lpcm => |pcm| .{
@@ -96,9 +100,10 @@ pub fn blockLayout(self: Format) BlockLayout {
     };
 }
 
-/// Counts complete decoded frames in one whole-frame or whole-block data chunk. ADPCM counts
-/// include encoded padding frames. Zero bytes return zero frames. This does not inspect sample
-/// bytes or apply a fact count; it describes geometry rather than successful sample conversion.
+/// Counts frames in one data chunk, including ADPCM padding. Zero bytes give zero frames. Checks
+/// for whole units without reading sample values or applying the file's fact count. For example,
+/// two blocks of nine frames can hold 18 frames even if the recording ends after 12. Use
+/// [decodeRequirements](#wingman.wav.decodeRequirements) for the number to play across all chunks.
 pub fn frameCount(self: Format, byte_count: usize) CountError!usize {
     // Parsing admitted codec geometry; each data chunk needs whole-unit and count checks.
     const layout = self.blockLayout();
@@ -108,9 +113,9 @@ pub fn frameCount(self: Format, byte_count: usize) CountError!usize {
     return std.math.mul(usize, blocks, layout.frames_per_block) catch error.SizeOverflow;
 }
 
-/// Admits one complete fmt payload without allocation or sample conversion. Extension coefficients
-/// are borrowed; speaker-mask metadata is copied when present. The result needs no cleanup. Data
-/// chunks, a container's fact count and output storage are admitted by complete-file decoding.
+/// Reads a complete format payload without its chunk header or padding. The result copies the
+/// speaker mask when present and borrows Microsoft ADPCM coefficients. File decoding checks the
+/// data chunks and any limit on the number of frames separately.
 pub fn parse(source: []const u8) Error!Format {
     if (source.len < 16) return error.InvalidWave;
     const tag = readU16(source, 0);

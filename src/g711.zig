@@ -1,34 +1,37 @@
-//! Convert G.711 voice samples using A-law or mu-law. Each byte represents one amplitude with finer
-//! spacing near silence and coarser spacing for loud signals. Expand to exact signed PCM16 with
-//! decodeAlaw/decodeMulaw, or normalized caller-owned f32 storage with decodeInto. Encode PCM16
-//! amplitudes or directly convert between laws into caller-owned storage.
+//! Convert G.711 voice samples between bytes and amplitudes. Each byte represents one sample. Quiet
+//! sounds have finer steps than loud sounds. Choose the [Law](#wingman.g711.Law) specified by the
+//! file or protocol. Every byte is valid under both laws.
 //!
-//! Every byte is valid in either law. A-law has no exact zero; mu-law has two zero codes. These
-//! operations allocate nothing and retain no input. Rate, channels, containers and packets belong
-//! to the caller. Packet policy and the later G.711 extensions remain outside this library.
+//! Use [decodeInto](#wingman.g711.decodeInto) for normalized f32 samples. When working with signed
+//! 16-bit integers, use [decodeI16Into](#wingman.g711.decodeI16Into) to read codes and
+//! [encodeI16Into](#wingman.g711.encodeI16Into) to write them. To change laws, use
+//! [transcodeInto](#wingman.g711.transcodeInto) directly so the two mu-law zero codes remain
+//! distinguishable during conversion.
 //!
-//! Algorithm reference: https://www.itu.int/rec/T-REC-G.711/en
+//! Slice operations return one element per input element in caller storage. They allocate nothing
+//! and retain no references. You supply the sample rate and channel layout and handle containers
+//! and packets. [G.711 core recommendation](https://www.itu.int/rec/T-REC-G.711/en).
 
 const std = @import("std");
 const overlaps = @import("common/byte_ranges.zig").overlaps;
 const testing = std.testing;
 
-/// Select the byte representation declared by the input format or protocol; neither is detected.
+/// Selects the input law when decoding and the output law when encoding. Choose alaw for A-law or
+/// mulaw for mu-law. For example, 0xff decodes to 848 under A-law and zero under mu-law. The bytes
+/// alone cannot tell you which law to use.
 pub const Law = enum { alaw, mulaw };
 
-/// DestinationTooSmall is checked before OverlappingStorage. Both refusals leave all output
-/// unchanged.
+/// All slice operations check capacity first (DestinationTooSmall), then overlap between the source
+/// and the bytes to write (OverlappingStorage). Either error leaves the destination unchanged. The
+/// source may touch the output boundary or overlap unused capacity. Empty input succeeds.
 pub const Error = error{ DestinationTooSmall, OverlappingStorage };
 
-/// Expand source.len bytes into exactly that many f32 samples and return
-/// destination[0..source.len]. Each result is the signed PCM16 value divided by 32768, exactly
-/// representable in f32. Source order is preserved; this operation does not infer channels or
-/// change the sampling rate.
+/// Returns destination[0..source.len] with one normalized f32 sample per byte in source order. Each
+/// result is the signed PCM16 value divided by 32768, exactly representable in f32. Both mu-law
+/// zero codes become positive zero.
 ///
-/// Check destination capacity before aliasing. Source must be disjoint from the used output's byte
-/// span; it may touch that span or overlap unused destination capacity. Both errors preserve the
-/// whole destination, and successful conversion preserves spare output. Empty input succeeds. No
-/// source or destination borrow is retained; the result borrows caller-owned destination.
+/// Provide one slot per byte. [Capacity and overlap checks](#wingman.g711.Error) precede all
+/// writes. The result borrows the destination and spare elements stay untouched.
 pub fn decodeInto(source: []const u8, destination: []f32, law: Law) Error![]f32 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
@@ -47,9 +50,11 @@ test decodeInto {
     try testing.expectEqualSlices(f32, &.{ -32124.0 / 32768.0, 32124.0 / 32768.0, 0 }, &output);
 }
 
-/// Expand one mu-law byte to its exact signed PCM16 value, in [-32124, 32124]. All 256 codes are
-/// valid. Both 0x7f and 0xff decode to zero; raw 0x00 decodes normally, without zero suppression.
+/// Expands any mu-law byte to a signed PCM16 value from -32124 through 32124. Both 0x7f and 0xff
+/// decode to zero. The all-zero byte 0x00 decodes to -32124.
 pub fn decodeMulaw(encoded: u8) i16 {
+    // Undo the transmitted bit inversion. The bias scales with the segment, then comes off the
+    // reconstructed magnitude so that both signs can represent zero.
     const value = ~encoded;
     const mantissa = @as(i32, value & 0x0f) << 3;
     const segment: u3 = @intCast((value >> 4) & 0x07);
@@ -64,12 +69,14 @@ test decodeMulaw {
     try testing.expectEqual(-32124, decodeMulaw(0));
 }
 
-/// Expand one A-law byte to its exact signed PCM16 value, in [-32256, 32256]. All 256 codes are
-/// valid. The closest values to silence are -8 (0x55) and +8 (0xd5); there is no exact zero.
+/// Expands any A-law byte to a signed PCM16 value from -32256 through 32256. The closest values to
+/// silence are -8 (0x55) and +8 (0xd5). A-law has no exact zero.
 pub fn decodeAlaw(encoded: u8) i16 {
     const value = encoded ^ 0x55;
     var magnitude: i32 = @as(i32, value & 0x0f) << 4;
     const segment = (value >> 4) & 0x07;
+    // The first segment starts at zero with 16-unit steps. Adding 8 selects the midpoint of a step.
+    // Later segments also include the leading magnitude bit.
     if (segment == 0) {
         magnitude += 8;
     } else {
@@ -85,8 +92,8 @@ test decodeAlaw {
     try testing.expectEqual(8, decodeAlaw(0xd5));
 }
 
-/// Compresses one signed PCM16 sample to A-law using the G.191 decision-boundary convention. G.711
-/// permits equipment to choose how exact decision values are assigned.
+/// Encodes a signed PCM16 sample as A-law. Zero becomes 0xd5, which decodes to +8. At the boundary
+/// between two codes the encoder follows G.191. For example, 15 maps to 0xd5 and 16 maps to 0xd4.
 pub fn encodeAlaw(sample: i16) u8 {
     // One's complement gives the negative half the same quantizer intervals as G.191.
     const magnitude: u16 = @intCast(if (sample < 0) ~sample else sample);
@@ -106,9 +113,9 @@ test encodeAlaw {
     try testing.expectEqual(@as(u8, 0xaa), encodeAlaw(32767));
 }
 
-/// Compresses one signed PCM16 sample to mu-law using the G.191 decision-boundary convention. G.711
-/// permits equipment to choose how exact decision values are assigned. The ordinary all-zero code
-/// is preserved; network zero-code suppression is caller policy.
+/// Encodes a signed PCM16 sample as mu-law using the G.191 rule at boundaries between codes. Zero
+/// becomes 0xff. The most negative sample becomes 0x00. Apply any network rule that replaces
+/// all-zero bytes separately.
 pub fn encodeMulaw(sample: i16) u8 {
     const magnitude: u16 = @intCast(if (sample < 0) ~sample else sample);
     // G.191 discards two low PCM bits before applying the quarter-scale mu-law bias.
@@ -167,18 +174,20 @@ test "G.191 encoder decisions cover segment edges and both polarities" {
                 };
                 try testing.expectEqual(expected, actual);
                 var output: [1]u8 = undefined;
-                const bytes = try encodeInto(&.{sample}, &output, case.law);
+                const bytes = try encodeI16Into(&.{sample}, &output, case.law);
                 try testing.expectEqual(expected, bytes[0]);
             }
         }
     }
 }
 
-/// Encodes signed PCM16 samples into a used destination prefix using the G.191 decision-boundary
-/// convention. Mu-law uses ordinary codes without network zero-code suppression. Capacity is
-/// checked before overlap; either refusal leaves the destination unchanged. The slices are borrowed
-/// for the call.
-pub fn encodeInto(source: []const i16, destination: []u8, law: Law) Error![]u8 {
+/// Returns one G.711 byte per i16 sample in destination[0..source.len]. Each byte matches
+/// [encodeAlaw](#wingman.g711.encodeAlaw) or [encodeMulaw](#wingman.g711.encodeMulaw). Different
+/// amplitudes can map to the same code.
+///
+/// The result borrows the destination. [Capacity and overlap checks](#wingman.g711.Error) precede
+/// all writes. Spare bytes stay untouched.
+pub fn encodeI16Into(source: []const i16, destination: []u8, law: Law) Error![]u8 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
     if (overlaps(std.mem.sliceAsBytes(source), output)) return error.OverlappingStorage;
@@ -200,15 +209,19 @@ pub fn encodeInto(source: []const i16, destination: []u8, law: Law) Error![]u8 {
     return output;
 }
 
-test encodeInto {
+test encodeI16Into {
     var bytes: [3]u8 = undefined;
-    const encoded = try encodeInto(&.{ -1, 0, 32767 }, &bytes, .mulaw);
+    const encoded = try encodeI16Into(&.{ -1, 0, 32767 }, &bytes, .mulaw);
     try testing.expectEqualSlices(u8, &.{ 0x7f, 0xff, 0x80 }, encoded);
 }
 
-/// Expands bytes to exact signed PCM16 in a used destination prefix. Capacity is checked before
-/// overlap; either refusal leaves the destination unchanged. The slices are borrowed for the call.
-pub fn decodePcm16Into(source: []const u8, destination: []i16, law: Law) Error![]i16 {
+/// Returns destination[0..source.len] with one signed i16 per input byte in source order. Each
+/// value is the exact amplitude assigned to that code by [decodeAlaw](#wingman.g711.decodeAlaw) or
+/// [decodeMulaw](#wingman.g711.decodeMulaw). Encoding may already have lost precision.
+///
+/// The result borrows the destination. [Capacity and overlap checks](#wingman.g711.Error) precede
+/// all writes. Spare samples stay untouched.
+pub fn decodeI16Into(source: []const u8, destination: []i16, law: Law) Error![]i16 {
     if (destination.len < source.len) return error.DestinationTooSmall;
     const output = destination[0..source.len];
     if (overlaps(source, std.mem.sliceAsBytes(output))) return error.OverlappingStorage;
@@ -222,9 +235,9 @@ pub fn decodePcm16Into(source: []const u8, destination: []i16, law: Law) Error![
     return output;
 }
 
-test decodePcm16Into {
+test decodeI16Into {
     var samples: [3]i16 = undefined;
-    const decoded = try decodePcm16Into(&.{ 0, 128, 255 }, &samples, .mulaw);
+    const decoded = try decodeI16Into(&.{ 0, 128, 255 }, &samples, .mulaw);
     try testing.expectEqualSlices(i16, &.{ -32124, 32124, 0 }, decoded);
 }
 
@@ -236,8 +249,8 @@ pub const TranscodeDirection = enum {
     mulaw_to_alaw,
 };
 
-/// Converts one A-law code directly to mu-law according to G.711 Table 4. This is not generally
-/// equivalent to decoding and re-encoding. The ordinary all-zero mu-law code is preserved.
+/// Converts one A-law code directly to mu-law using G.711 Table 4. The result can differ from
+/// decoding to PCM16 and encoding again. Output includes the ordinary 0x00 code.
 pub fn alawToMulaw(encoded: u8) u8 {
     // Remove A-law alternating-bit inversion before applying the magnitude table.
     const raw = encoded ^ 0x55;
@@ -255,8 +268,8 @@ test alawToMulaw {
     try testing.expectEqual(@as(u8, 0xb0), alawToMulaw(0x9a));
 }
 
-/// Converts one mu-law code directly to A-law according to G.711 Table 3. This is not generally
-/// equivalent to decoding and re-encoding.
+/// Converts one mu-law code directly to A-law using G.711 Table 3. The two mu-law zero codes 0x7f
+/// and 0xff map to 0x55 and 0xd5 respectively. Decoding to PCM16 first would lose that distinction.
 pub fn mulawToAlaw(encoded: u8) u8 {
     const raw = ~encoded;
     const mulaw_number = raw & 0x7f;
@@ -273,8 +286,12 @@ test mulawToAlaw {
     try testing.expectEqual(@as(u8, 0x85), mulawToAlaw(0xaf));
 }
 
-/// Converts law codes directly into a used destination prefix. Capacity is checked before overlap;
-/// either refusal leaves destination unchanged. Source and output are borrowed for the call.
+/// Changes laws directly using [alawToMulaw](#wingman.g711.alawToMulaw) or
+/// [mulawToAlaw](#wingman.g711.mulawToAlaw). Converting back can change the original bytes.
+///
+/// Returns destination[0..source.len] with one byte per input byte. Use separate input and output
+/// ranges even though both hold bytes. [Capacity and overlap checks](#wingman.g711.Error) precede
+/// all writes. Spare bytes stay untouched.
 pub fn transcodeInto(
     source: []const u8,
     destination: []u8,
@@ -387,19 +404,24 @@ test "bulk expansion preserves every scalar law value and unused output" {
     var source: [256]u8 = undefined;
     for (&source, 0..) |*byte, index| byte.* = @intCast(index);
     var output: [257]f32 = undefined;
+    var integers: [257]i16 = undefined;
     for ([_]Law{ .alaw, .mulaw }) |law| {
         for (0..source.len + 1) |count| {
             @memset(&output, 42);
+            @memset(&integers, 1234);
             const decoded = try decodeInto(source[0..count], &output, law);
-            for (decoded, source[0..count]) |sample, byte| {
+            const amplitudes = try decodeI16Into(source[0..count], &integers, law);
+            for (decoded, amplitudes, source[0..count]) |sample, amplitude, byte| {
                 const expanded = switch (law) {
                     .alaw => decodeAlaw(byte),
                     .mulaw => decodeMulaw(byte),
                 };
+                try testing.expectEqual(expanded, amplitude);
                 const expected = @as(f32, @floatFromInt(expanded)) / 32768;
                 try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(sample)));
             }
             try testing.expect(std.mem.allEqual(f32, output[count..], 42));
+            try testing.expect(std.mem.allEqual(i16, integers[count..], 1234));
         }
     }
 }
@@ -555,8 +577,8 @@ test "G.711 PCM16 and direct bulk operations preserve unused output" {
     var decoded: [5]i16 = @splat(1234);
     var converted: [5]u8 = @splat(0x42);
     for ([_]Law{ .alaw, .mulaw }) |law| {
-        const bytes = try encodeInto(&samples, &encoded, law);
-        const expanded = try decodePcm16Into(bytes, &decoded, law);
+        const bytes = try encodeI16Into(&samples, &encoded, law);
+        const expanded = try decodeI16Into(bytes, &decoded, law);
         for (samples, bytes, expanded) |sample, byte, value| {
             try testing.expectEqual(switch (law) {
                 .alaw => encodeAlaw(sample),
@@ -587,18 +609,24 @@ test "G.711 bulk capacity and alias admission do not mutate storage" {
     const before = words;
 
     // Capacity takes precedence even when the used output would overlap the input.
-    try testing.expectError(error.DestinationTooSmall, encodeInto(words[0..3], bytes[0..2], .alaw));
-    try testing.expectEqualSlices(i16, &before, &words);
-    try testing.expectError(error.OverlappingStorage, encodeInto(words[0..3], bytes[1..4], .mulaw));
-    try testing.expectEqualSlices(i16, &before, &words);
     try testing.expectError(
         error.DestinationTooSmall,
-        decodePcm16Into(bytes[0..3], words[0..2], .alaw),
+        encodeI16Into(words[0..3], bytes[0..2], .alaw),
     );
     try testing.expectEqualSlices(i16, &before, &words);
     try testing.expectError(
         error.OverlappingStorage,
-        decodePcm16Into(bytes[0..3], words[0..3], .mulaw),
+        encodeI16Into(words[0..3], bytes[1..4], .mulaw),
+    );
+    try testing.expectEqualSlices(i16, &before, &words);
+    try testing.expectError(
+        error.DestinationTooSmall,
+        decodeI16Into(bytes[0..3], words[0..2], .alaw),
+    );
+    try testing.expectEqualSlices(i16, &before, &words);
+    try testing.expectError(
+        error.OverlappingStorage,
+        decodeI16Into(bytes[0..3], words[0..3], .mulaw),
     );
     try testing.expectEqualSlices(i16, &before, &words);
     try testing.expectError(

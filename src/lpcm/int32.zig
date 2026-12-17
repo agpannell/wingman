@@ -1,22 +1,25 @@
-//! Exact integer PCM conversion using left-aligned signed i32 samples. Each sample represents
-//! `sample / 2^31`; unsigned formats' midpoint bias is removed. The positive endpoint is less than
-//! 1, which is not representable as an i32 sample. Decoding ignores low container padding. Encoding
-//! requires every discarded low sample bit to be zero, including for negative values, and emits
-//! zero padding. Float wire formats are invalid. Operations allocate nothing and retain no borrowed
-//! storage.
+//! Convert integer audio without rounding. [decodeInto](#wingman.lpcm.int32.decodeInto) centers
+//! unsigned values at zero and puts the meaningful bits at the top of each i32. For example, signed
+//! 16-bit value 1 becomes 65536. The normalized amplitude is the result divided by 2^31, so the
+//! largest positive value falls just short of +1.
+//!
+//! Use [validate](#wingman.lpcm.int32.validate) to check whether a new
+//! [Format](#wingman.lpcm.Format) can store the samples exactly. Both output operations reject
+//! precision loss and clear low padding bits. Float encodings are invalid. Operations allocate
+//! nothing and retain no references.
 
 const std = @import("std");
 const memory = @import("../common/byte_ranges.zig");
 const testing = std.testing;
 const Format = @import("Format.zig");
 
-/// Invalid representation or extent, insufficient output, or overlapping used storage.
+/// Invalid format, incomplete sample, insufficient space or overlap with the output.
 pub const DecodeError = Format.CountError || error{ DestinationTooSmall, OverlappingStorage };
 
-/// Invalid representation, unrepresentable encoded extent, or nonzero discarded sample bits.
+/// Invalid format, encoded size overflow or loss of meaningful integer bits.
 pub const ValidateError = Format.Error || error{ SizeOverflow, PrecisionLoss };
 
-/// Encoding also rejects insufficient or aliased caller output.
+/// Encoding also requires enough space and disjoint source and output ranges.
 pub const EncodeError = ValidateError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Decodes complete integer containers into a borrowed i32 prefix. Low padding bits are ignored.
@@ -115,10 +118,10 @@ fn decodeWords(
     }
 }
 
-/// Checks format, output extent and every sample before writing. A sample is refused if the
-/// selected precision would discard any nonzero low bit. No input or allocator is retained.
+/// Checks the integer format, encoded byte count and every sample without writing. For n valid
+/// output bits, the lowest 32 - n bits of each i32 must be zero, even for negative samples.
+/// Otherwise validation returns PrecisionLoss.
 pub fn validate(source: []const i32, format: Format) ValidateError!void {
-    // Exact conversion refuses any discarded meaningful bit rather than silently quantizing it.
     const bits = try integerPrecisionBits(format);
     const width = format.encoding.byteCount();
     if (source.len > std.math.maxInt(usize) / width) return error.SizeOverflow;
@@ -150,8 +153,9 @@ test "unsigned precision refusal precedes output and writer mutation" {
     }
 }
 
-/// Encodes a borrowed byte prefix. Format, size, precision, capacity and used-prefix overlap are
-/// checked in that order; any admission failure preserves the whole destination.
+/// Returns the bytes written at the start of the destination, with any padding cleared. Checks
+/// format, byte count, precision, capacity and overlap with the bytes to write in that order. Any
+/// error leaves the whole destination unchanged.
 pub fn encodeInto(source: []const i32, destination: []u8, format: Format) EncodeError![]u8 {
     try validate(source, format);
     const bytes = source.len * format.encoding.byteCount();
@@ -172,8 +176,9 @@ test encodeInto {
     try testing.expectEqualSlices(u8, &.{ 0x80, 0, 0, 0x7f, 0xff, 0xff }, bytes);
 }
 
-/// Writes exact integer PCM after validating the entire source. Writer failure may leave a byte
-/// prefix. The caller owns flushing and must keep source disjoint from Writer storage.
+/// Writes all samples using the conversion rules of [encodeInto](#wingman.lpcm.int32.encodeInto).
+/// Validation finishes before the first write. A writer failure can leave some bytes buffered or
+/// sent. Keep the source separate from writer storage and flush the writer yourself.
 pub fn writeAll(
     source: []const i32,
     writer: *std.Io.Writer,

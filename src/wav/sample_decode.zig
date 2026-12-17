@@ -11,8 +11,9 @@ const Format = @import("Format.zig");
 /// Parallel conversion also propagates cancellation after every borrowed participant has finished.
 pub const ParallelError = DecodeWorker.Error || std.Io.Cancelable;
 
-/// Admission thresholds in encoded bytes. Small chunks or insufficient workers use serial decode.
-/// Zero thresholds permit the smallest whole-frame/block partitions.
+/// Thresholds for splitting one data chunk. Each job gets whole frames or ADPCM blocks. If fewer
+/// than two jobs fit, the caller decodes the chunk alone. Zero thresholds still require one whole
+/// unit per participant.
 pub const ParallelOptions = struct {
     /// Minimum encoded bytes in one data chunk before attempting parallel conversion.
     minimum_bytes: usize = 256 * 1024,
@@ -20,16 +21,18 @@ pub const ParallelOptions = struct {
     minimum_job_bytes: usize = 64 * 1024,
 };
 
-/// Address-stable reservation for one conversion participant, including the calling thread.
-/// Contents are managed by parallel decoding; no initialization is required. Only the selected
-/// worker prefix is initialized; unused slots may remain undefined. Source, destination and
-/// coefficient borrows end before return, including cancellation. No allocator is retained.
+/// Reserve one slot per participant, including the calling thread. Leave the array uninitialized
+/// and keep its address stable until the call returns. The decoder manages all fields and may leave
+/// unused slots undefined.
+///
+/// All jobs finish and release their references before return, even on cancellation. The first
+/// content error in input order wins regardless of completion order.
 pub const DecodeWorker = struct {
-    /// Copied admitted format for a selected job; coefficient borrows are cleared on retirement.
+    /// Job format. The decoder clears any borrowed coefficients before returning.
     format: Format,
-    /// Borrowed whole frames or blocks for the job; cleared before the decode call returns.
+    /// Borrowed whole frames or blocks. The decoder clears this slice before returning.
     source: []const u8,
-    /// Disjoint output prefix for this job; may be empty when validating omitted ADPCM blocks.
+    /// This job's output range. It can be empty when checking omitted ADPCM blocks.
     destination: []f32,
     /// Job-local content failure, read by the coordinator after joining all selected jobs.
     failure: ?Error,

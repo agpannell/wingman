@@ -1,46 +1,61 @@
-//! Encode and decode Microsoft and IMA/DVI four-bit WAVE ADPCM blocks in caller-owned storage.
-//! ADPCM stores corrections to predicted amplitudes and adapts their scale as decoding proceeds. It
-//! reduces payload size by discarding amplitude precision. This raw block codec takes metadata and
-//! byte framing from its caller. Microsoft prediction uses signed division toward zero and unsigned
-//! initial delta words. Blocks whose adaptive delta exceeds signed 32-bit range are rejected; this
-//! is a decoder limit, not a format validity rule. A prefix never skips validation of encoded
-//! blocks. Operations allocate nothing and retain no input. Block-layout reference: Microsoft
-//! Multimedia Standards Update revision 3, pages 23–25 and 31–32.
-//! https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/Docs/RIFFNEW.pdf
+//! Encode and decode four-bit Microsoft and IMA/DVI WAVE audio blocks. Each block starts with seed
+//! samples and stores small corrections to predicted values. The correction scale adapts as the
+//! sound changes. This saves space at the cost of some precision.
+//!
+//! Supply the [Format](#wingman.adpcm.Format) from a file or protocol. A frame holds one sample per
+//! channel. Use [decodeInto](#wingman.adpcm.decodeInto) for all frames or
+//! [decodePrefixInto](#wingman.adpcm.decodePrefixInto) to trim padding while checking every block.
+//!
+//! Size the byte buffer with [encodeRequirements](#wingman.adpcm.encodeRequirements). Use
+//! [encodeI16Into](#wingman.adpcm.encodeI16Into) for signed PCM16 samples or
+//! [encodeInto](#wingman.adpcm.encodeInto) for normalized f32 samples. Keep the original frame
+//! count with the encoded bytes so you know how much audio to play.
+//!
+//! Operations allocate nothing and retain no storage. The caller handles file headers and sample
+//! rate. See pages 23–25 and 31–32 of the
+//! [WAVE layouts](https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/Docs/RIFFNEW.pdf).
 
 const std = @import("std");
 const overlaps = @import("common/byte_ranges.zig").overlaps;
 const sample_rounding = @import("common/round.zig");
 const testing = std.testing;
 
-/// Block layout supplied by a container parser or protocol. A frame has one sample per channel.
-/// Channels must be one or two; every encoded block has exactly block_bytes bytes and represents
-/// frames_per_block frames. No rate, container or allocation policy is retained.
+/// Describes one complete block, including its starting samples. Each block resets prediction for
+/// each channel. Check the layout with [validate](#wingman.adpcm.Format.validate) and count decoded
+/// frames with [frameCount](#wingman.adpcm.Format.frameCount).
 pub const Format = struct {
     /// Select one of the supported four-bit WAVE layouts.
     encoding: Encoding,
     /// One for mono or two for stereo. Samples are interleaved in channel order.
     channels: u16,
-    /// Complete encoded block extent, including the seed headers.
+    /// Bytes in one block, including every channel header.
     block_bytes: usize,
-    /// Exact number of complete frames represented by one block, including its seed samples.
+    /// Frames per complete block, including the seeds and any final padding.
     frames_per_block: usize,
-    /// Borrow signed little-endian i16 coefficient pairs, four bytes per pair. Required and read
-    /// only for Microsoft blocks; no implicit default table is supplied. Keep storage immutable
-    /// through the call. For either encoding this span must be disjoint from used output bytes.
+    /// Microsoft prediction weights, stored as pairs of little-endian signed i16 values. Supply at
+    /// least one pair. A one-byte index can select the first 256 pairs. IMA ignores the values. For
+    /// either layout keep this entire slice unchanged and disjoint from the used output during
+    /// conversion.
     coefficients: []const u8 = &.{},
 
-    /// Specific block layouts, rather than a claim to support every ADPCM dialect.
+    /// Choose ima_wave for one seed frame and a step index per channel, or microsoft_wave for two
+    /// seed frames and a prediction table. Both layouts use four-bit corrections.
     pub const Encoding = enum { microsoft_wave, ima_wave };
 
-    /// Invalid channel/block/coefficient geometry, or overflow while sizing its represented frames.
+    /// InvalidFormat indicates inconsistent block dimensions, channel count or table length.
+    /// SizeOverflow means the frame calculation exceeds usize.
     pub const Error = error{ InvalidFormat, SizeOverflow };
 
-    /// Counting also rejects incomplete source frames or encoded blocks.
+    /// Counting adds InvalidData for incomplete encoded blocks, incomplete input frames or a
+    /// partial final block under the strict policy.
     pub const CountError = Error || error{InvalidData};
 
-    /// Checks complete block geometry and coefficient-table extent without reading encoded samples
-    /// or coefficient values. No source or output storage is retained.
+    /// Checks the layout without reading audio or coefficient values. IMA needs four header bytes
+    /// per channel and groups of four correction bytes per channel. Microsoft needs seven header
+    /// bytes per channel and at least one complete coefficient pair.
+    ///
+    /// Each correction byte adds two samples. The frame count must include the seeds, even when
+    /// there are no corrections.
     pub fn validate(self: Format) Error!void {
         if (self.channels == 0 or self.channels > 2) return error.InvalidFormat;
         const channels: usize = self.channels;
@@ -84,9 +99,11 @@ pub const Format = struct {
         try testing.expectError(error.InvalidFormat, partial_word.validate());
     }
 
-    /// Count decoded frames from validated geometry and whole source blocks without inspecting
-    /// predictor headers, coefficient values or adaptive updates. Empty input still validates
-    /// Format. Reject malformed geometry, partial blocks and unrepresentable counts.
+    /// Returns the total frames in whole blocks, including padding. Multiply by channels with
+    /// checked arithmetic for the number of f32 slots needed by decodeInto.
+    ///
+    /// Validates the format even for zero bytes. A successful count says nothing about the
+    /// predictor headers or adaptive updates inside the blocks.
     pub fn frameCount(self: Format, byte_count: usize) CountError!usize {
         try self.validate();
         if (byte_count % self.block_bytes != 0) return error.InvalidData;
@@ -109,22 +126,25 @@ pub const Format = struct {
     }
 };
 
-/// Malformed geometry/blocks, Microsoft delta beyond its supported range, size overflow, or
-/// insufficient/aliased output. The delta range restriction returns InvalidData.
+/// Includes format and count errors, insufficient space and overlapping output. InvalidData also
+/// covers excessive prefix requests, missing Microsoft coefficient pairs, IMA indices above 88 and
+/// Microsoft delta updates outside the signed 32-bit range.
 pub const DecodeError = Format.CountError || error{ DestinationTooSmall, OverlappingStorage };
 
-/// Per-call encoder choices. The strategy is selected explicitly by the caller.
+/// Choose a starting state for each block and decide how to handle a short final block. The
+/// strategy changes the work and potentially the sound. Only the tail policy affects whether a
+/// partial block is accepted.
 pub const EncodeOptions = struct {
-    /// Block quality and work tradeoff.
+    /// Required choice between fixed starting values and a search for lower error.
     strategy: Strategy,
-    /// How to handle a final partial block.
+    /// Defaults to padding a short final block with zero PCM samples.
     tail: Tail = .pad,
 
-    /// Deterministic block initialization and greedy nibble selection. Each channel is independent;
-    /// equal-error choices use the lowest nibble, and a preview/fast tie uses fast.
+    /// Selects how to start prediction independently for each block and channel. Both strategies
+    /// choose the closest reconstructed sample at each step. Ties use the lowest four-bit code.
     pub const Strategy = enum {
-        /// Start IMA at step index zero; start Microsoft at predictor zero with the initial
-        /// difference clamped to 16...32767.
+        /// Start IMA at step index zero. Microsoft uses predictor zero and the absolute difference
+        /// between the two seeds clamped to 16 through 32767.
         fast,
         /// Try up to 89 IMA indices or 256 Microsoft predictors with seven initial deltas, each on
         /// up to 16 supplied coded samples. Keep the candidate only when its decoded PCM16 squared
@@ -137,14 +157,16 @@ pub const EncodeOptions = struct {
 
     /// Treatment of an input that ends before a complete block.
     pub const Tail = enum {
-        /// Encode a final block with zero PCM samples after the supplied frames.
+        /// Fill a short block with zero PCM samples. Decoding the padding can yield nonzero values.
         pad,
-        /// Reject input that does not contain a whole number of blocks.
+        /// Return InvalidData if the supplied frames leave a partial final block.
         strict,
     };
 };
 
-/// Required byte storage and the actual and encoded frame counts.
+/// Storage and duration calculated by [encodeRequirements](#wingman.adpcm.encodeRequirements). For
+/// example, three stereo frames contain six input samples. Padding to a nine-frame block changes
+/// encoded_frame_count to nine while frame_count remains three.
 pub const EncodeRequirements = struct {
     /// Bytes required for all complete encoded blocks.
     byte_count: usize,
@@ -154,26 +176,29 @@ pub const EncodeRequirements = struct {
     encoded_frame_count: usize,
 };
 
-/// Encoded bytes borrow the supplied destination; frame counts are per channel.
+/// Raw blocks and their duration. Keep frame_count alongside the bytes and pass it to
+/// [decodePrefixInto](#wingman.adpcm.decodePrefixInto) to omit any final padding.
 pub const EncodeResult = struct {
-    /// The used destination prefix.
+    /// Complete blocks at the start of the caller's byte destination.
     bytes: []u8,
-    /// Whole frames consumed from the caller.
+    /// Original frames to play, excluding padding.
     frame_count: usize,
     /// Total frames represented by the encoded blocks, including padding.
     encoded_frame_count: usize,
 };
 
-/// PCM16 encoding accepts every sample value; only geometry, size, capacity or overlap can fail.
+/// Every i16 sample is valid. Encoding can fail on format, counts, capacity or overlap.
 pub const EncodeI16Error = Format.CountError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Float encoding also rejects nonfinite samples and values outside [-1, 1].
 pub const EncodeError = EncodeI16Error || error{InvalidSamples};
 
-/// Computes complete-block output size without inspecting sample values. `sample_count` counts
-/// interleaved samples, not frames. A padded block represents `encoded_frame_count` frames; retain
-/// `frame_count` separately when a container must trim the decoded result. The encoded byte count,
-/// frame count and total interleaved samples represented by those frames must each fit in usize.
+/// Returns the byte capacity and frame counts for all output blocks without reading samples. Pass
+/// the number of interleaved samples across all channels. Use the same tail policy when encoding.
+/// Even with padding, the input must contain whole frames.
+///
+/// The byte count, frame count and interleaved sample count including padding must fit in usize.
+/// Empty input needs no blocks and still requires a valid format.
 pub fn encodeRequirements(
     sample_count: usize,
     format: Format,
@@ -215,13 +240,14 @@ test encodeRequirements {
     try testing.expectError(error.InvalidData, encodeRequirements(3, format, .strict));
 }
 
-/// Encodes interleaved normalized f32 samples into raw blocks. Samples must be finite and in [-1,
-/// 1]; conversion to PCM16 rounds halfway away from zero and clamps +1 to 32767. Format, frame
-/// geometry and size are checked first, followed by all samples, capacity, then overlap. Admission
-/// failures leave the destination unchanged. The used destination prefix must not overlap the
-/// source or the complete coefficients slice; unused destination capacity may overlap either.
-/// Padding uses zero PCM samples; their decoded lossy values are not necessarily silent. The source
-/// and coefficients remain borrowed until return and are not retained.
+/// Encodes interleaved f32 samples into complete blocks. Supply finite values in [-1, 1].
+/// Conversion to PCM16 scales by 32768, rounds halfway cases away from zero and limits +1 to 32767.
+/// See [EncodeOptions](#wingman.adpcm.EncodeOptions) for the final block policy.
+///
+/// Checks the format and counts, then all sample values, capacity and overlap in that order. Any
+/// error leaves the destination unchanged. Keep the source and the entire coefficient table
+/// unchanged and separate from the bytes to write until return. The result borrows the destination.
+/// Spare capacity stays untouched.
 pub fn encodeInto(
     source: []const f32,
     destination: []u8,
@@ -251,8 +277,13 @@ test encodeInto {
     try testing.expectEqualSlices(u8, &.{ 0, 128, 0, 0, 0, 64, 0, 0 }, result.bytes);
 }
 
-/// Encodes exact interleaved PCM16 samples into raw blocks using the same options and admission
-/// rules as `encodeInto`, except that every i16 sample is valid without a value-validation pass.
+/// Encodes interleaved signed PCM16 samples into complete blocks. Every i16 is accepted. The
+/// four-bit corrections can lose precision. Use
+/// [encodeRequirements](#wingman.adpcm.encodeRequirements) to size the destination.
+///
+/// Checks format and counts, capacity, then overlap with the source and the entire coefficient
+/// table. Keep both inputs unchanged until return. Any error leaves the destination unchanged. The
+/// result borrows the destination. Spare bytes stay untouched.
 pub fn encodeI16Into(
     source: []const i16,
     destination: []u8,
@@ -319,14 +350,16 @@ fn encodeSamples(
     };
 }
 
-/// Decode all complete blocks to interleaved f32 samples and return the used destination prefix.
-/// Each sample is a signed PCM16 integer divided by 32768, exactly representable as f32. Spare
-/// destination remains unchanged. Source and coefficients are borrowed through the call; the
-/// returned slice borrows the destination. No allocation or state is retained.
+/// Returns all frames including padding as interleaved f32 samples in the caller's destination.
+/// Each PCM16 value divided by 32768 fits exactly in f32. Use
+/// [decodePrefixInto](#wingman.adpcm.decodePrefixInto) to trim the result.
 ///
-/// Geometry/count errors precede capacity, then alias checks. Capacity and alias refusals change no
-/// output. Malformed blocks can leave partial output; disregard the used region on error. See
-/// decodePrefixInto for the same admission and full-source validation with shorter output.
+/// Keep source and coefficients unchanged until return. Format, count, capacity and overlap checks
+/// precede writes. Discard the requested output on a block error because earlier samples may
+/// already have been written. Spare capacity stays untouched.
+///
+/// Microsoft prediction divides toward zero and treats the initial delta as unsigned. Wingman
+/// rejects delta updates above the signed 32-bit maximum, even on the last sample.
 pub fn decodeInto(source: []const u8, destination: []f32, format: Format) DecodeError![]f32 {
     return decodePrefixInto(source, destination, try format.frameCount(source.len), format);
 }
@@ -351,10 +384,15 @@ test decodeInto {
     try testing.expectEqualSlices(f32, &.{ 42, 42 }, destination[4..]);
 }
 
-/// Publishes the requested whole-frame prefix while validating every block, including omitted
-/// headers and adaptive state. Zero frames still validate all source blocks. The used destination
-/// must be disjoint from source and coefficients; unused output capacity may overlap either input.
-/// Keep both inputs alive until return. No borrow is retained internally.
+/// Returns the first frames × channels interleaved f32 samples in the destination. Pass the
+/// original frame_count from [EncodeResult](#wingman.adpcm.EncodeResult) to remove padding. The
+/// decoder checks all blocks, even when frames is zero. A bad header or adaptive update in omitted
+/// audio can fail the call.
+///
+/// Checks the whole input length and frame limit before sizing the output and checking capacity and
+/// overlap. Keep the source and coefficient table unchanged and separate from the used output until
+/// return. Either may overlap spare capacity, which stays untouched. Discard the requested output
+/// on error because writes may have begun.
 pub fn decodePrefixInto(
     source: []const u8,
     destination: []f32,

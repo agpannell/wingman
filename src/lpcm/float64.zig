@@ -1,8 +1,10 @@
-//! PCM conversion using f64 samples. Integer and finite binary32 input is represented exactly.
-//! Finite binary64 wire samples retain every bit, including the sign of zero. Encoding to integer
-//! PCM rounds halfway away from zero and clamps at the positive endpoint; binary32 output rounds to
-//! nearest with ties to even. Float output accepts finite values outside [-1, 1], but narrowing
-//! that would produce infinity is rejected. Operations allocate nothing and retain no storage.
+//! Use f64 samples to decode every supported [Format](#wingman.lpcm.Format) exactly.
+//! [decodeInto](#wingman.lpcm.float64.decodeInto) normalizes integers and preserves finite
+//! floating-point values, including the sign of zero.
+//!
+//! Use [validate](#wingman.lpcm.float64.validate) to check the samples before choosing an output
+//! format. Integer output can round. Binary32 output can lose precision or overflow. Operations
+//! allocate nothing and retain no references.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,17 +15,17 @@ const memory = @import("../common/byte_ranges.zig");
 const testing = std.testing;
 const Format = @import("Format.zig");
 
-/// Invalid representation or extent, insufficient or overlapping output, or invalid float input.
+/// Invalid format, incomplete sample, insufficient space, overlap or invalid float conversion.
 pub const DecodeError = Format.CountError || error{
     DestinationTooSmall,
     OverlappingStorage,
     InvalidSamples,
 };
 
-/// Invalid representation, unrepresentable extent, or invalid or unrepresentable samples.
+/// Invalid format, encoded size overflow or a sample outside the output range.
 pub const ValidateError = Format.Error || error{ InvalidSamples, SizeOverflow };
 
-/// Encoding also rejects insufficient or aliased output.
+/// Encoding also requires enough space and disjoint source and output ranges.
 pub const EncodeError = ValidateError || error{ DestinationTooSmall, OverlappingStorage };
 
 /// Decodes into a borrowed f64 prefix. Integer and finite float32 inputs are exact. Float64 wire
@@ -202,9 +204,9 @@ test "signed32 widening covers unaligned input, vector batches and tails" {
     }
 }
 
-/// Checks the representation, encoded extent and every sample without writing. Integer samples must
-/// be finite and in [-1, 1]. Float samples must be finite; binary32 output also rejects a sample
-/// whose nearest-even f32 result is nonfinite. Tiny values may round to signed zero.
+/// Checks the format, encoded byte count and every sample without writing. Integer output requires
+/// finite values in [-1, 1]. Float output accepts finite values outside that range. Binary32 output
+/// rejects values that would round to infinity.
 pub fn validate(source: []const f64, format: Format) ValidateError!void {
     _ = try format.validBitCount();
     const width = format.encoding.byteCount();
@@ -272,9 +274,13 @@ test "binary64 vector validation rejects every invalid position before output" {
     }
 }
 
-/// Encodes a borrowed byte prefix after validating the whole source. Format, size, sample validity,
-/// capacity and used-prefix overlap are checked in that order. Admission failure leaves the whole
-/// destination unchanged. Binary32 output uses nearest-even rounding, including signed underflow.
+/// Returns the bytes written at the start of the destination. Checks format, byte count, sample
+/// values, capacity and overlap with the bytes to write in that order. Any error leaves the whole
+/// destination unchanged.
+///
+/// Integer output scales by 2^(valid bits - 1), rounds halfway cases away from zero and clamps to
+/// the signed range before adding any unsigned bias. Padding is zero. Binary32 rounds to nearest
+/// with ties to even and can underflow to signed zero. Binary64 retains every finite bit pattern.
 pub fn encodeInto(source: []const f64, destination: []u8, format: Format) EncodeError![]u8 {
     // Check every input before writing, including values that would narrow to infinity.
     try validate(source, format);
@@ -292,8 +298,9 @@ test encodeInto {
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0x80 }, output);
 }
 
-/// Writes the selected PCM representation after validating the entire source. Writer failure may
-/// leave a byte prefix. The caller owns flushing and must keep source disjoint from Writer storage.
+/// Writes all samples using the conversion rules of [encodeInto](#wingman.lpcm.float64.encodeInto).
+/// Validation finishes before the first write. A writer failure can leave some bytes buffered or
+/// sent. Keep the source separate from writer storage and flush the writer yourself.
 pub fn writeAll(
     source: []const f64,
     writer: *std.Io.Writer,

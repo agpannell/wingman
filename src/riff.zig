@@ -1,22 +1,20 @@
-//! Read and write RIFF and RIFX chunk framing. A form such as WAVE or WEBP groups named byte
-//! chunks; the enclosing format defines their payloads. `parse` admits the outer form, then
-//! `Container.iterator` and `Chunk.list` inspect its children. `writeHeader` and `writeChunk` build
-//! framing in a caller-supplied writer.
+//! Read and write RIFF or RIFX forms. A form such as WAVE or WEBP packages its data in named byte
+//! ranges called chunks. The form type determines how the caller interprets their payloads.
 //!
-//! Containers, lists and chunks borrow immutable source bytes. Parsing checks the declared outer
-//! extent, while iteration checks each child when reached. Input after the outer extent belongs to
-//! the caller. Operations allocate nothing and retain no allocator; the caller owns writer
-//! flushing.
+//! [parse](#wingman.riff.parse) checks the header and declared outer extent. Use
+//! [Container.iterator](#wingman.riff.Container.iterator) to check each child as you reach it and
+//! [Chunk.list](#wingman.riff.Chunk.list) to open a nested group. Keep the source alive and
+//! unchanged while using borrowed views.
 //!
-//! RIFF sizes are little-endian; RIFX sizes are big-endian. IDs and payload bytes are unchanged.
-//! This module does not decode media or resolve RF64 directories. See `parse` and `writeChunk` for
-//! examples. Reference:
-//! https://learn.microsoft.com/windows/win32/multimedia/resource-interchange-file-format-services
+//! Use [writeHeader](#wingman.riff.writeHeader) and [writeChunk](#wingman.riff.writeChunk) with a
+//! caller-supplied writer. RIFF sizes are little-endian and RIFX sizes are big-endian. IDs and
+//! payloads are stored as bytes. Operations allocate nothing. The caller owns flushing.
+//! [RIFF layout](https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/Docs/riffmci.pdf).
 
 const std = @import("std");
 const testing = std.testing;
 
-/// Four exact bytes, including significant spaces and case. No character normalization is applied.
+/// Four exact identifier bytes, including significant spaces and case.
 pub const FourCc = [4]u8;
 
 /// A header shorter than its eight-byte ID and size fields.
@@ -30,7 +28,7 @@ pub const ParseError = HeaderError || error{SizeOverflow};
 /// from the supplied writer and can leave a written prefix.
 pub const WriteError = error{SizeOverflow} || std.Io.Writer.Error;
 
-/// Byte order of the container's size fields. Chunk IDs remain exact bytes.
+/// Byte order of the form's size fields. IDs and other payload bytes retain their stored order.
 pub const ByteOrder = std.builtin.Endian;
 
 /// Selects RIFF little-endian or RIFX big-endian framing when writing.
@@ -47,23 +45,22 @@ pub const ChunkHeader = struct {
     size: u32,
 };
 
-/// One chunk borrowing its ID and payload from the input. Keep that input alive and unchanged while
-/// using either view. Its padding byte is exposed separately so a form can enforce its value.
+/// One chunk borrowing its ID and payload from the input. Keep those bytes alive and unchanged
+/// while using either view. The copied padding byte is available for format-specific checks.
 pub const Chunk = struct {
     /// Four ID bytes borrowing the source.
     id: []const u8,
     /// Borrowed encoded payload, excluding header and padding.
     data: []const u8,
-    /// Present for odd payload sizes. Framing validates its presence without constraining its
-    /// value.
+    /// The actual pad byte after an odd payload, or null for an even payload.
     padding: ?u8 = null,
     /// Byte order of the chunk header in its containing form.
     byte_order: ByteOrder = .little,
 
-    /// Admits a RIFF, RIFX or LIST parent and returns its copied type and bounded child region.
-    /// Child chunks inherit byte order and remain unchecked until iteration; RIFF/RIFX IDs do not
-    /// select a new byte order. An unrecognized ID or payload shorter than the four-byte type
-    /// returns `InvalidRiff`.
+    /// Reads the first four payload bytes as the type of a RIFF, RIFX, or LIST chunk. The returned
+    /// list borrows the remaining payload. Its child headers use the parent's byte order and are
+    /// checked as they are visited. Other IDs or a payload shorter than four bytes return
+    /// `InvalidRiff`.
     pub fn list(self: Chunk) error{InvalidRiff}!List {
         const is_list = std.mem.eql(u8, self.id, "LIST");
         const is_riff = std.mem.eql(u8, self.id, "RIFF");
@@ -118,7 +115,7 @@ pub const List = struct {
     list_type: FourCc,
     /// Borrowed child region, excluding the type and the parent's outer padding.
     data: []const u8,
-    /// Byte order for the size fields of this list’s child chunks.
+    /// Inherited byte order for this list's child sizes.
     byte_order: ByteOrder = .little,
 
     /// Starts an independent bounded traversal without changing this view.
@@ -127,9 +124,8 @@ pub const List = struct {
     }
 };
 
-/// Header-admitted RIFF or RIFX form borrowing the declared prefix, including its twelve-byte
-/// header. Keep the source alive and unchanged. Child chunks remain fallible during iteration;
-/// earlier views survive iterator advancement.
+/// One RIFF or RIFX form whose header and declared extent have been checked. Keep the borrowed
+/// source alive and unchanged. Each child is checked during iteration.
 pub const Container = struct {
     /// Borrowed declared prefix, including the complete twelve-byte form header.
     source: []const u8,
@@ -138,17 +134,15 @@ pub const Container = struct {
     /// Byte order declared by RIFF or RIFX.
     byte_order: ByteOrder = .little,
 
-    /// Starts an independent traversal of chunks inside the declared container extent.
+    /// Starts an independent traversal of the child region immediately after the form type.
     pub fn iterator(self: Container) ChunkIterator {
         return .{ .source = self.source[12..], .byte_order = self.byte_order };
     }
 };
 
-/// Reads one RIFF or RIFX header and bounds its declared prefix. Returns its byte order and form
-/// type without interpreting the payload; `source.len` on the result is the consumed prefix.
-/// Trailing input belongs to the caller. Child chunks are validated only during iteration. Invalid
-/// or truncated framing returns `InvalidRiff`; unrepresentable extents return `SizeOverflow`.
-/// Returned views borrow the supplied source.
+/// Reads the header of one RIFF or RIFX form and returns a view borrowing its declared prefix. The
+/// returned container's source length identifies the first following byte. Its form type and byte
+/// order are copied values. Use the iterator to check the children.
 ///
 /// ```zig
 /// const std = @import("std");
@@ -239,8 +233,9 @@ test "RIFF outer admission leaves malformed children lazy and trailing bytes out
     );
 }
 
-/// Reads copied ID and size fields in the supplied byte order; does not admit the payload extent.
-/// Returns `InvalidRiff` when fewer than eight header bytes are available.
+/// Reads the first eight bytes and returns a copied ID and payload size. Use the enclosing form's
+/// byte order. Short headers return `InvalidRiff`. Iteration also checks the payload and pad
+/// extent.
 pub fn readHeader(source: []const u8, byte_order: ByteOrder) HeaderError!ChunkHeader {
     if (source.len < 8) return error.InvalidRiff;
     return .{ .id = source[0..4].*, .size = std.mem.readInt(u32, source[4..8], byte_order) };
@@ -254,28 +249,26 @@ test readHeader {
     try testing.expectEqual(0x12345678, header.size);
 }
 
-/// One bounded traversal of borrowed child bytes. Obtain it from a container or list, or initialize
-/// `.source` after skipping any form-specific payload header; manual initialization defaults to
-/// little-endian sizes. Keep the source alive and immutable. Copies advance independently. Failure
-/// preserves the cursor, permitting a retry with a corrected externally resolved size. Malformed
-/// source needs a new valid source or traversal. No implicit recursion or allocation.
+/// Traverse one region of encoded children. Obtain a cursor from a container or list, or supply the
+/// region and a known chunk-header offset. Keep the source alive and immutable. Copies advance
+/// independently. A failed step preserves the cursor.
 pub const ChunkIterator = struct {
     /// Complete borrowed region containing encoded child chunks.
     source: []const u8,
-    /// Current chunk-header offset; source.len denotes the exact end.
+    /// Byte offset of the next header in source. At source.len the traversal is complete.
     offset: usize = 0,
     /// Byte order for the headers in source.
     byte_order: ByteOrder = .little,
 
-    /// Returns the next chunk, including its optional padding byte, or null at the exact end.
-    /// Invalid framing or an unrepresentable extent returns an error without advancing the cursor.
+    /// Returns the next chunk, or null at the exact end. Success advances over the header, payload,
+    /// and any pad byte. On error the cursor stays at the current header.
     pub fn next(self: *ChunkIterator) ParseError!?Chunk {
         return self.nextSized(null);
     }
 
-    /// Uses an externally resolved payload size, for example an RF64 adapter's directory result.
-    /// This admits geometry only; the caller owns the replacement-size rules and directory state.
-    /// Errors preserve the cursor; at the exact end, returns null without using the replacement.
+    /// Uses a caller-resolved payload size for this chunk. The caller decides when a replacement
+    /// applies, for example from an RF64 size directory. This checks the header, payload, and
+    /// padding extent. An error preserves the cursor. At the exact end it returns null.
     pub fn nextResolved(self: *ChunkIterator, payload_bytes: u64) ParseError!?Chunk {
         return self.nextSized(payload_bytes);
     }
@@ -365,9 +358,9 @@ pub fn chunkSize(payload_bytes: usize) error{SizeOverflow}!usize {
     return std.math.add(usize, end, payload_bytes & 1) catch error.SizeOverflow;
 }
 
-/// Writes a twelve-byte RIFF or RIFX header. `body_bytes` counts all encoded child chunks,
-/// including headers and padding, but excludes the form type. `SizeOverflow` precedes writing;
-/// writer failure can leave a prefix. The caller owns flushing.
+/// Writes a twelve-byte RIFF or RIFX header. Supply the total encoded child bytes, including
+/// headers and padding, as `body_bytes`. The size field also counts the four-byte form type. An
+/// overflowing size fails before writing. A writer failure can leave a prefix.
 pub fn writeHeader(
     form_type: FourCc,
     body_bytes: usize,
@@ -381,9 +374,9 @@ pub fn writeHeader(
     try writer.writeAll(&form_type);
 }
 
-/// Writes one eight-byte header in the selected byte order. The caller must then write exactly the
-/// payload, followed by a zero pad byte when its length is odd. `SizeOverflow` precedes writing;
-/// writer failure can leave a prefix. The caller owns flushing; no data or allocator is retained.
+/// Writes one eight-byte chunk header. Follow it with exactly `payload_bytes` bytes and a zero pad
+/// when that length is odd. An overflowing size fails before writing. A writer failure can leave a
+/// prefix.
 pub fn writeChunkHeader(
     id: FourCc,
     payload_bytes: usize,
@@ -395,8 +388,8 @@ pub fn writeChunkHeader(
     try writer.writeInt(u32, @intCast(payload_bytes), options.byte_order);
 }
 
-/// Writes one complete chunk and zero padding. Payload and writer storage must be disjoint. Size
-/// refusal precedes output; writer failure may leave a prefix. The caller owns flushing.
+/// Writes a chunk header, the payload, and a zero pad when needed. Keep the payload and writer
+/// storage disjoint. An overflowing size fails before writing. A writer failure can leave a prefix.
 ///
 /// ```zig
 /// const std = @import("std");

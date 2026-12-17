@@ -1,257 +1,224 @@
 # WAVE and RF64 audio
 
-WAVE stores audio samples and their rate, channel count and representation in a RIFF container.
-RF64 extends its size fields for larger files. `wingman.wav` connects these containers to Wingman's
-PCM, G.711 and ADPCM decoders, returning interleaved `f32` samples. It also writes complete
-mono/stereo PCM16 RIFF files. Use the raw [sample codecs](lpcm.md) when another format or protocol
-already provides the sample layout; use [RIFF](riff.md) for generic chunk framing.
+A WAVE file tells you how to interpret the sound it contains. It gives the sample rate,
+the number of channels and the encoding alongside the audio bytes. RF64 extends WAVE
+to handle larger files. Give `@import("wingman").wav` the complete file in memory.
+It returns the audio as `f32` samples and can also write a new mono or stereo PCM16 file.
 
-The API accepts a complete immutable byte slice. Reading that slice from a file or network, audio
-playback, resampling and speaker placement belong to the caller. A **frame** contains one sample
-per channel at the same instant; stereo samples alternate left/right in source order.
+A **sample** measures one channel at one instant. A **frame** contains one sample
+from each channel. Stereo samples are *interleaved* in playback order, left, right,
+left, right. At 48000 frames per second, one second of stereo audio has 96000 samples.
 
-Use [Zig 0.17.0 and the package setup](../README.md#use-it-in-a-project). The complete
-[WAVE example](../examples/wav.zig) writes a small stereo file, inspects its chunks, then compares
-allocating, caller-buffer and `std.Io` decoding.
+Use the [named Wingman dependency](../README.md#use-it-in-a-project) with Zig 0.17.0
+to run the tests below. In a checkout, `zig build wav-example` writes a file, inspects
+its chunks and compares three ways to decode it. [Runnable example](../examples/wav.zig).
 
-## Choose storage explicitly
+## Decode a complete file
 
-| Operation | Storage and result |
-| --- | --- |
-| `Container.parse`, `Container.iterator` | Borrow source; the caller supplies RF64 directory scratch |
-| `Format.parse`, `Format.frameCount` | Describe format and frame geometry; Microsoft coefficients borrow `fmt\x20` bytes |
-| `decodeRequirements` | Inspect complete file geometry and the decoded sample count; sample contents remain unchecked |
-| `decodeInto` | Use caller sample and directory storage; return an `Audio.View` borrowing the used sample prefix |
-| `decodeAlloc` | Allocate an independent `Audio`; release it with the original allocator |
-| `decodeParallelInto`, `decodeParallelAlloc` | Decode with explicit `std.Io`, bounded workers and `ParallelOptions` |
-| `encodePcm16Requirements`, `encodePcm16Into`, `writePcm16` | Size, fill caller bytes or write a complete PCM16 RIFF file |
-
-Geometry inspection returns `DecodeRequirementsError`; sample decoding adds `InvalidSamples`
-and caller sample-capacity refusal through `DecodeError`. PCM16 sizing returns
-`EncodeRequirementsError`; caller-buffer encoding adds capacity and overlap through `EncodeError`.
-Writer output combines the sizing failures with `std.Io.Writer.Error`.
-
-Serial calls need no scheduler. Allocating calls take a per-call allocator and retain none. An
-`Audio` owns its complete byte allocation, including alignment padding; its `samples` borrow that
-allocation. Copies share ownership: call `deinit(allocator)` exactly once after every sample borrow
-retires. `Audio.view()` borrows samples and copies rate, channel count and optional speaker mask.
+Start with `decodeAlloc(allocator, source)` if you want the samples to outlive the
+file bytes. It reads the format, allocates storage and converts the audio. The test
+creates its own tiny file so you can run it without an audio fixture. If you already
+have a file in memory, pass its bytes directly to `decodeAlloc`.
 
 ```zig
 const std = @import("std");
 const wav = @import("wingman").wav;
 
-test "write a complete file and decode with caller storage" {
-    const source: wav.Audio.View = .{
-        .sample_rate = 8000, .channels = .mono, .samples = &.{ -1, 0.5 },
-    };
-    var bytes: [48]u8 = undefined;
-    const encoded = try wav.encodePcm16Into(source, &bytes);
-    const layout = try wav.decodeRequirements(encoded, &.{});
-    try std.testing.expectEqual(2, layout.frames);
-    var destination: [3]f32 = @splat(42);
-    const audio = try wav.decodeInto(encoded, &destination, &.{});
-    try std.testing.expectEqualSlices(f32, source.samples, audio.samples);
-    try std.testing.expectEqual(42, destination[2]);
+test "keep two stereo frames after releasing the file bytes" {
+    var file: [52]u8 = undefined;
+    const encoded = try wav.encodePcm16Into(.{
+        .sample_rate = 48000,
+        .channels = .stereo,
+        .samples = &.{ -1, 0.5, 0, -0.25 },
+    }, &file);
+
+    const allocator = std.testing.allocator;
+    var audio = try wav.decodeAlloc(allocator, encoded);
+    defer audio.deinit(allocator);
+    @memset(&file, 0);
+
+    const view = audio.view();
+    try std.testing.expectEqual(48000, view.sample_rate);
+    try std.testing.expectEqual(wav.Channels.stereo, view.channels);
+    const channels: usize = @backingInt(view.channels);
+    try std.testing.expectEqual(2, view.samples.len / channels);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 0.5 }, view.samples[0..channels]);
 }
 ```
 
-Ordinary RIFF needs no directory entries, so `&.{}` is sufficient in this example. For arbitrary
-input, first obtain `Container.parse(source).scratchCount()` and reserve that many
-`Container.Iterator.IndexEntry` values, then call `decodeRequirements` or `decodeInto`.
-Each active pass needs exclusive scratch; extra entries are untouched. Requirements can size output but do not certify floating-point values or
-ADPCM predictor state.
+The returned `Audio` owns one allocation. `audio.view()` makes an `Audio.View` that
+copies the metadata and borrows the samples for reading. Use it while the samples
+are alive and unchanged. Once you finish with the view, you can edit `audio.samples`.
 
-```zig
-const std = @import("std");
-const wav = @import("wingman").wav;
-
-test "owned decoding outlives encoded storage" {
-    var bytes: [48]u8 = undefined;
-    const encoded = try wav.encodePcm16Into(.{
-        .sample_rate = 8000, .channels = .mono, .samples = &.{ -1, 0.5 },
-    }, &bytes);
-    var audio = try wav.decodeAlloc(std.testing.allocator, encoded);
-    defer audio.deinit(std.testing.allocator);
-    @memset(&bytes, 0xa5);
-    try std.testing.expectEqualSlices(f32, &.{ -1, 0.5 }, audio.view().samples);
-}
-```
-
-Owned decoding releases inspection scratch before allocating samples, then reacquires conversion
-scratch above them. It frees every partial owner on failure and preserves reclamation with
-tail-based allocators. Empty audio allocates no sample storage. The internal sample owner requests
-exact bytes first; if byte-backed storage is misaligned, it grows that reservation or releases it
-before requesting a padded replacement.
-
-## Supported reading profile
-
-| Representation | Current behavior |
+| Field | What it means |
 | --- | --- |
-| Integer PCM | Unsigned8, signed little-endian16/24/32; extensible meaningful precision is high-aligned, with low padding ignored |
-| IEEE binary32 | Finite values, including signed zero and values outside `[-1, 1]`; NaN/infinity fail conversion |
-| G.711 | A-law and mu-law, including their supported extensible subformat identifiers |
-| ADPCM | Four-bit Microsoft and IMA/DVI WAVE blocks, mono/stereo; inherited numerical limits apply |
-| Channels | Ordinary mono/stereo; supported extensible formats allow nonzero multichannel counts in source order |
+| `sample_rate` | Frames per second. Divide the frame count by this rate to get the duration in seconds. |
+| `channels` | Samples per frame in file order. Use `@backingInt` to get the count. |
+| `samples` | Interleaved `[]f32` on the owner and `[]const f32` on the view. |
+| `channel_mask` | Optional speaker assignments. Ordinary WAVE gives `null`. A zero mask leaves assignments unspecified. |
+| `allocation` | Only on `Audio`. The full byte allocation, including any padding needed to align the samples. |
 
-All normalized integer/companded/ADPCM samples use the raw codecs' PCM16 or precision-specific
-power-of-two scaling. Writing a decoded positive endpoint back to PCM16 does not stretch it to
-one. See [LPCM](lpcm.md), [G.711](g711.md) and [ADPCM](adpcm.md) for their numerical contracts.
+`wav.Channels` and `wav.Format.Channels` name the same enum. It has `.mono` and
+`.stereo` tags. Extensible WAVE can carry more channels, so include an `else` branch
+when switching on the value. Wingman keeps channel order and copies the mask without
+checking speaker placement or rearranging samples.
 
-`Channels` is a non-exhaustive enum: use `@backingInt(channels)` for its count. `channel_mask` is
-copied metadata: null for ordinary formats, zero for unspecified assignments. Masks do not cause
-reordering or validate a speaker arrangement.
+Copying an `Audio` shares its allocation. Call `deinit` exactly once with the original
+allocator after all views are finished. Never free `samples` separately. An empty
+recording needs no sample storage. The decoder releases temporary storage and any
+partial allocation on failure.
 
-`Format.parse` admits a complete `fmt\x20` payload. Its `encoding` holds an LPCM sample format,
-a G.711 law or a raw ADPCM block format. `format.channels()` gives the samples per decoded frame;
-`format.blockLayout()` gives `block_bytes` and `frames_per_block`. An LPCM/G.711 unit is one frame;
-an ADPCM unit is a complete block containing several frames. `format.frameCount(byte_count)`
-checks whole encoded units and counts frames, including any ADPCM padding. It does not read samples
-or apply the file's `fact` prefix.
+## Choose how to read
 
-Copying a `Format` copies its Microsoft coefficient slice, not the bytes. Keep those bytes immutable
-and alive through use. `Format.Error` names header/profile refusals; `Format.CountError` names
-incomplete encoded extents and frame-count overflow.
+| Goal | Calls | Result |
+| --- | --- | --- |
+| Keep an independent copy | `decodeAlloc` | An `Audio` you release with `deinit`. |
+| Reuse your own buffers | `decodeRequirements`, then `decodeInto` | An `Audio.View` borrowing your sample buffer. |
+| Read headers and locate chunks | [`Container.parse` and `Format.parse`](wav-reference.md#walk-the-chunks) | File metadata and borrowed byte ranges. |
+| Divide conversion among workers | [`decodeParallelAlloc` or `decodeParallelInto`](wav-reference.md#divide-conversion-among-workers) | The same ownership choices with an explicit `std.Io` provider. |
 
-The loader accepts reordered `fmt\x20` and `data`, unknown padded chunks and multiple top-level data
-chunks. Each data chunk must independently contain whole frames or ADPCM blocks. Duplicate format
-chunks and trailing bytes are refused. A global ADPCM `fact` count selects an initial frame prefix
-across chunks; every omitted block and adaptive update still validates, including zero output.
+### Reuse your own buffers
 
-Caller-buffer decoding can reuse a single G.711 data chunk in ordinary RIFF after inspecting the
-complete file. Files with multiple data chunks, RF64 and other encodings use the general path;
-both paths retain the same validation and storage rules.
-
-## Inspect chunks and RF64 sizes
-
-`Container.parse` admits the outer WAVE/RF64 header and required RF64 `ds64` directory. Later chunk extents
-remain fallible during iteration. Returned chunks borrow source even after the iterator advances.
-A failed `next` ends that pass; start a fresh iterator to retry. Copying an active iterator shares
-its scratch and does not create an independent traversal. Parsing and traversal return
-`Container.Error`; iterator construction returns `Container.Iterator.InitError` for insufficient
-or aliased directory scratch.
-
-RF64 uses a dedicated 64-bit size for its single sentinel-sized `data` chunk and a directory for
-other sentinel-sized chunks. Explicit 32-bit sizes take precedence over unused replacements.
-Repeated IDs consume directory entries in authored order. Up to 32 records use direct scans;
-larger directories sort caller scratch lazily by ID and ordinal, then use indexed lookup.
-`Container.rf64` exposes copied size/frame counts and the borrowed directory as `Container.Rf64Metadata`.
-The `frame_count` counts decoded frames, one sample per channel. `Container.Iterator.tableEntryUsed(ordinal)`
-observes consumption without advancing traversal.
-
-Complete-file operations reuse that ordering between internal passes while resetting each pass's
-consumption. A requirements or caller-buffer decode prepares an index at most once. Allocating
-decode has two scratch reservations: inspection retires before sample allocation, then conversion
-uses fresh scratch. Each reservation prepares at most once.
-
-After a public iterator reaches the end successfully, `restart()` resets consumption while retaining
-its prepared ordering. Keep its immutable source and exclusive scratch alive throughout both passes.
-A failed pass requires a fresh iterator. Constructing another iterator or starting a separate API
-call always starts fresh; scratch contents are not a persistent cache.
-
-Index preparation remains O(N log N) for N directory records, with eight bytes of scratch per
-record and a physically present twelve-byte record in `ds64`. Tables without a non-data sentinel
-avoid preparation. For untrusted files, bound input bytes before parsing, then inspect
-`Container.parse(source).scratchCount()` before reserving scratch or choosing allocating decode.
-Use decoded requirements/caller storage or a suitable allocator budget for output. An allocator limit alone
-does not bound CPU time; the host controls request concurrency and execution policy.
+Call `Container.parse(source)` to find out how much temporary storage the decoder
+needs. Ordinary RIFF files need none. RF64 can have a directory of chunk sizes.
+Reserve one `Container.Iterator.IndexEntry` per entry returned by `scratchCount()`.
+You can reuse the same temporary storage for sizing and decoding in sequence.
 
 ```zig
 const std = @import("std");
 const wav = @import("wingman").wav;
 
-test "borrow ordinary WAVE chunks" {
-    var bytes: [48]u8 = undefined;
+test "check both buffers before decoding" {
+    var file: [48]u8 = undefined;
     const encoded = try wav.encodePcm16Into(.{
-        .sample_rate = 8000, .channels = .mono, .samples = &.{ -1, 0.5 },
-    }, &bytes);
+        .sample_rate = 8000,
+        .channels = .mono,
+        .samples = &.{ -1, 0.5 },
+    }, &file);
+
     const container = try wav.Container.parse(encoded);
-    try std.testing.expectEqual(0, container.scratchCount());
-    var chunks = try container.iterator(&.{});
-    const format_chunk = (try chunks.next()).?;
-    try std.testing.expectEqualStrings("fmt ", format_chunk.id);
-    const format = try wav.Format.parse(format_chunk.data);
-    const data = (try chunks.next()).?;
-    try std.testing.expectEqualStrings("data", data.id);
-    try std.testing.expectEqual(2, try format.frameCount(data.data.len));
-    try std.testing.expectEqual(null, try chunks.next());
+    var entries: [4]wav.Container.Iterator.IndexEntry = undefined;
+    if (container.scratchCount() > entries.len) return error.InsufficientScratch;
+    const needed = try wav.decodeRequirements(encoded, &entries);
+    try std.testing.expectEqual(2, needed.frames);
+    try std.testing.expectEqual(8, needed.sample_bytes);
+
+    var storage: [3]f32 = @splat(42);
+    if (needed.samples > storage.len) return error.DestinationTooSmall;
+    const view = try wav.decodeInto(encoded, &storage, &entries);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 0.5 }, view.samples);
+    try std.testing.expectEqual(42, storage[2]);
 }
 ```
 
-Scratch entries are byte-aligned and eight bytes each. Their fields are iterator-managed state;
-do not mutate them during a pass. Directory capacity/overlap refusals occur before clearing the
-used scratch; extra capacity stays unchanged.
+`decodeRequirements(source, directory_index)` returns a `DecodeRequirements`.
+It checks the file layout without converting samples. If you already have room
+for the output, you can go straight to `decodeInto`.
 
-## Parallel conversion through std.Io
+| Field | Unit and use |
+| --- | --- |
+| `format` | Parsed `Format`. Microsoft ADPCM prediction coefficients still borrow file bytes. |
+| `frames` | Frames to play after accounting for any ADPCM duration in the file. |
+| `samples` | Number of `f32` elements needed, equal to `frames` times the channel count. |
+| `sample_bytes` | Bytes occupied by those elements, excluding allocation padding. |
+| `directory_entries` | Temporary entries needed per active pass, equal to `container.scratchCount()`. |
 
-Pass a `std.Io` provider, address-stable caller `DecodeWorker` storage and `ParallelOptions`.
-The provider may execute inline and controls its own scheduling allocations; Wingman creates no
-thread pool.
-Defaults use serial conversion below 256 KiB and target at least 64 KiB of encoded data per job.
-Whole frames or ADPCM blocks form disjoint partitions. Thresholds or too few workers can select
-serial conversion. Worker capacity bounds participants, including the calling thread.
+`decodeInto(source, destination, directory_index)` allocates nothing. On success
+you can reuse the file and directory storage immediately. The returned view borrows
+only the used sample range. Keep all of the destination separate from the file and
+the used directory entries, even if you expect spare sample capacity.
 
-Integer PCM with more than 25 meaningful bits can round during `f32` conversion, depending on the
-executing thread's floating-point environment and the target. A provider's workers can have
-different modes from the caller or each other, so parallel and serial results can differ for these
-samples.
+Sizing can succeed before a bad float or ADPCM block causes decoding to fail. In
+that case discard the requested output. See [storage and errors](wav-reference.md#storage-and-errors)
+for the checks each operation performs.
+
+### Size a buffer for raw audio
+
+If you have a complete WAVE or RF64 file, `needed.samples` above already accounts for
+the layout and duration. If another source gives you just the audio bytes, choose the
+decoder from its description of the recording. Pass only the payload to a raw decoder.
+A chunk header or pad byte would be mistaken for audio or cause a length error.
+
+| What you have | Number of `f32` elements for decoding |
+| --- | --- |
+| [LPCM samples](lpcm.md#decode-two-stereo-frames) | `format.sampleCount(bytes.len)`. Each signed 16-bit sample takes two input bytes. |
+| [G.711 voice bytes](g711.md#decode-normalized-samples) | `bytes.len`. Each byte represents one sample. Choose A-law or mu-law from the recording settings. |
+| [ADPCM blocks](adpcm.md#describe-the-blocks) | Multiply `format.frameCount(bytes.len)` by `format.channels` with checked arithmetic. For a prefix, multiply the requested frame count instead. |
+
+For example, **eight input bytes** can mean four PCM16 samples or eight G.711 samples.
+In stereo those are two frames or four frames respectively. In the
+[mono ADPCM example](wav-reference.md#count-playable-frames-across-chunks) eight bytes
+hold nine frames, and the file can tell you to play fewer. Multiplying by the channel
+count makes sense only when you start from a frame count.
+
+All three raw decoders return a slice of your destination. You can reuse the input
+after conversion. Keep any separately borrowed file metadata alive if you plan to
+decode more blocks, especially a Microsoft ADPCM coefficient table.
+
+## Interpret the samples
+
+The decoder keeps the original sample rate. It leaves resampling and playback to
+you. The encoding determines how the numbers relate to the stored audio.
+
+| Stored audio | Decoded values |
+| --- | --- |
+| [Integer LPCM](lpcm.md#decode-normalized-samples) | Unsigned 8-bit or signed little-endian 16-, 24- or 32-bit values scaled around zero. Extensible PCM uses the high bits for reduced precision. |
+| [IEEE binary32](lpcm.md#decode-normalized-samples) | Finite values keep their bits, including negative zero. Values outside −1 to +1 are possible. |
+| [G.711](g711.md) | A-law or mu-law amplitudes divided by 32768. |
+| [ADPCM](adpcm.md) | Four-bit Microsoft or IMA/DVI blocks, mono or stereo. Reconstructed PCM16 amplitudes divided by 32768. |
+
+Integer PCM with more than 25 meaningful bits can round in `f32`. The result can
+depend on the target and the executing thread's floating-point environment.
+A Microsoft ADPCM correction scale that grows above the signed 32-bit limit fails
+decoding, even for audio omitted from the result.
+
+## Write a PCM16 file
+
+Build an `Audio.View` over your `f32` samples or use a view from a decoder.
+`Pcm16` in `encodePcm16Into` describes how the file stores each sample as a
+signed 16-bit integer. Supply complete mono or stereo frames, a
+nonzero sample rate and finite values from −1 through +1. Decide how to handle
+louder floating-point input before writing. The encoder rejects out-of-range values.
+
+`encodePcm16Requirements(source)` checks every sample and returns the exact file
+size, a 44-byte header plus two bytes per sample. Both output calls perform the
+same validation. Use the sizing call when deciding how much space to reserve.
 
 ```zig
 const std = @import("std");
 const wav = @import("wingman").wav;
 
-test "parallel API permits an inline std.Io provider" {
-    var bytes: [56]u8 = undefined;
-    const encoded = try wav.encodePcm16Into(.{
-        .sample_rate = 48000, .channels = .stereo,
-        .samples = &.{ -1, 1, -0.5, 0.5, 0, 0.25 },
-    }, &bytes);
-    var samples: [6]f32 = undefined;
-    var workers: [2]wav.DecodeWorker = undefined;
-    // Each call joins its jobs, so both the output and worker reservations can be reused.
-    for (0..2) |_| {
-        const audio = try wav.decodeParallelInto(
-            std.Io.failing, encoded, &samples, &.{}, &workers,
-            .{ .minimum_bytes = 0, .minimum_job_bytes = 1 },
-        );
-        try std.testing.expectEqualSlices(
-            f32, &.{ -1, 32767.0 / 32768.0, -0.5, 0.5, 0, 0.25 }, audio.samples,
-        );
-    }
+test "write identical files to a slice and a writer" {
+    const input: wav.Audio.View = .{
+        .sample_rate = 8000,
+        .channels = .mono,
+        .samples = &.{ -1, 1 },
+    };
+    const size = try wav.encodePcm16Requirements(input);
+    try std.testing.expectEqual(48, size);
+
+    var buffer: [64]u8 = undefined;
+    const file = try wav.encodePcm16Into(input, &buffer);
+    try std.testing.expectEqual(size, file.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 128, 255, 127 }, file[44..]);
+
+    var other: [48]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&other);
+    try wav.writePcm16(input, &writer);
+    try std.testing.expectEqualSlices(u8, file, writer.buffered());
 }
 ```
 
-Every submitted job finishes before return on success, content error or `Canceled`. Used workers
-clear source, output and coefficient borrows; inactive slots need not be initialized or touched.
-The first content failure in input order is reported after joining, regardless of completion
-order. Error/cancellation leaves caller output unpublished; owned operations free partial samples.
+`encodePcm16Into(source, destination)` returns the bytes it filled at the start of
+your buffer. `writePcm16(source, writer)` sends the file to a `*std.Io.Writer`.
+Keep writer storage separate from input samples. Flush a buffered file or network
+writer yourself. A backend failure can leave some bytes buffered or sent.
 
-## Admission, failure and writing
+The encoder multiplies by 32768, rounds halfway cases away from zero and uses
+−32768 and 32767 for the two endpoints. Decoding the positive endpoint gives
+32767/32768. The encoder adds no dither. It writes ordinary RIFF with 32-bit size
+fields. It omits speaker masks and other source metadata. It cannot write RF64
+or compressed audio.
 
-Caller decoding requires the **entire destination reservation**, all worker storage and used
-directory scratch to be pairwise disjoint and disjoint from source. This admission happens before
-output writes; unlike the raw codecs, unused destination capacity participates in WAVE's alias
-check. Insufficient or aliased directory storage is refused before clearing it. Later sizing can
-modify directory scratch even when sample capacity is insufficient. Successful conversion and
-content failure leave unused sample capacity unchanged; a content failure can change the used
-region, which must be discarded unless the call succeeds.
-
-`InvalidWave` covers malformed framing, metadata or blocks. `UnsupportedWave` identifies an
-unsupported representation/profile choice. `InvalidSamples` covers invalid floating-point or
-normalized writer samples. `SizeOverflow`, `InsufficientScratch`, `DestinationTooSmall` and
-`OverlappingStorage` identify storage/count admission. Allocating variants add `OutOfMemory`; parallel
-variants add `Canceled`. Exact error unions are listed in the API reference.
-
-PCM16 writing accepts finite normalized mono/stereo samples in `[-1, 1]`, a valid nonzero sample
-rate and output fitting RIFF's32-bit extent. It validates all input before writer mutation, rounds
-nearest with ties away from zero and clamps endpoints to -32768/32767 without dithering. Speaker
-masks are not written. Caller-buffer encoding checks only its used output span; invalid input and
-capacity/alias refusals preserve all destination bytes. `writePcm16` uses a concrete
-`*std.Io.Writer`: input samples must be disjoint from its storage, backend failure may leave a
-prefix, and the caller flushes it. No encoded RF64 or compressed output is provided.
-
-The supported RF64 profile follows [EBU Tech3306 v1.1](https://tech.ebu.ch/docs/tech/tech3306v1_1.pdf).
-[Microsoft's format descriptors](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-waveformatextensible)
-describe channel/precision metadata. Reader tolerance for missing `fact`, short ordinary float or
-G.711 records, advisory byte rates and nonzero pad bytes does not certify those files against
-every writer requirement. RIFX, Wave64, BW64, binary64, `LIST/wavl`/`slnt`, fragmented input,
-metadata editing, seeking, resampling and playback are outside the current surface.
+For the exact format rules, RF64 directory handling, worker options and error
+sets, see the [WAVE reference](wav-reference.md).

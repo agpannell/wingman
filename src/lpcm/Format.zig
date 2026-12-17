@@ -1,22 +1,27 @@
-//! Encoded representation of one uncompressed audio sample: its numerical container, meaningful bit
-//! count and byte order. A sample is one channel value; rate and channel layout belong to the
-//! caller. Construct a value directly, then use validBitCount or sampleCount to validate it. These
-//! queries inspect representation and extent, without reading samples or retaining storage.
+//! How one channel value is stored. Choose an [Encoding](#wingman.lpcm.Format.Encoding) and set the
+//! byte order and precision if the defaults do not match your source.
+//!
+//! Use [validBitCount](#wingman.lpcm.Format.validBitCount) to check the precision and
+//! [sampleCount](#wingman.lpcm.Format.sampleCount) to size a decode buffer. These queries work from
+//! the format and byte count alone.
 
 const std = @import("std");
 const Format = @This();
 const testing = std.testing;
 
-/// Encoded numerical container. The int32 operations accept integer encodings only.
+/// Storage type and width of one sample. The int32 operations accept only integer encodings.
 encoding: Encoding,
-/// Meaningful high bits of an integer container; low bits are padding. Null uses the full width.
-/// Integer precision is one through the container width; float formats require their full width.
+/// Number of meaningful bits. Null uses the full width, which float encodings require. Integers
+/// allow one bit through the full width. For 20 bits in a 24-bit sample, decoding ignores the
+/// bottom four bits and encoding clears them.
 valid_bits: ?u7 = null,
-/// Byte order of the numerical container. Ignored for one-byte samples.
+/// Byte order within each sample. Little-endian puts the least significant byte first. This setting
+/// has no effect on one-byte samples.
 endian: std.lang.Endian = .little,
 
-/// Encoded sample containers. Unsigned integers use a midpoint bias; signed integers use two's
-/// complement. Meaningful integer bits occupy the high end of the container.
+/// The number in each name gives the storage width in bits. Signed integers use two's complement.
+/// Unsigned integers put silence at the midpoint. Floating-point samples use IEEE binary32 or
+/// binary64 and must be finite.
 pub const Encoding = enum {
     unsigned8,
     signed16,
@@ -71,8 +76,12 @@ test validBitCount {
     try testing.expectError(error.InvalidFormat, excessive.validBitCount());
 }
 
-/// Counts complete encoded samples after validating the representation. Invalid format takes
-/// precedence over an incomplete byte extent. This does not inspect sample content or allocate.
+/// Returns the number of samples across all channels. For example, eight bytes of signed 16-bit
+/// audio hold four samples, enough for two stereo frames. Check the channel count separately if you
+/// need whole frames.
+///
+/// An invalid format takes precedence over a partial final sample. This step does not inspect
+/// sample values.
 pub fn sampleCount(self: Format, byte_count: usize) CountError!usize {
     _ = try self.validBitCount();
     const width = self.encoding.byteCount();

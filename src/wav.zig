@@ -1,19 +1,25 @@
-//! Complete RIFF/WAVE and RF64 audio decoding, plus mono/stereo PCM16 writing. A frame contains one
-//! sample per channel. Decoding returns interleaved f32 samples in source channel order, preserving
-//! rate and an optional extensible speaker mask without resampling. Integer PCM, G.711, Microsoft
-//! ADPCM and IMA/DVI WAVE blocks normalize to f32; finite binary32 samples retain their values,
-//! including values outside [-1, 1]. Data chunks must be top-level and individually frame/block
-//! aligned; LIST/wavl and slnt are not decoded. RIFX, Wave64 and BW64 containers are unsupported.
-//! Integer PCM with more than 25 meaningful bits can round during f32 conversion, depending on the
-//! target and executing thread's floating-point environment. Parallel workers may use different
-//! modes from the caller or one another. Microsoft ADPCM blocks whose adaptive delta exceeds signed
-//! 32-bit range are rejected.
+//! Read a complete RIFF/WAVE or RF64 file and write mono or stereo PCM16 WAVE files. A frame
+//! contains one sample per channel. Decoding returns interleaved f32 samples in file order,
+//! preserving the sample rate and optional speaker mask.
 //!
-//! Use decodeAlloc for an independent sample owner, or decodeRequirements and decodeInto with
-//! explicit sample/directory storage. ADPCM fact counts select a frame prefix while every encoded
-//! block remains validated. Chunk inspection borrows source bytes. Allocating operations retain no
-//! allocator; parallel variants borrow std.Io and bounded caller workers until all jobs finish.
-//! Writing supports finite normalized mono/stereo PCM16 RIFF, within its 32-bit size limit.
+//! Start with [decodeAlloc](#wingman.wav.decodeAlloc) for independently owned audio. To reuse your
+//! buffers, call [decodeRequirements](#wingman.wav.decodeRequirements) and
+//! [decodeInto](#wingman.wav.decodeInto). Use [Container](#wingman.wav.Container) to inspect chunks
+//! without converting samples.
+//!
+//! Integer PCM, G.711 and four-bit Microsoft and IMA/DVI ADPCM decode to normalized samples. Finite
+//! binary32 values can exceed that range. Integer PCM with more than 25 meaningful bits can round
+//! according to the target and executing thread's floating-point environment. Parallel workers can
+//! have different rounding modes.
+//!
+//! Keep the complete file unchanged while decoding. Top-level data chunks can precede the format
+//! and must each contain whole frames or ADPCM blocks. The ADPCM fact count limits output while
+//! every block is checked. RIFX, Wave64, BW64 and audio inside LIST/wavl are outside this reader's
+//! scope.
+//!
+//! Use [encodePcm16Into](#wingman.wav.encodePcm16Into) for a byte buffer or
+//! [writePcm16](#wingman.wav.writePcm16) for a writer. Both take normalized f32 samples and store
+//! signed 16-bit integers in an ordinary RIFF file.
 
 const std = @import("std");
 const spans = @import("common/byte_ranges.zig");
@@ -32,23 +38,24 @@ pub const Channels = Format.Channels;
 pub const DecodeWorker = sample_decode.DecodeWorker;
 pub const ParallelOptions = sample_decode.ParallelOptions;
 
-/// Malformed/unsupported WAVE or geometry overflow, plus directory storage refusal.
+/// Invalid or unsupported WAVE data, a size overflow, or insufficient or overlapping directory
+/// storage.
 pub const DecodeRequirementsError = Container.Iterator.InitError || Format.Error || Format
     .CountError;
 
 /// Complete-file decoding also rejects invalid sample values and insufficient sample capacity.
 pub const DecodeError = DecodeRequirementsError || error{ InvalidSamples, DestinationTooSmall };
 
-/// Allocating decode reports content/size failures, allocation exhaustion or source overlap with
-/// allocated directory storage. Partial ownership is released on error.
+/// An invalid or unsupported file, bad sample, size overflow, allocation failure or overlapping
+/// storage. The decoder releases partial allocations before returning.
 pub const DecodeAllocError = Format.Error || DecodeWorker.Error || std.mem.Allocator.Error || error{
     OverlappingStorage,
 };
 
-/// Cancellation ends every work borrow before return; caller output remains unpublished on error.
+/// Caller-buffer decoding can also be canceled. Discard the requested output on error.
 pub const ParallelDecodeError = DecodeError || std.Io.Cancelable;
 
-/// Allocating parallel decode combines source/storage failures, exhaustion and cancellation.
+/// Allocating parallel decode adds cancellation to the allocating decoder's errors.
 pub const ParallelDecodeAllocError = DecodeAllocError || std.Io.Cancelable;
 
 /// Invalid rate/layout/samples or unrepresentable PCM16 RIFF output.
@@ -62,25 +69,33 @@ pub const EncodeRequirementsError = error{
 /// Caller-buffer encoding also rejects insufficient or aliased output.
 pub const EncodeError = EncodeRequirementsError || error{ DestinationTooSmall, OverlappingStorage };
 
-/// Complete-file geometry, not proof that encoded sample/block contents are valid. Format metadata
-/// is copied except Microsoft coefficient bytes, which borrow the source until conversion retires.
+/// Storage needed to decode the file. Use samples to size an f32 slice and sample_bytes for a byte
+/// budget. The decoder still needs to check sample values and predictor state. Microsoft ADPCM
+/// coefficients in format borrow the file bytes.
 pub const DecodeRequirements = struct {
-    /// Admitted codec and source metadata; Microsoft coefficients still borrow the source.
+    /// Codec and file metadata. Microsoft coefficients still borrow the file.
     format: Format,
     /// Decoded frames after applying any ADPCM fact prefix.
     frames: usize,
     /// Interleaved sample values, equal to frames times the channel count.
     samples: usize,
-    /// Bytes for exactly samples f32 values, excluding any allocation alignment padding.
+    /// Bytes occupied by the f32 samples, excluding any alignment padding.
     sample_bytes: usize,
     /// RF64 index entries required for each active container pass.
     directory_entries: usize,
 };
 
-/// Inspects the complete container, format and data geometry, including global ADPCM fact trimming.
-/// Reserve Container.parse(source).scratchCount() directory entries first; scratch is exclusive to
-/// each pass. Unknown chunks are skipped and data may precede fmt. Samples and predictor state
-/// remain unchecked.
+/// Calculates output size across all data chunks, including any ADPCM frame limit. First call
+/// [Container.parse](#wingman.wav.Container.parse) and reserve
+/// [scratchCount](#wingman.wav.Container.scratchCount) directory entries. Pass an empty slice for
+/// ordinary RIFF.
+///
+/// Use the samples field for the length of your f32 destination. Each stereo frame takes two sample
+/// slots. Sizing checks the file layout. Decoding can still fail on a nonfinite sample or an
+/// invalid ADPCM block.
+///
+/// Only this pass may use the entries during the call. You can reuse them immediately afterward.
+/// The result can borrow Microsoft ADPCM coefficients from the file.
 pub fn decodeRequirements(
     source: []const u8,
     directory_index: []Container.Iterator.IndexEntry,
@@ -90,10 +105,13 @@ pub fn decodeRequirements(
     return inspectDataChunks(&chunks, null);
 }
 
-/// Decodes a complete file into independent samples. All temporary scratch and partial ownership
-/// retire on failure. Zero frames allocate no sample storage. Metadata/data ordering, multiple data
-/// chunks and unknown padded chunks are supported; trailing bytes and duplicate fmt are refused.
-/// Wide integer PCM conversion may depend on the calling thread's floating-point environment.
+/// Returns an [Audio](#wingman.wav.Audio) independent of the file. Call
+/// [deinit](#wingman.wav.Audio.deinit) once with the same allocator after using the samples. The
+/// decoder releases temporary storage on every exit and partial results on failure. Zero frames
+/// need no sample storage.
+///
+/// Data chunks are decoded in file order. Unknown padded chunks are skipped. Duplicate format
+/// chunks and bytes after the container are rejected.
 pub fn decodeAlloc(allocator: std.mem.Allocator, source: []const u8) DecodeAllocError!Audio {
     return decodeOwned(false, allocator, undefined, source, &.{}, .{});
 }
@@ -112,11 +130,14 @@ test decodeAlloc {
     try testing.expectEqual(3, audio.samples.len / @as(usize, @backingInt(audio.channels)));
 }
 
-/// Decodes into a used caller sample prefix without allocating. Directory scratch comes from
-/// Container.parse(source).scratchCount(). Source, destination and used scratch must be disjoint.
-/// Capacity and alias refusals precede output writes; content errors can leave partial unpublished
-/// samples. The returned view survives scratch retirement and borrows only destination storage.
-/// Wide integer PCM conversion may depend on the calling thread's floating-point environment.
+/// Decodes without allocating. The returned [Audio.View](#wingman.wav.Audio.View) borrows only the
+/// samples written at the start of the destination. You can reuse the file and directory storage
+/// after return.
+///
+/// See [decodeRequirements](#wingman.wav.decodeRequirements) for buffer sizes. Keep the entire
+/// destination, used directory entries and file bytes disjoint. Capacity and overlap errors leave
+/// samples unchanged. Discard the requested output on a content error because some samples may
+/// already have been written.
 pub fn decodeInto(
     source: []const u8,
     destination: []f32,
@@ -162,10 +183,12 @@ test decodeInto {
     try testing.expectEqualSlices(f32, source.samples, audio.samples);
 }
 
-/// Allocating complete-file decode using explicit std.Io and bounded workers, including the caller.
-/// The provider may run jobs inline and controls its own scheduling allocations. Every submitted
-/// job finishes before success, error or cancellation returns. Source/worker borrows do not escape.
-/// Wide integer PCM conversion may depend on each executing thread's floating-point environment.
+/// Returns owned audio like [decodeAlloc](#wingman.wav.decodeAlloc). Keep the worker array separate
+/// from the file. Its length limits participation including the caller. The provider can run jobs
+/// inline and controls its scheduling allocations.
+///
+/// All jobs finish before return, even on cancellation. The decoder releases partial results on
+/// failure. Wide integer rounding can vary between workers.
 pub fn decodeParallelAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -195,10 +218,12 @@ test decodeParallelAlloc {
     try testing.expectEqual(6, audio.samples.len);
 }
 
-/// Parallel decode into caller samples without library allocation. Worker, sample and used index
-/// reservations must be pairwise disjoint and disjoint from source. All submitted work retires on
-/// every exit, including Canceled. Failed output remains unpublished, even if some jobs completed.
-/// Wide integer PCM conversion may depend on each executing thread's floating-point environment.
+/// Returns a view of caller samples like [decodeInto](#wingman.wav.decodeInto). Keep the file,
+/// entire sample buffer, used directory entries and entire worker array pairwise disjoint. Wingman
+/// allocates nothing. The provider can run jobs inline and controls its own scheduling allocations.
+///
+/// Every job finishes before return. On error or cancellation discard the requested output even if
+/// some jobs completed. Wide integer rounding can vary between workers.
 pub fn decodeParallelInto(
     io: std.Io,
     source: []const u8,
@@ -430,8 +455,9 @@ fn decodeDataChunks(
     if (offset != samples.len) return error.InvalidWave;
 }
 
-/// Returns complete PCM16 RIFF output bytes after validating rate, mono/stereo frame geometry and
-/// every finite sample in [-1, 1]. Size arithmetic is checked before any writer mutation.
+/// Returns the total file size in bytes, including the 44-byte header. Checks the nonzero sample
+/// rate, whole mono or stereo frames, RIFF size and byte rate limits, and every sample. Supply
+/// finite values from -1 through +1.
 pub fn encodePcm16Requirements(source: Audio.View) EncodeRequirementsError!usize {
     const channels: u32 = @backingInt(source.channels);
     if (source.sample_rate == 0) return error.InvalidRate;
@@ -447,10 +473,12 @@ pub fn encodePcm16Requirements(source: Audio.View) EncodeRequirementsError!usize
     return std.math.add(usize, 44, source.samples.len * 2) catch error.SizeOverflow;
 }
 
-/// Writes complete normalized mono/stereo PCM16 RIFF. Invalid input leaves the writer untouched;
-/// writer failure may leave a prefix. Samples must be disjoint from writer storage. Rounding uses
-/// nearest integer, with halfway ties away from zero and no dithering; endpoints map to
-/// -32768/32767. Extensible speaker-mask metadata is not encoded. The caller owns flushing.
+/// Writes a complete mono or stereo PCM16 RIFF file after checking all input. Keep samples separate
+/// from writer storage. Invalid input leaves the writer unchanged. A writer failure can leave some
+/// bytes buffered or sent. Flush it yourself.
+///
+/// Samples scale by 32768 with halfway cases rounded away from zero and no dither. The endpoints
+/// become -32768 and 32767. Speaker masks are omitted.
 pub fn writePcm16(
     source: Audio.View,
     writer: *std.Io.Writer,
@@ -472,8 +500,12 @@ test writePcm16 {
     try testing.expectEqualSlices(u8, &.{ 0, 128, 0, 64 }, writer.buffered()[44..]);
 }
 
-/// Writes a complete file into a used caller byte prefix. Admission failures preserve the entire
-/// destination, including unused capacity. Input samples and output must be disjoint.
+/// Writes a complete file using the same conversion as [writePcm16](#wingman.wav.writePcm16). The
+/// returned slice borrows the bytes filled at the start of the destination. Use
+/// [encodePcm16Requirements](#wingman.wav.encodePcm16Requirements) to size it.
+///
+/// Checks input, capacity and then overlap between samples and the bytes to write. Any error leaves
+/// the whole destination unchanged. Spare bytes stay untouched.
 pub fn encodePcm16Into(source: Audio.View, destination: []u8) EncodeError![]u8 {
     const bytes = try encodePcm16Requirements(source);
     if (destination.len < bytes) return error.DestinationTooSmall;

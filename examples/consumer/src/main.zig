@@ -1445,11 +1445,11 @@ test "G.711 refusal ordering preserves caller storage" {
 test "G.711 PCM16 encoding and direct law conversion" {
     const source = [_]i16{ -32768, -1, 0, 32767 };
     var bytes: [6]u8 = @splat(0xa7);
-    const encoded = try g711.encodeInto(&source, &bytes, .mulaw);
+    const encoded = try g711.encodeI16Into(&source, &bytes, .mulaw);
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x7f, 0xff, 0x80 }, encoded);
     try std.testing.expectEqualSlices(u8, &.{ 0xa7, 0xa7 }, bytes[4..]);
     var samples: [4]i16 = undefined;
-    _ = try g711.decodePcm16Into(encoded, &samples, .mulaw);
+    _ = try g711.decodeI16Into(encoded, &samples, .mulaw);
     try std.testing.expectEqualSlices(i16, &.{ -32124, 0, 0, 32124 }, &samples);
     var converted: [2]u8 = undefined;
     _ = try g711.transcodeInto(&.{ 0xaf, 0x2f }, &converted, .mulaw_to_alaw);

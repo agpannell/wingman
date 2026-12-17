@@ -1,11 +1,15 @@
-//! Convert integer PCM and finite IEEE binary32/binary64 samples using caller-owned storage. The
-//! lpcm namespace covers both representations. A sample is one channel value. These operations do
-//! not assign a rate or channel layout. Reduced integer precision occupies the high bits of its
-//! byte container; low padding is ignored on decoding and cleared on encoding. The default
-//! operations use normalized f32 samples, including finite float values outside [-1, 1]. Decoding
-//! wide integers or binary64 to f32 can round. The int32 namespace decodes integer representations
-//! exactly; the float64 namespace preserves finite binary64 wire values. Conversion allocates
-//! nothing and retains no borrowed storage.
+//! Convert raw audio bytes to and from sample values. One sample is one channel's amplitude at one
+//! instant. A stereo frame contains two samples. Conversion keeps the original order and leaves
+//! channel layout and sample rate to the caller.
+//!
+//! Describe one stored sample with [Format](#wingman.lpcm.Format). Use
+//! [decodeInto](#wingman.lpcm.decodeInto) to read f32 samples and
+//! [encodeInto](#wingman.lpcm.encodeInto) or [writeAll](#wingman.lpcm.writeAll) to write them.
+//! Integers map to a scale from −1 to +1. Finite floating-point values can exceed that range.
+//!
+//! Choose [int32](#wingman.lpcm.int32) for exact integer conversion or
+//! [float64](#wingman.lpcm.float64) to decode every supported format without rounding. All three
+//! interfaces use caller storage, allocate nothing and retain no references.
 
 const std = @import("std");
 const memory = @import("common/byte_ranges.zig");
@@ -18,17 +22,17 @@ const FloatControl = binary_float.test_support.FloatControl;
 pub const Format = @import("lpcm/Format.zig");
 const Encoding = Format.Encoding;
 
-/// Invalid representation, incomplete source, insufficient/aliased output or invalid float input.
+/// Invalid format, incomplete sample, insufficient space, overlap or invalid float conversion.
 pub const DecodeError = Format.CountError || error{
     DestinationTooSmall,
     OverlappingStorage,
     InvalidSamples,
 };
 
-/// Invalid representation, nonfinite/out-of-range samples or unrepresentable encoded extent.
+/// Invalid format, encoded size overflow or a sample outside the output range.
 pub const ValidateError = Format.Error || error{ InvalidSamples, SizeOverflow };
 
-/// Encoding admission also rejects insufficient or aliased caller output.
+/// Encoding also requires enough space and disjoint source and output ranges.
 pub const EncodeError = ValidateError || error{ DestinationTooSmall, OverlappingStorage };
 
 pub const int32 = @import("lpcm/int32.zig");
@@ -43,18 +47,21 @@ test {
     _ = sample_rounding;
 }
 
-/// Converts all source samples into a used destination prefix. Format, complete-sample extent,
-/// capacity and alias failures precede writes; a nonfinite float may leave partial output, which
-/// remains unpublished on error. Source and the used destination must stay live and disjoint until
-/// return, and source must remain unchanged. Integer samples with more than 25 meaningful bits can
-/// round to f32; the result can depend on the executing thread's floating-point rounding mode and
-/// target. Binary64 samples narrow to f32 using nearest-even rounding; very small values can become
-/// signed zero. A nonfinite binary64 source or narrowed result fails before writing its destination
-/// slot.
+/// Returns the part of the destination filled with samples. Keep the source unchanged and separate
+/// from that part until return. Format, whole-sample, capacity and overlap checks finish before the
+/// first write.
+///
+/// Integer values are centered at zero and divided by 2^(valid bits - 1). Above 25 valid bits the
+/// result can round, depending on the target and executing thread's rounding mode. Finite binary32
+/// values keep their bits. Binary64 rounds to nearest with ties to even and can underflow to signed
+/// zero.
+///
+/// Discard the output on InvalidSamples. A nonfinite binary32 value can reach its slot before the
+/// check. Binary64 conversion rejects nonfinite input or overflow before writing that slot. Earlier
+/// samples may already have been written in either case.
 pub fn decodeInto(source: []const u8, destination: []f32, format: Format) DecodeError![]f32 {
-    // Establish shape and disjoint storage before decoding; a later bad float can leave writes.
-    // Keep geometry admission inline. This avoids a wider load across the caller's separate format
-    // stores, which can stall short conversions before sample work starts.
+    // Count samples inline. This avoids a wider load across the caller's separate format stores,
+    // which can stall short conversions before sample work starts.
     const count = try @call(.always_inline, Format.sampleCount, .{ format, source.len });
     if (destination.len < count) return error.DestinationTooSmall;
 
@@ -275,8 +282,8 @@ test "PCM finite binary32 words survive exactly and failed output remains unpubl
     }
 }
 
-/// Validates the representation, output extent and all input without writing or retaining storage.
-/// Integer input must be finite and in [-1, 1]; floating-point formats accept any finite f32.
+/// Checks the format, encoded byte count and all samples without writing. Integer output requires
+/// finite values in [-1, 1]. Float output accepts every finite f32.
 pub fn validate(source: []const f32, format: Format) ValidateError!void {
     _ = try format.validBitCount();
     const width = format.encoding.byteCount();
@@ -356,11 +363,13 @@ test "vector validation rejects every invalid lane and preserves caller output" 
     }
 }
 
-/// Encodes into a borrowed byte prefix, preserving the whole destination on admission failure.
-/// Integer input is multiplied by 2^(valid bits - 1), rounded halfway away from zero and clamped to
-/// the signed range. Unsigned formats are biased by the same power of two; low padding is zeroed.
-/// Finite float32 samples retain their bits, including signed zero and values outside [-1, 1].
-/// Encoding finite f32 samples as binary64 is exact.
+/// Returns the bytes written at the start of the destination. After
+/// [validate](#wingman.lpcm.validate), checks capacity and overlap with the bytes to write. Any
+/// error leaves the whole destination unchanged.
+///
+/// Integer output scales by 2^(valid bits - 1), rounds halfway cases away from zero and clamps to
+/// the signed range. Unsigned output adds the same power of two. Padding is zero. Binary32
+/// preserves finite bits, including signed zero. Widening to binary64 is exact.
 pub fn encodeInto(source: []const f32, destination: []u8, format: Format) EncodeError![]u8 {
     // Validate before capacity and overlap checks, preserving admission order and output bytes.
     try validate(source, format);
@@ -503,9 +512,9 @@ test "symmetric PCM encoding preserves endpoints, byte order and finite float bi
     );
 }
 
-/// Writes every sample in the chosen representation, after validating the complete source. Writer
-/// failure may leave a byte prefix; the caller owns flushing and must keep source disjoint from
-/// Writer storage. Integer samples use the quantization described by `encodeInto`.
+/// Writes all samples using the conversion rules of [encodeInto](#wingman.lpcm.encodeInto).
+/// Validation finishes before the first write. A writer failure can leave some bytes buffered or
+/// sent. Keep the source separate from writer storage and flush the writer yourself.
 pub fn writeAll(
     source: []const f32,
     writer: *std.Io.Writer,
