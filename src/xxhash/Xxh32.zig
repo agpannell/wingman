@@ -1,13 +1,13 @@
-//! Computes noncryptographic 32-bit XXH32 hashes for checksums and lookup keys. `hash` uses seed
-//! zero and `hashSeeded` accepts any u32 seed. Both accept exact, unaligned byte slices without
-//! padding.
+//! XXH32 returns a u32 digest of a byte slice. Use `hash` with seed zero, or `hashSeeded` with any
+//! u32 seed. Reads use fixed little-endian words so the same bytes and seed produce the same digest
+//! across targets.
 //!
-//! Numeric results are independent of host byte order. The upstream canonical four bytes use
-//! big-endian order; LZ4 frame fields use little-endian order.
+//! For fragments, create a state with `init` or `reset`, append bytes with `update`, and read a
+//! snapshot with `final`. The state stores its own pending bytes and copies can continue
+//! independently. An empty stream with seed zero can also start at `.{}`.
 //!
-//! Initialize a caller-owned state with `init(seed)`, then `update` and `final`. Copies continue
-//! independently; `final` is a snapshot and input is never retained. Manage the state fields
-//! through `init`, `reset` and `update`.
+//! The canonical digest bytes are big-endian. LZ4 stores its XXH32 block and content checks
+//! little-endian.
 //!
 //! Algorithm specification and streaming reference:
 //! https://github.com/Cyan4973/xxHash/blob/v0.8.4/doc/xxhash_spec.md
@@ -17,15 +17,16 @@ const Xxh32 = @This();
 const std = @import("std");
 const testing = std.testing;
 
-/// Four running stripe accumulators. Initialize through `init` or `reset`.
+/// Four running values that mix each 16-byte stripe. Use `init` or `reset` to set the seed.
 accumulators: [4]u32 = initialAccumulators(0),
 /// Accepted byte count modulo 2^32.
 total: u32 = 0,
-/// Copied partial stripe; only the `buffered` prefix is active.
+/// Pending bytes copied from input. `buffered` gives the active prefix length.
 tail: [16]u8 = @splat(0),
 /// Active tail byte count, less than 16 in a valid state.
 buffered: u8 = 0,
-/// Remembers a processed stripe after the byte count wraps.
+/// Records whether a complete stripe was processed. Finalization uses this flag to keep the stripe
+/// calculation after the byte count wraps.
 striped: bool = false,
 
 // Yann Collet's xxHash specification defines the word mixing. A stripe feeds four independent
@@ -40,18 +41,18 @@ const prime_3: u32 = 0xc2b2ae3d;
 const prime_4: u32 = 0x27d4eb2f;
 const prime_5: u32 = 0x165667b1;
 
-/// Starts a new stream with any 32-bit seed.
+/// Returns a fresh state for any u32 seed.
 pub fn init(seed: u32) Xxh32 {
     return .{ .accumulators = initialAccumulators(seed) };
 }
 
-/// Starts a stream with any seed in possibly uninitialized storage.
+/// Starts a fresh stream with any u32 seed. The destination may be undefined.
 pub fn reset(self: *Xxh32, seed: u32) void {
     self.* = .{ .accumulators = initialAccumulators(seed) };
 }
 
-/// Appends exact bytes without retaining them. Input must not overlap this mutable state. Total
-/// length wraps modulo 2^32; the long-input path survives counter wrapping.
+/// Adds the supplied bytes in sequence. Keep the input and mutable state disjoint. The state copies
+/// pending bytes, so the caller can reuse the input on return. The count wraps at 2^32.
 pub fn update(self: *Xxh32, input: []const u8) void {
     self.total +%= @truncate(input.len);
     var bytes = input;
@@ -83,7 +84,7 @@ test update {
     try testing.expectEqual(0xaa3da8ff, state.final());
 }
 
-/// Returns a snapshot without resetting. Later updates extend this stream.
+/// Returns the u32 digest so far. This snapshot leaves the state ready for more input.
 pub fn final(self: *const Xxh32) u32 {
     const result: u32 = blk: {
         if (self.striped) break :blk merge(self.accumulators);
@@ -92,13 +93,13 @@ pub fn final(self: *const Xxh32) u32 {
     return finish(result +% self.total, self.tail[0..self.buffered]);
 }
 
-/// Hashes a complete exact byte slice with seed zero and no retained state.
+/// Returns the u32 digest of a complete slice using seed zero.
 pub fn hash(bytes: []const u8) u32 {
     return hashSeeded(0, bytes);
 }
 
-/// Hashes exactly `bytes` with the supplied seed. Empty and unaligned slices need no padding. The
-/// numeric result retains no input or other resource.
+/// Returns the u32 digest of exactly the supplied bytes using `seed`. Empty and unaligned input
+/// slices are valid.
 pub fn hashSeeded(seed: u32, bytes: []const u8) u32 {
     var cursor: usize = 0;
     var result = seed +% prime_5;

@@ -1,21 +1,19 @@
-//! Noncryptographic xxHash algorithms for checksums and lookup keys. Choose the variant required by
-//! the enclosing format or application: classic XXH32 and XXH64 are distinct from XXH3-64 and
-//! XXH3-128. Upstream also calls XXH3-128 XXH128. A custom secret does not make any of these hashes
-//! an authentication mechanism.
+//! xxHash calculates noncryptographic digests for lookup keys, caches and format checksums. Choose
+//! the exact variant and seed required by the caller. XXH32 and XXH64 are the classic algorithms.
+//! XXH3 has separate 64-bit and 128-bit variants.
 //!
-//! Results are numeric values. XXH3-128 returns `u128` with upstream's high 64 bits above its low
-//! 64 bits; its low half must not be assumed to equal XXH3-64. The upstream canonical encoding is
-//! the result in big-endian byte order; enclosing formats may specify another order. For example,
-//! LZ4 and Zstandard store their checksum fields in little-endian order.
+//! Call `hash` for seed zero or `hashSeeded` for another seed. For input that arrives in pieces,
+//! call `reset`, then `update` for each fragment. `final` reads a digest while the same stream can
+//! still accept more bytes. The classic states also offer `init` to return a new value. These
+//! operations allocate nothing.
 //!
-//! Use `Xxh32.hash`, `Xxh64.hash`, `Xxh3_64.hash` or `Xxh3_128.hash` for complete input. Each state
-//! can also be initialized with a seed, updated with fragments and finalized without being
-//! consumed. States allocate nothing; copies continue independently and updates retain no input.
+//! Digest values are integers. The canonical byte representation is big-endian, with the high word
+//! first for the 128-bit result. Follow the format's byte order when writing a field.
 //!
-//! The XXH3 types also accept `Xxh3Options` for a custom secret. Complete calls borrow it only
-//! during the call. A streaming state borrows it until successful reinitialization or the last use
-//! of every copy; keep it alive, immutable and disjoint from each mutable state. See
-//! `Xxh3_64.resetWithOptions` for a module-context example and the family guide for more modes.
+//! Both XXH3 variants take `Xxh3Options` to select a seed or custom secret. A single call borrows
+//! the secret until it returns. A streaming reset borrows the secret for each copy of the state
+//! until that copy is reset successfully or no longer used. A rejected reset keeps any earlier
+//! borrow in effect. See `Xxh3_64.resetWithOptions` for a custom-secret example.
 //!
 //! ```zig
 //! const std = @import("std");

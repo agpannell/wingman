@@ -1,16 +1,14 @@
-//! Cyclic redundancy checks detect accidental corruption using format-specific polynomials. Select
-//! the complete named algorithm required by the format; equal widths or polynomials do not make two
-//! CRCs interchangeable. These checksums do not authenticate data.
+//! A cyclic redundancy check helps detect accidental changes in bytes. Select the algorithm named
+//! by the format. `Crc32IsoHdlc` supplies IEEE CRC-32 for gzip and PNG, and `Crc32Iscsi` supplies
+//! CRC-32C. `Crc16Genibus` and `Crc64Xz` supply GENIBUS and XZ checksums.
 //!
-//! Each type owns its stream state, starts with `init()`, accepts exact unaligned byte slices
-//! through `update`, and returns a non-consuming numeric snapshot with `final`. Copies continue
-//! independently. `hash` handles complete input. No operation allocates or retains input.
-//! Combination accepts finalized checksums and the full u64 second length, without rereading either
-//! sequence.
+//! Use `hash` for whole slices. For input that arrives in pieces, start with `init()`, append with
+//! `update`, and read the checksum so far with `final`. These operations allocate nothing. Each
+//! input slice only needs to stay readable during the call.
 //!
-//! Numeric results have no wire byte order. gzip uses IEEE CRC-32 in little-endian fields; its
-//! truncated header check is also IEEE, not GENIBUS. CRC-64/XZ supplies a checksum, not an XZ
-//! codec.
+//! Use `combine` when you already have two finalized checksums of the same variant. Supply them in
+//! stream order with the second sequence's byte length. `CombineOperator` reuses the length
+//! calculation. When serializing the result, follow the format's byte order.
 
 const portable = @import("crc/portable.zig");
 

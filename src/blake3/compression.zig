@@ -66,7 +66,8 @@ const has_avx512 = blk: {
     break :blk foundation and vector_lengths;
 };
 
-/// Largest native word-parallel batch guaranteed by the selected target CPU.
+/// Native width for independent-message batches on this target. A value of one means the target
+/// uses scalar or paired row operations for the automatically sized batches.
 pub const max_lanes: usize = switch (builtin.cpu.arch) {
     .x86_64 => blk: {
         if (has_avx512) break :blk 16;
@@ -77,8 +78,8 @@ pub const max_lanes: usize = switch (builtin.cpu.arch) {
     else => 1,
 };
 
-/// Loads 0..64 bytes as sixteen little-endian words, zero-padding the unused block bytes. The
-/// caller must supply at most 64 bytes; this primitive does not accept a longer slice.
+/// Reads up to 64 bytes as sixteen little-endian words. Pads the unused block bytes with zero. The
+/// slice may be at any byte alignment.
 pub inline fn loadBlock(bytes: []const u8) Block {
     std.debug.assert(bytes.len <= block_bytes);
     if (bytes.len == block_bytes and builtin.cpu.arch.endian() == .little) {
@@ -103,15 +104,15 @@ pub inline fn loadBlock(bytes: []const u8) Block {
     return result;
 }
 
-/// Writes all chaining words as exactly 32 little-endian bytes.
+/// Writes eight words to 32 bytes, encoding each word little-endian.
 pub fn storeCv(cv: Cv, out: *[32]u8) void {
     for (cv, 0..) |word, i|
         std.mem.writeInt(u32, out[i * 4 ..][0..4], word, .little);
 }
 
-/// Compresses one message block and returns all sixteen output words. `cv` is the incoming chaining
-/// value and `length` is the meaningful byte count, in 0..64. The caller supplies the algorithm's
-/// counter and complete `block_flags`, including chunk/parent/root and mode flags.
+/// Compresses one message block and returns all sixteen words. Supply the incoming chaining value,
+/// 0 through 64 meaningful bytes in a zero-padded block, and all mode and position flags. Use the
+/// chunk index for a chunk, zero for an interior parent, or the output-block index for root output.
 pub inline fn compress(
     comptime kernel: Kernel,
     cv: Cv,
@@ -126,7 +127,8 @@ pub inline fn compress(
     };
 }
 
-/// Returns the first eight output words used by an interior chunk or parent.
+/// Returns the first eight words of `compress` with the same arguments. Interior nodes carry these
+/// words forward. With root flags and output-block index zero they give the default digest.
 pub inline fn chaining(
     comptime kernel: Kernel,
     cv: Cv,
@@ -139,8 +141,8 @@ pub inline fn chaining(
     return words[0..8].*;
 }
 
-/// Caller-retained scratch for a batch width of 4, 8 or 16. Contents are private to
-/// `chunks`/`parents` and need no caller initialization.
+/// Caller-reserved scratch for `chunks` and `parents` at a width of 4, 8 or 16. These functions
+/// initialize the workspace as needed. Read results from their output arguments.
 pub fn MessageWorkspace(comptime lanes: usize) type {
     if (lanes != 4 and lanes != 8 and lanes != 16) {
         @compileError("BLAKE3 batch width must be 4, 8 or 16");
@@ -152,9 +154,9 @@ pub fn MessageWorkspace(comptime lanes: usize) type {
     };
 }
 
-/// Hashes exactly `lanes` complete non-root chunks into supplied chaining values. Input is
-/// `lanes * 1024` bytes, with `lanes` equal to 4, 8 or 16. The first chunk uses `counter`;
-/// `counter + lanes - 1` must fit u64. Input, workspace and output must be disjoint.
+/// Hashes exactly `lanes` complete non-root chunks in input order. Supply `lanes * 1024` bytes,
+/// with lanes 4, 8 or 16, and a counter whose last chunk index fits in u64. Supply the hashing mode
+/// bits. The kernel adds the chunk flags. Input, workspace and output must be disjoint.
 pub noinline fn chunks(
     comptime lanes: usize,
     key: Cv,
@@ -244,9 +246,9 @@ pub noinline fn chunks(
     @memset(&messages.words, @splat(0));
 }
 
-/// Hashes exactly two complete contiguous chunks using paired four-word rows. Input spans 2048
-/// bytes and must be disjoint from output; counter + 1 must fit. Target lowering uses only
-/// guaranteed vector instructions, including narrower SIMD.
+/// Hashes two consecutive 1024-byte chunks in paired four-word rows, returning two non-root
+/// chaining values in input order. Keep input disjoint from output. The second chunk index,
+/// `counter + 1`, must fit in u64. Supply the hashing mode bits.
 pub noinline fn pairChunks(
     key: Cv,
     noalias input: [*]const u8,
@@ -292,8 +294,9 @@ pub noinline fn pairChunks(
     out[1] = first[4..8].* ++ second[4..8].*;
 }
 
-/// Reduces exactly `lanes * 2` child CVs into `lanes` parent CVs. Input/output may overlap;
-/// transpose workspace must be separate from both.
+/// Reduces `lanes * 2` ordered child chaining values into `lanes` interior parents. Supply the mode
+/// bits. The kernel adds the parent flag. Input and output may overlap. Keep the workspace separate
+/// from both.
 pub noinline fn parents(
     comptime lanes: usize,
     key: Cv,
@@ -317,10 +320,10 @@ pub noinline fn parents(
     @memset(&messages.words, @splat(0));
 }
 
-/// Hashes `count` complete non-root chunks, where count is a power of two and at least two. Input
-/// contains `count * 1024` bytes and output has room for `count` chaining values.
-/// `counter + count - 1` must fit u64. Input/output must be disjoint; scratch is separate from both
-/// and 64-byte aligned. Kernel selection follows the compile-time CPU target.
+/// Hashes `count` complete non-root chunks in input order. Count is a power of two and at least
+/// two. Supply `count * 1024` input bytes, `count` output entries, and a counter whose last chunk
+/// index fits in u64. Keep input, output and the 64-byte-aligned scratch array disjoint. The build
+/// target and count select the kernel.
 pub fn batchChunks(
     key: Cv,
     input: [*]const u8,
@@ -355,9 +358,9 @@ pub fn batchChunks(
     }
 }
 
-/// Reduces `count * 2` child chaining values into `count` parents. Count is a positive power of
-/// two. Children/output may overlap; 64-byte-aligned scratch must be separate from both. Kernel
-/// selection follows the compile-time CPU target.
+/// Reduces `count * 2` ordered child chaining values into `count` interior parents. Count is a
+/// positive power of two. Children and output may overlap, including at a partial chaining value
+/// offset with valid pointer alignment. Keep 64-byte-aligned scratch separate from both.
 pub fn batchParents(
     key: Cv,
     input: [*]const Cv,

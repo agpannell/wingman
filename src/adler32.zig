@@ -1,16 +1,15 @@
-//! Computes RFC 1950 Adler-32 checksums over exact caller bytes without allocation. Use `hash` for
-//! a complete buffer or append fragments to a caller-owned `Hasher` state.
+//! Adler-32 is a checksum that helps detect accidental changes during storage or transfer. Use
+//! `hash` for complete input or `Hasher` for pieces that arrive over time. Both return the same
+//! number for the same byte sequence, including 1 for empty input.
 //!
-//! Updates consume their input without retaining it. Empty and unaligned fragments need no padding,
-//! and chunk boundaries do not affect the result. `final` returns a snapshot without resetting the
-//! stream. Empty input has checksum one.
+//! A `Hasher` keeps two running sums and releases each input slice as soon as `update` returns.
+//! `Hasher.final` reads the current checksum while leaving the state ready to accept more bytes.
+//! `combine` joins two finalized checksums using the second sequence's byte length.
+//! `CombineOperator` reuses the length calculation when that length is fixed.
 //!
-//! The result is a numeric u32; zlib encodes it in big-endian byte order. `combine` computes the
-//! checksum of two concatenated sequences from their checksums and the second sequence's length,
-//! without rereading either sequence. `CombineOperator` reuses that operation for a fixed length.
-//! See `Hasher.update` for incremental input and `hash` for checksum byte encoding.
-//!
-//! CPU features follow the compile-time target. Algorithm: https://www.rfc-editor.org/rfc/rfc1950
+//! Zlib stores the checksum as four bytes, most significant first. See `hash` for an example of
+//! storing the numeric value. Computation uses caller storage and allocates nothing.
+//! [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950.html).
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -23,7 +22,8 @@ const testing = std.testing;
 // https://github.com/ebiggers/libdeflate/blob/92e6a0d/lib/x86/adler32_template.h
 
 const modulus = 65521;
-// Maximum bytes before reducing u32 sums, including the largest reduced incoming state.
+// At the largest reduced incoming sums, this many maximum-valued bytes still fit in u32 before the
+// next reduction.
 const max_chunk_bytes = 5552;
 
 const is_x86 = builtin.cpu.arch == .x86 or builtin.cpu.arch == .x86_64;
@@ -59,20 +59,24 @@ const masked_tail = blk: {
     break :blk dot_bytes == 64 or std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vl);
 };
 
-/// Eight-byte incremental state. Copies continue independently; assigning `.init` resets the
-/// stream. Retains no input or allocator and needs no cleanup. Serialize mutation of a shared
-/// state.
+/// Two sums for a byte sequence received in pieces. Call `init()`, append with `update`, and read a
+/// snapshot using `final`. A copied value can extend the same prefix independently. Assign
+/// `Hasher.init()` to start over. This eight-byte value owns no memory. Serialize updates to a
+/// shared instance.
 pub const Hasher = struct {
-    /// Byte sum plus the initial one, reduced modulo 65521 to 0...65520.
+    /// Sum of the byte values plus one, stored as a remainder in 0...65520.
     first: u32 = 1,
-    /// Sum of successive `first` values, reduced modulo 65521 to 0...65520.
+    /// Sum of the successive first values after each byte, stored as a remainder in 0...65520.
     second: u32 = 0,
 
     /// Starts an empty stream with checksum one.
-    pub const init: Hasher = .{};
+    pub fn init() Hasher {
+        return .{};
+    }
 
-    /// Appends bytes without retaining them or reading padding. Empty and unaligned spans are
-    /// accepted. Start with `.init` or a valid copy and keep both sums reduced modulo 65521.
+    /// Extends the sequence with exactly these bytes. Empty input leaves both sums unchanged. Any
+    /// byte alignment is valid and the slice may retire on return. If you supply the sums directly,
+    /// both must start in 0...65520.
     pub fn update(self: *Hasher, bytes: []const u8) void {
         if (vnni and bytes.len >= 4 * dot_bytes) {
             return @call(.always_inline, updateDots, .{ self, bytes });
@@ -89,22 +93,21 @@ pub const Hasher = struct {
 
     test update {
         const chunks = [_][]const u8{ "123", "456", "789" };
-        var state: Hasher = .init;
+        var state = Hasher.init();
         for (chunks) |chunk| state.update(chunk);
 
         try testing.expectEqual(@as(u32, 0x091e01de), state.final());
     }
 
-    /// Returns a snapshot without resetting the stream. The low 16 bits contain the byte sum and
-    /// the high 16 bits contain the prefix sum.
+    /// Returns the two sums packed in a u32. The low 16 bits hold first and the high 16 bits hold
+    /// second. Further updates continue the same sequence.
     pub fn final(self: Hasher) u32 {
         return (self.second << 16) | self.first;
     }
 };
 
-/// Computes the numeric checksum of one complete buffer without allocation or retained input. zlib
-/// stores this integer in big-endian order; the doctest writes those bytes into caller-owned footer
-/// storage.
+/// Computes the numeric checksum of one complete buffer. The example writes it in big-endian byte
+/// order, as a zlib trailer requires. Input may have any byte alignment.
 pub fn hash(bytes: []const u8) u32 {
     // From the initial sums, at most fifteen maximum bytes give first <= 3826 and second <=
     // 30615. Neither sum needs reduction, and these tiny inputs need no vector-column setup.
@@ -117,7 +120,7 @@ pub fn hash(bytes: []const u8) u32 {
         }
         return (second << 16) | first;
     }
-    var state: Hasher = .init;
+    var state = Hasher.init();
     // Inlining lets LLVM specialize the initial sums even when a caller also uses incremental
     // updates.
     @call(.always_inline, Hasher.update, .{ &state, bytes });
@@ -131,26 +134,28 @@ test hash {
     try testing.expectEqual([4]u8{ 0x09, 0x1e, 0x01, 0xde }, footer);
 }
 
-/// Immutable reduced length for combining repeated second-chunk sizes. Copies can be shared across
-/// threads; construction and use allocate nothing.
+/// Combines finalized checksums when the second sequence has a known length. Use `forLength` once,
+/// then call `apply` with each pair of checksums. Copies can be shared across threads and own no
+/// memory.
 pub const CombineOperator = struct {
     /// Second sequence's byte length modulo 65521, in 0...65520. Construct with `forLength`.
     length_mod: u32,
 
-    /// Reduces the second sequence's u64 byte length modulo 65521 before storing the u32 residue.
+    /// Prepares an operator for the second sequence's byte length, including zero.
     pub fn forLength(second_length: u64) CombineOperator {
         return .{ .length_mod = @intCast(second_length % modulus) };
     }
 
     /// Returns the checksum of the first sequence followed by the second. Supply their finalized
-    /// checksums as `first` and `second`; the second sequence must have the length selected by
-    /// `forLength`. Neither sequence's original bytes are needed.
+    /// checksums as `first` and `second`. The second sequence must have the length selected by
+    /// `forLength`. The finalized checksums and length are sufficient.
     pub fn apply(self: CombineOperator, first: u32, second: u32) u32 {
         // Both first sums include the initial one. Adding modulus - 1 removes it without underflow.
         const first_sum = first & 0xffff;
         const low = (first_sum + (second & 0xffff) + (modulus - 1)) % modulus;
 
-        // Every byte in the second sequence adds the first sequence's byte sum to the prefix sum.
+        // Every new prefix in the second sequence includes the first sequence's byte sum. The
+        // second checksum already accounts for its own initial one.
         const shifted_prefix = @as(u64, self.length_mod) * (first_sum + (modulus - 1));
         const high: u32 = @intCast((shifted_prefix + (first >> 16) + (second >> 16)) % modulus);
         return (high << 16) | low;
@@ -527,7 +532,7 @@ test "Adler32 known facts snapshots copies and reset" {
     try testing.expectEqual(@as(u32, 1), hash(""));
     try testing.expectEqual(@as(u32, 0x091e01de), hash("123456789"));
 
-    var state: Hasher = .init;
+    var state = Hasher.init();
     state.update("1234");
     const prefix = state.final();
     try testing.expectEqual(std.hash.Adler32.hash("1234"), prefix);
@@ -542,7 +547,7 @@ test "Adler32 known facts snapshots copies and reset" {
     state.update("56789");
     try testing.expectEqual(@as(u32, 0x091e01de), state.final());
 
-    state = .init;
+    state = Hasher.init();
     try testing.expectEqual(@as(u32, 1), state.final());
 }
 
@@ -555,7 +560,7 @@ test "incremental Adler matches independent std across vector and reduction boun
 
     const chunk_sizes = [_]usize{ 1, 3, 16, 63, 64, 65, 5551, 5552, 5553, 8192, 17000 };
     for (chunk_sizes) |chunk_size| {
-        var state: Hasher = .init;
+        var state = Hasher.init();
         var position: usize = 0;
         while (position < bytes.len) {
             const end = position + @min(chunk_size, bytes.len - position);
@@ -581,7 +586,7 @@ test "maximum-byte Adler facts hold for unaligned slices and incremental boundar
             try testing.expectEqual(vector.expected, hash(input));
         }
         for (chunk_sizes) |chunk_size| {
-            var state: Hasher = .init;
+            var state = Hasher.init();
             var position: usize = 0;
             const input = bytes[1..][0..vector.length];
             while (position < input.len) {
@@ -598,7 +603,7 @@ test "maximum-byte Adler facts hold for unaligned slices and incremental boundar
         for ([_]usize{ 63, 4096, 5376, 65537 }) |split| {
             const input = bytes[1..][0..vector.length];
             const prefix = @min(split, input.len);
-            var state: Hasher = .init;
+            var state = Hasher.init();
             state.update(input[0..prefix]);
             state.update(input[prefix..]);
             try testing.expectEqual(vector.expected, state.final());

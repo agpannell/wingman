@@ -1,7 +1,7 @@
-//! Incremental BLAKE3 hashing: input admission, binary tree reduction, snapshots and explicit
-//! parallel updates. Hasher and ScalarHasher specialize the same state for a compile-time kernel.
-//! Completed chunks become chaining values; final compression remains deferred until the root is
-//! known. No caller bytes are retained after an operation returns.
+//! Incremental BLAKE3 hashing with snapshots and explicit parallel updates. The state holds one
+//! active chunk and a stack of completed subtrees. It defers the last block or parent compression
+//! so finalization can apply the root flag. Hasher and ScalarHasher use this same tree state with
+//! different compile-time kernels.
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -43,22 +43,22 @@ pub const Error = error{
 /// the hasher before reuse after `Canceled`.
 pub const ParallelError = Error || std.Io.Cancelable;
 
-/// Hashing state selected for the compile-time CPU target; construct it at its final address. For
-/// one buffer, use [hash](#wingman.blake3.hasher.HasherFor.hash). For a stream, call
+/// Caller-owned BLAKE3 state with compression selected by the build target. Use
+/// [hash](#wingman.blake3.hasher.HasherFor.hash) for a whole buffer or
 /// [reset](#wingman.blake3.hasher.HasherFor.reset),
 /// [update](#wingman.blake3.hasher.HasherFor.update) and
-/// [final](#wingman.blake3.hasher.HasherFor.final). Start keyed hashing with
-/// [resetKeyed](#wingman.blake3.hasher.HasherFor.resetKeyed), or key derivation with
-/// [resetDerive](#wingman.blake3.hasher.HasherFor.resetDerive).
-/// [finalizeSeek](#wingman.blake3.hasher.HasherFor.finalizeSeek) copies extended output, and
-/// [updateParallel](#wingman.blake3.hasher.HasherFor.updateParallel) uses supplied workspaces.
-/// [clear](#wingman.blake3.hasher.HasherFor.clear) erases retained state. All methods allocate
-/// nothing and retain no input; `ScalarHasher` provides the same methods. The `update`,
-/// `resetKeyed` and `finalizeSeek` pages include executable examples.
+/// [final](#wingman.blake3.hasher.HasherFor.final) for fragments. Choose
+/// [resetKeyed](#wingman.blake3.hasher.HasherFor.resetKeyed) for an authentication tag or
+/// [resetDerive](#wingman.blake3.hasher.HasherFor.resetDerive) for a derived key.
+/// [finalizeSeek](#wingman.blake3.hasher.HasherFor.finalizeSeek) reads extended output.
+/// [updateParallel](#wingman.blake3.hasher.HasherFor.updateParallel) takes caller workspaces.
+/// [clear](#wingman.blake3.hasher.HasherFor.clear) erases the state. An initialized copy can
+/// continue independently. See the linked methods for their storage contracts and examples.
 pub const Hasher = HasherFor(compression.preferred);
 
-/// Portable scalar state with the same methods and ownership contract as `Hasher`. Use it when a
-/// scalar implementation is required independently of the selected CPU features.
+/// Portable scalar state with the methods and ownership contract of
+/// [Hasher](#wingman.blake3.Hasher). Start with [reset](#wingman.blake3.hasher.HasherFor.reset) or
+/// [hash](#wingman.blake3.hasher.HasherFor.hash).
 pub const ScalarHasher = HasherFor(.scalar);
 
 /// Incremental BLAKE3 state specialized for one compression kernel. The current chunk, ordered
@@ -74,8 +74,8 @@ fn HasherFor(comptime kernel: compression.Kernel) type {
         const Self = @This();
         const batch_capacity = if (kernel == .scalar) 2 else @max(2, compression.max_lanes * 8);
 
-        /// Copied chaining key: IV for unkeyed/context hashing, decoded caller/context key
-        /// otherwise.
+        /// Copied mode key in algorithm words. Unkeyed and context hashing use the initial vector.
+        /// Keyed and material hashing use the caller's key or the context-derived key.
         key: ChainingValue,
         /// Current chunk's chaining words, pending final block and zero-based chunk index.
         chunk: ChunkState,
@@ -85,23 +85,21 @@ fn HasherFor(comptime kernel: compression.Kernel) type {
         mode: u32,
         /// Initialized prefix length of stack, measured in chaining values.
         stack_len: u8,
-        /// Ordered subtree values for the accepted chunk prefix; the last parent can stay split.
+        /// Completed subtrees in input order. The last pair can stay separate for root compression.
         stack: [max_depth + 1]ChainingValue,
         /// Temporary chunk/parent values; only the active batch prefix is initialized.
         batch: [batch_capacity]ChainingValue,
         /// Target-dependent transpose/message scratch. Scalar states reserve no message words.
         messages: [if (kernel == .scalar) 0 else 16 * compression.max_lanes]u32 align(64),
 
-        /// Starts unkeyed hashing directly in supplied, possibly uninitialized storage.
+        /// Starts an empty unkeyed stream in existing or undefined state storage.
         pub fn reset(self: *Self) void {
             self.resetMode(compression.iv, 0);
         }
 
-        /// Starts keyed hashing with an exact 32-byte key, copied into retained state.
-        ///
-        /// The doctest borrows state exclusively and clears it on every return. The copied digest
-        /// survives clearing; the caller owns the original key and its lifetime. Reset the cleared
-        /// state before reuse.
+        /// Starts keyed hashing and copies the supplied 32-byte key into the state. Append the
+        /// message bytes with `update` and read the tag with `final`. Clear each sensitive state
+        /// reservation after use. The caller owns the original key and any returned tag.
         pub fn resetKeyed(self: *Self, key: [key_length]u8) void {
             self.resetMode(decodeKey(key), mode_flags.keyed);
         }
@@ -127,17 +125,18 @@ fn HasherFor(comptime kernel: compression.Kernel) type {
             );
         }
 
-        /// Derives a context key, then starts a stream for the key material. Choose a fixed,
-        /// globally unique application/purpose string for `context`. Append the material with
-        /// `update`, then read the result with `final` or `finalizeSeek`. Context is consumed
-        /// during this call and never retained.
+        /// Hashes a fixed, globally unique context label into a key, then starts a stream for the
+        /// key material. The caller can release the context bytes on return. Append material with
+        /// `update` and read the derived bytes with `final` or `finalizeSeek`. This begins
+        /// replacing the old stream before admitting the context length.
         pub fn resetDerive(self: *Self, context: []const u8) Error!void {
             self.resetMode(compression.iv, mode_flags.derive_context);
             try self.update(context);
             self.resetMode(decodeKey(self.final()), mode_flags.derive_material);
         }
 
-        /// Consumes exact bytes; overflow leaves all previously accepted state unchanged.
+        /// Appends exact input bytes. Keep the input disjoint from the state during the call. The
+        /// state copies bytes it needs on future calls. SizeOverflow leaves the stream intact.
         pub fn update(self: *Self, input: []const u8) Error!void {
             const input_byte_count = std.math.cast(u64, input.len) orelse return error.SizeOverflow;
             const new_total_bytes = std.math.add(u64, self.total_bytes, input_byte_count) catch {
@@ -201,16 +200,17 @@ fn HasherFor(comptime kernel: compression.Kernel) type {
             );
         }
 
-        /// Appends bytes using `io` and caller-owned parallel scratch. Small updates and partial
-        /// chunks use ordinary update behavior. Workspaces, state and input must be disjoint and
-        /// stable until return. Each wave submits at most `workspaces.len - 1` jobs; the caller
-        /// computes one partition. The provider may execute jobs inline. All accepted jobs finish
-        /// before return, including cancellation. Participating workspaces' input pointers are then
-        /// empty; unused entries remain untouched.
+        /// Appends bytes with a supplied `std.Io` provider and one workspace per potential
+        /// participant, including the caller. Eligible regions use equal chunk-aligned jobs.
+        /// Ordinary hashing handles smaller or partial regions. The provider may run jobs inline
+        /// and owns any scheduling resources.
         ///
-        /// Length overflow refuses before mutation or scheduling. `Canceled` may leave a partial
-        /// update; reset before reuse. The provider owns scheduling resources and allocation
-        /// policy; this operation allocates nothing itself.
+        /// Keep workspaces, state and input disjoint and stable during the call. Every submitted
+        /// job is joined before return, including on cancellation. Participating entries then carry
+        /// empty input slices. Unused entries keep their previous contents.
+        ///
+        /// SizeOverflow leaves the state and workspaces intact before scheduling. Canceled can
+        /// leave part of the update applied. Reset before reusing the state.
         pub fn updateParallel(
             self: *Self,
             io: std.Io,
@@ -326,21 +326,15 @@ fn HasherFor(comptime kernel: compression.Kernel) type {
             ) |workspace| try testing.expectEqual(@as(usize, 0), workspace.input.len);
         }
 
-        /// Returns a full 32-byte snapshot without modifying state or consuming input.
+        /// Returns a 32-byte digest snapshot. Later updates continue the same stream.
         pub fn final(self: *const Self) Digest {
             return self.rootInput().rootDigest(kernel);
         }
 
-        /// Copies `out.len` bytes of the current stream's extended output, starting at byte
-        /// `offset`. Offset zero begins with the ordinary 32-byte digest. This is a snapshot;
-        /// repeated calls agree and later updates remain possible. Range overflow leaves output
-        /// unchanged. Keep output disjoint from the state.
-        ///
-        /// Derive a selected output range from caller-supplied key material. Context separates
-        /// purposes: choose a fixed globally unique application/purpose string and keep it stable.
-        /// The doctest consumes context and material synchronously, writes caller-owned output, and
-        /// clears its exclusive state even on error. Keep all input, output and state spans
-        /// disjoint; reset the cleared state before reuse.
+        /// Writes `out.len` bytes starting at a zero-based byte offset. Offset zero starts with the
+        /// ordinary digest. Each call reads a snapshot and later updates can still extend the
+        /// stream. Supply output disjoint from state. If the exclusive end overflows u64, the call
+        /// returns SizeOverflow before writing any bytes. An empty slice is valid.
         pub fn finalizeSeek(self: *const Self, offset: u64, out: []u8) Error!void {
             const output_byte_count = std.math.cast(u64, out.len) orelse return error.SizeOverflow;
             _ = std.math.add(u64, offset, output_byte_count) catch return error.SizeOverflow;
@@ -382,8 +376,8 @@ fn HasherFor(comptime kernel: compression.Kernel) type {
             return self.final();
         }
 
-        /// Explicitly erases all retained state, including key-derived chaining values. Reset
-        /// before reuse. Volatile stores prevent ordinary dead-store elimination.
+        /// Zeros the entire state reservation with volatile stores, including padding and
+        /// key-derived scratch. Initialize with a reset method or `hash` before reuse.
         pub fn clear(self: *Self) void {
             const bytes: [*]volatile u8 = @ptrCast(self);
             for (bytes[0..@sizeOf(Self)]) |*byte| byte.* = 0;

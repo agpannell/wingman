@@ -1,25 +1,16 @@
-//! IEEE/ISO-HDLC: width 32, normal polynomial 0x04c11db7, initial remainder and final XOR
-//! 0xffffffff, both input and output reflected. Check("123456789") is 0xcbf43926.
+//! IEEE CRC-32 computes the checksum used by gzip and PNG. Use `hash` for a whole slice, or call
+//! `init()` and `update` for input that arrives in pieces. Read the checksum so far with `final`.
+//! The caller owns this four-byte state and can copy it to extend a prefix independently.
 //!
-//! Computes IEEE CRC-32 checksums over exact byte slices without allocation. Use it to check
-//! content bytes or build gzip and PNG checksum fields. `hash` checksums a complete buffer. With
-//! `Crc32IsoHdlc` the caller appends fragments of one stream and reads the numeric u32 result from
-//! a final snapshot.
+//! gzip stores the result little-endian and PNG stores it big-endian. To join sequences already
+//! checksummed separately, pass the finalized checksums and the second length to `combine`. Use
+//! `CombineOperator` to reuse a fixed second length.
 //!
-//! The caller owns the four-byte state. Input is consumed during each update and is never retained;
-//! arbitrary alignment, empty fragments and exact input extents need no padding. `final` takes a
-//! snapshot without resetting the stream. Copying the state permits independent continuation;
-//! assigning a new `init()` value starts another stream. Serialize mutation of a shared state. No
-//! operation needs an allocator or cleanup. Empty input has checksum zero.
-//!
-//! Callers encode the numeric result for their format: gzip uses little-endian bytes and PNG uses
-//! big-endian bytes. `combine` computes the checksum of concatenated sequences from their finalized
-//! checksums and the second sequence's byte length. `CombineOperator` reuses that operation for a
-//! fixed length. See `Crc32IsoHdlc.update` for an incremental example.
-//!
-//! CPU features follow the compile-time target, with acceleration on supported x86 and AArch64
-//! targets. This is the IEEE variant used by gzip and PNG. The x86 CRC32 instruction computes the
-//! distinct CRC-32C (Castagnoli) variant. Format: https://www.rfc-editor.org/rfc/rfc1952
+//! The normal polynomial is 0x04c11db7 with its leading term omitted. The initial remainder and
+//! final XOR are 0xffffffff, with reflected input and output. The check of "123456789" is
+//! 0xcbf43926. Builds select IEEE folding or CRC instructions from the target. The x86 CRC32
+//! instruction implements the CRC-32C variant used by `Crc32Iscsi`.
+//! [gzip format](https://www.rfc-editor.org/rfc/rfc1952.html).
 
 const Crc32IsoHdlc = @This();
 
@@ -70,16 +61,17 @@ const wide_bytes: usize = blk: {
     break :blk 16;
 };
 
-/// Reflected running remainder before the final XOR. Initialize through `init` or copy a valid
-/// state.
+/// Reflected running value before the final XOR. Start with `init()` or copy a valid state. Use
+/// `final` to obtain a checksum for comparison, storage or combination.
 remainder: u32 = 0xffffffff,
 
-/// Empty-stream state. Copy or assign `init()` to begin a new sequence with checksum zero.
+/// Returns a fresh state with checksum zero. Assign this value to start another sequence.
 pub fn init() Crc32IsoHdlc {
     return .{};
 }
 
-/// Appends exactly `bytes` without retaining input or requesting memory.
+/// Adds these bytes to the running sequence. Empty slices leave the state as it was. Input can have
+/// any alignment and only needs to stay readable during the call.
 pub fn update(self: *Crc32IsoHdlc, bytes: []const u8) void {
     if (folding and bytes.len >= 16) {
         self.remainder = updateFolded(self.remainder, bytes);
@@ -96,12 +88,13 @@ test update {
     try testing.expectEqual(@as(u32, 0xcbf43926), state.final());
 }
 
-/// Returns a numeric snapshot without resetting state; later updates extend the stream.
+/// Returns the current u32 checksum. Later updates extend the same sequence.
 pub fn final(self: Crc32IsoHdlc) u32 {
     return ~self.remainder;
 }
 
-/// Checksums one complete exact byte slice without allocation or retained state.
+/// Computes the u32 checksum of a complete slice. Empty input returns zero. The example writes the
+/// checksum in PNG byte order.
 pub fn hash(bytes: []const u8) u32 {
     var state: Crc32IsoHdlc = init();
     // Keep the initial remainder visible in one-shot consumers even when incremental framing adds
@@ -117,16 +110,16 @@ test hash {
     try testing.expectEqual([4]u8{ 0xae, 0x42, 0x60, 0x82 }, field);
 }
 
-/// Immutable four-byte polynomial operator for repeated second-chunk lengths. Construct once with
-/// `forLength`; copies can be shared across threads.
+/// Combines finalized checksums when the second sequence has a fixed byte length. Prepare the
+/// operator with `forLength`, then call `apply` for each pair. Copies can be shared.
 pub const CombineOperator = struct {
     /// Advance factor for a second sequence of `n` bytes: `x^(8*n)` modulo the IEEE generator.
     /// Coefficients are reflected: bit `31-i` represents `x^i`. Construct with `forLength(n)`; for
     /// zero bytes the factor is `0x80000000`.
     factor: u32,
 
-    /// Precomputes an operator for a second sequence of exactly `second_length` bytes. Accepts the
-    /// full u64 length range without needing the source bytes.
+    /// Prepares an operator for exactly `second_length` bytes in the second sequence. Accepts any
+    /// u64 length, including zero.
     pub fn forLength(second_length: u64) CombineOperator {
         @setEvalBranchQuota(10000);
         var length = second_length;
@@ -139,18 +132,15 @@ pub const CombineOperator = struct {
         return .{ .factor = factor };
     }
 
-    /// Returns the checksum of the first sequence followed by the second. Supply their finalized
-    /// checksums as `first` and `second`; the second sequence must have the length selected by
-    /// `forLength`. The operator is unchanged and may be reused concurrently.
+    /// Returns the checksum of the first sequence followed by the second. Supply the finalized IEEE
+    /// checksums. The second sequence must have the length selected by `forLength`.
     pub fn apply(self: CombineOperator, first: u32, second: u32) u32 {
         return multiplyPolynomial(self.factor, first) ^ second;
     }
 };
 
-/// Returns the IEEE checksum of the concatenation of two byte sequences from their finalized
-/// checksums. `second_length` is the exact byte length of the second sequence, including lengths
-/// beyond addressable memory. Empty input has checksum zero. No source bytes, allocation or mutable
-/// cache are needed.
+/// Joins two finalized IEEE CRC-32 checksums in stream order. Pass the exact byte length of the
+/// second sequence. The checksums and length are sufficient.
 pub fn combine(first: u32, second: u32, second_length: u64) u32 {
     return CombineOperator.forLength(second_length).apply(first, second);
 }

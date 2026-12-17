@@ -475,7 +475,7 @@ fn EncoderImpl(
             raw_options.limits.output_bytes -= framing;
             try self.raw.reset(workspace, raw_options);
             self.workspace = workspace;
-            self.checksum = .init;
+            self.checksum = adler32.Hasher.init();
             self.header_bytes = @intCast(framing - 4);
             self.position = 0;
             self.phase = .header;

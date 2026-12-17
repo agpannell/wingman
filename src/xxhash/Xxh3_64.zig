@@ -1,11 +1,11 @@
-//! Computes noncryptographic XXH3-64 hashes from exact byte slices. `hash` uses seed zero;
-//! `hashSeeded` accepts any 64-bit seed. Custom secrets use the shared `Xxh3Options` type.
+//! XXH3-64 returns a u64 digest. Use `hash` for seed zero, `hashSeeded` for a chosen u64 seed, or
+//! `hashWithOptions` to supply `Xxh3Options`.
 //!
-//! Streaming states allocate nothing. `final` returns a snapshot and independent copies can
-//! continue separately. A custom secret is borrowed and must remain immutable, alive and disjoint
-//! from every mutable state copy until that copy is reinitialized or no longer used. Input passed
-//! to `update` must not overlap the mutable state. Numeric results are independent of host byte
-//! order; use big-endian bytes for xxHash's canonical representation.
+//! For fragments, start in destination storage with `reset` or `resetWithOptions`, then append with
+//! `update`. A digest from `final` is a snapshot. The state copies any pending input and owns
+//! derived seed bytes. In custom-secret mode it borrows the secret slice.
+//!
+//! Use big-endian bytes for the canonical eight-byte digest.
 //!
 //! Algorithm reference: https://github.com/Cyan4973/xxHash/blob/v0.8.4/xxhash.h
 
@@ -18,26 +18,27 @@ const Xxh3State = @import("Xxh3State.zig");
 const std = @import("std");
 const testing = std.testing;
 
-/// Internal stream history, stripe lanes and secret selection. Manage through reset and update.
+/// Library-managed stream storage for the running mix, pending input and secret configuration.
 state: Xxh3State,
 
-/// Reset validates the options and the secret's separation from the complete destination state.
+/// Errors from `resetWithOptions`. A rejected reset leaves the destination untouched.
 pub const ResetError = Xxh3Options.Error || error{
     /// The borrowed secret overlaps this state's storage.
     OverlappingStorage,
 };
 
-/// Starts or restarts a stream with any 64-bit seed in caller-owned storage, which may be
-/// undefined. A previous custom-secret borrow ends when this call succeeds.
+/// Starts a new stream with a u64 seed. The destination may be undefined. This ends any previous
+/// secret borrow by this state. Other copies keep their own borrow.
 pub fn reset(self: *Xxh3_64, seed: u64) void {
     self.state.reset(seed);
 }
 
-/// Starts a stream using a seed or a borrowed custom secret. Secrets must contain at least 136
-/// bytes and must not overlap this state. A failed reset leaves the entire state unchanged,
-/// including when its storage was undefined. A failed call preserves any previous secret borrow. A
-/// borrowed secret must remain immutable, alive and disjoint from all mutable state copies until
-/// each copy is successfully reinitialized or no longer used.
+/// Starts a stream using the selected seed or custom secret. For a secret, checks its length before
+/// checking for overlap with the destination. Failure leaves the entire destination and any earlier
+/// borrow intact, including when starting in undefined storage.
+///
+/// After a successful custom-secret reset, keep the secret slice alive, unchanged, and disjoint
+/// from each state copy until that copy is reset successfully or no longer used.
 pub fn resetWithOptions(self: *Xxh3_64, options: Xxh3Options) ResetError!void {
     switch (options.mode) {
         .seed => |seed| self.reset(seed),
@@ -59,8 +60,8 @@ test resetWithOptions {
     try testing.expectEqual(@as(u64, 0xfd6e986c28fac4d3), state.final());
 }
 
-/// Appends bytes without retaining them. Input must not overlap this mutable state. The total
-/// length wraps modulo 2^64 and the digest follows the reference's wrapped-length behavior.
+/// Adds the supplied bytes in sequence. Keep input and mutable state disjoint. The state copies
+/// pending bytes. The count wraps at 2^64 and selects the reference finalization path.
 pub fn update(self: *Xxh3_64, input: []const u8) void {
     self.state.update(input);
 }
@@ -78,17 +79,17 @@ test update {
     try testing.expectEqual(state.final(), copy.final());
 }
 
-/// Returns the current digest without resetting or consuming the state.
+/// Returns the u64 digest so far. This snapshot leaves the state ready for more input.
 pub fn final(self: *const Xxh3_64) u64 {
     return self.state.final64();
 }
 
-/// Hashes an exact byte slice using seed zero.
+/// Returns the u64 digest of a complete slice using seed zero.
 pub fn hash(bytes: []const u8) u64 {
     return core.hash64(bytes, 0, null);
 }
 
-/// Hashes an exact byte slice with a 64-bit seed.
+/// Returns the u64 digest of exactly the supplied bytes using a u64 seed.
 pub fn hashSeeded(seed: u64, bytes: []const u8) u64 {
     if (bytes.len >= 161 and bytes.len <= 240) {
         return core.hashSeeded161To240(bytes, seed);
@@ -102,8 +103,9 @@ test hashSeeded {
     try testing.expectEqual(@as(u64, 0x6b4467b443c76228), hashSeeded(1, "abc"));
 }
 
-/// Hashes an exact byte slice with a seed or a secret of at least 136 bytes. The secret and input
-/// are borrowed only for this call; they may overlap each other.
+/// Hashes a complete slice with the selected seed or custom secret. A secret shorter than
+/// `Xxh3Options.minimum_secret_length` returns InvalidSecret. The input and secret are read-only
+/// borrows for the duration of this call and can overlap each other.
 pub fn hashWithOptions(options: Xxh3Options, bytes: []const u8) Xxh3Options.Error!u64 {
     switch (options.mode) {
         .seed => |seed| return hashSeeded(seed, bytes),

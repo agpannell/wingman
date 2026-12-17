@@ -1,14 +1,13 @@
-//! Computes noncryptographic 64-bit XXH64 hashes of exact byte slices. Use it for content checksums
-//! and lookup keys where inputs are trusted. `hash` uses seed zero; `hashSeeded` accepts any 64-bit
-//! seed. Both return a copied numeric result, consume unaligned input without padding, and perform
-//! no allocation or I/O. The same bytes and seed give the same result across targets because input
-//! words are read in little-endian order.
+//! XXH64 returns a u64 digest of a byte slice. Use `hash` with seed zero, or `hashSeeded` with any
+//! u64 seed. Reads use fixed little-endian words so the same bytes and seed produce the same digest
+//! across targets.
 //!
-//! Initialize a caller-owned state with `init(seed)`, then `update` and `final`. Copies continue
-//! independently; `final` is a snapshot and input is never retained. The numeric result has no byte
-//! order: upstream canonical bytes are big-endian, while Zstandard stores the low 32 bits of the
-//! seed-zero result in little-endian order. Manage the state fields through `init`, `reset` and
-//! `update`.
+//! For fragments, create a state with `init` or `reset`, append bytes with `update`, and read a
+//! snapshot with `final`. The state stores its own pending bytes and copies can continue
+//! independently. An empty stream with seed zero can also start at `.{}`.
+//!
+//! The canonical digest bytes are big-endian. Zstandard stores the low 32 bits of seed-zero XXH64
+//! in little-endian order.
 //!
 //! Algorithm specification: https://github.com/Cyan4973/xxHash/blob/v0.8.3/doc/xxhash_spec.md
 
@@ -16,15 +15,16 @@ const Xxh64 = @This();
 const std = @import("std");
 const testing = std.testing;
 
-/// Four running stripe accumulators. Initialize through `init` or `reset`.
+/// Four running values that mix each 32-byte stripe. Use `init` or `reset` to set the seed.
 accumulators: [4]u64 = initialAccumulators(0),
 /// Accepted byte count modulo 2^64.
 total: u64 = 0,
-/// Copied partial stripe; only the `buffered` prefix is active.
+/// Pending bytes copied from input. `buffered` gives the active prefix length.
 tail: [32]u8 = @splat(0),
 /// Active tail byte count, less than 32 in a valid state.
 buffered: u8 = 0,
-/// Remembers a processed stripe after the byte count wraps.
+/// Records whether a complete stripe was processed. Finalization uses this flag to keep the stripe
+/// calculation after the byte count wraps.
 striped: bool = false,
 
 // Yann Collet's xxHash specification defines the word mixing. A stripe feeds four independent
@@ -39,18 +39,18 @@ const prime_3: u64 = 1609587929392839161;
 const prime_4: u64 = 9650029242287828579;
 const prime_5: u64 = 2870177450012600261;
 
-/// Starts a new stream with any 64-bit seed.
+/// Returns a fresh state for any u64 seed.
 pub fn init(seed: u64) Xxh64 {
     return .{ .accumulators = initialAccumulators(seed) };
 }
 
-/// Starts another stream with any seed, in possibly uninitialized storage.
+/// Starts a fresh stream with any u64 seed. The destination may be undefined.
 pub fn reset(self: *Xxh64, seed: u64) void {
     self.* = .{ .accumulators = initialAccumulators(seed) };
 }
 
-/// Appends bytes without retaining them. Input must not overlap this mutable state. Length
-/// arithmetic and the final length contribution wrap modulo 2^64.
+/// Adds the supplied bytes in sequence. Keep the input and mutable state disjoint. The state copies
+/// pending bytes, so the caller can reuse the input on return. The count wraps at 2^64.
 pub fn update(self: *Xxh64, input: []const u8) void {
     self.total +%= @intCast(input.len);
     var bytes = input;
@@ -82,8 +82,7 @@ test update {
     try testing.expectEqual(hashSeeded(1, "abc"), state.final());
 }
 
-/// Returns the hash of accepted bytes without changing this state. Later updates extend the same
-/// stream; repeated snapshots are identical.
+/// Returns the u64 digest so far. This snapshot leaves the state ready for more input.
 pub fn final(self: *const Xxh64) u64 {
     const result: u64 = blk: {
         if (self.striped) break :blk merge(self.accumulators);
@@ -92,7 +91,7 @@ pub fn final(self: *const Xxh64) u64 {
     return finish(result +% self.total, self.tail[0..self.buffered]);
 }
 
-/// Hashes exactly `bytes` with seed zero, without allocation or retained state.
+/// Returns the u64 digest of a complete slice using seed zero.
 pub fn hash(bytes: []const u8) u64 {
     return hashSeeded(0, bytes);
 }
@@ -102,8 +101,8 @@ test hash {
     try testing.expectEqual(@as(u64, 0x44bc2cf5ad770999), checksum);
 }
 
-/// Hashes exactly `bytes` with the supplied `seed` and accepts unaligned input. No padding is
-/// required. The returned integer retains no pointer or resource.
+/// Returns the u64 digest of exactly the supplied bytes using `seed`. Empty and unaligned input
+/// slices are valid.
 pub fn hashSeeded(seed: u64, bytes: []const u8) u64 {
     var cursor: usize = 0;
     var result: u64 = seed +% prime_5;

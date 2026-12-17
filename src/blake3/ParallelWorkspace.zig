@@ -1,9 +1,10 @@
-//! Caller-owned storage for one participant in a BLAKE3 parallel update, including the calling
-//! thread. Reserve one entry per allowed participant and keep its address stable until return.
-//! updateParallel initializes participating entries and joins every acquired task before retiring
-//! their input pointers. Unused entries are untouched. No allocator or live task remains here;
-//! key-derived words can remain until overwritten or explicitly cleared. Callers modify this
-//! storage only through hashing or clear.
+//! Caller-owned scratch for one participant in a parallel BLAKE3 update. Reserve an entry for the
+//! calling thread and each additional participant. Keep each entry at its address while the call is
+//! active. `updateParallel` initializes the entries it uses, joins all submitted work, and empties
+//! the input slices of participating entries before returning.
+//!
+//! Key-derived values can remain in the scratch. Call `clear` to erase sensitive entries when their
+//! use ends. Manage the fields through these operations.
 
 const std = @import("std");
 const compression = @import("compression.zig");
@@ -14,7 +15,7 @@ const ChainingValue = compression.Cv;
 key: ChainingValue,
 /// Internal hashing-mode flags for the admitted job.
 mode: u32,
-/// Internal borrowed job bytes; empty after this entry's jobs join. Unused entries stay untouched.
+/// Borrowed job bytes. Participating entries have an empty slice after return.
 input: []const u8,
 /// Zero-based index of the job's first complete chunk.
 counter: u64,
@@ -25,8 +26,8 @@ batch: [128]ChainingValue,
 /// Aligned transpose/compression scratch; it can retain key-derived words between operations.
 messages: [256]u32 align(64),
 
-/// Erases the entire reservation, including key-derived scratch. No initialization is needed before
-/// reuse by another parallel operation.
+/// Zeros the entire reservation with volatile stores, including key-derived scratch. The next
+/// parallel update initializes any entries it uses.
 pub fn clear(self: *ParallelWorkspace) void {
     const bytes: [*]volatile u8 = @ptrCast(self);
     for (bytes[0..@sizeOf(ParallelWorkspace)]) |*byte| byte.* = 0;

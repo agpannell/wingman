@@ -1,23 +1,29 @@
-//! CRC-16/GENIBUS, used by Basis checksums and RFID formats. Input and output are not reflected.
-//! Normal polynomial 0x1021 omits its leading term. Initial remainder and final XOR are 0xffff; the
-//! check of "123456789" is 0xd64e. This is a checksum, not authentication. The caller owns the
-//! state. Copies continue independently; reset by assigning a new `init()`. Operations allocate
-//! nothing, read exact unaligned slices, and retain no input. Numeric output has no serialized byte
-//! order; the enclosing format defines its own fields.
+//! CRC-16/GENIBUS computes the checksum used by GENIBUS fields in formats such as Basis. Use `hash`
+//! for a whole slice or `init()`, `update` and `final` for pieces.
+//!
+//! The caller owns the state and can copy it to continue the same prefix independently. Combine
+//! separately computed checksums using `combine` and the second sequence's byte length. To reuse
+//! that length, prepare a `CombineOperator`.
+//!
+//! The normal polynomial is 0x1021 with its leading term omitted. The initial remainder and final
+//! XOR are 0xffff. The calculation uses the most significant bit of each byte first. The check of
+//! "123456789" is 0xd64e.
+//! [GENIBUS parameters](https://reveng.sourceforge.io/crc-catalogue/16.htm#crc.cat.crc-16-genibus).
 const Crc16Genibus = @This();
 const Core = @import("portable.zig").Algorithm(u16, 0x1021, false);
 const std = @import("std");
 
-/// Nonreflected running remainder before the final XOR. Initialize through `init` or copy a valid
-/// state.
+/// Nonreflected running value before the final XOR. Start with `init()` or copy a valid state. Use
+/// `final` to obtain a checksum for comparison, storage or combination.
 remainder: u16,
 
-/// Starts an empty stream with numeric checksum zero.
+/// Returns a fresh state with checksum zero. Assign this value to start another sequence.
 pub fn init() Crc16Genibus {
     return .{ .remainder = 0xffff };
 }
 
-/// Appends exact bytes without retaining input or requesting memory. Empty fragments are accepted.
+/// Adds these bytes to the running sequence. Empty slices leave the state as it was. Input can have
+/// any alignment and only needs to stay readable during the call.
 pub fn update(self: *Crc16Genibus, bytes: []const u8) void {
     var state: Core = .{ .remainder = self.remainder };
     state.update(bytes);
@@ -36,12 +42,12 @@ test update {
     try std.testing.expectEqual(hash("1234other"), copy.final());
 }
 
-/// Returns a numeric snapshot without changing this stream. Later updates extend the same input.
+/// Returns the current u16 checksum. Later updates extend the same sequence.
 pub fn final(self: Crc16Genibus) u16 {
     return self.remainder ^ 0xffff;
 }
 
-/// Checksums one complete exact byte slice without allocation or retained input.
+/// Computes the u16 checksum of a complete slice. Empty input returns zero.
 pub fn hash(bytes: []const u8) u16 {
     var state = init();
     state.update(bytes);
@@ -52,26 +58,29 @@ test hash {
     try std.testing.expectEqual(@as(u16, 0xd64e), hash("123456789"));
 }
 
-/// Immutable word-sized polynomial advance factor. Copies may be shared concurrently.
+/// Combines finalized checksums when the second sequence has a fixed byte length. Prepare the
+/// operator with `forLength`, then call `apply` for each pair. Copies can be shared.
 pub const CombineOperator = struct {
     /// Advance factor for a second sequence of `n` bytes: `x^(8*n)` modulo this CRC's generator.
     /// Bit `i` represents `x^i`. Construct with `forLength(n)`; for zero bytes the factor is one.
     factor: u16,
 
-    /// Precomputes an operator for a second sequence of any u64 byte length without reading input.
+    /// Prepares an operator for exactly `second_length` bytes in the second sequence. Accepts any
+    /// u64 length, including zero.
     pub fn forLength(second_length: u64) CombineOperator {
         return .{ .factor = Core.CombineOperator.forLength(second_length).factor };
     }
 
-    /// Combines finalized checksums in first-then-second order. The second sequence must have the
-    /// length selected by `forLength`. No input is retained or reread.
+    /// Returns the checksum of the first sequence followed by the second. Supply the finalized
+    /// CRC-16/GENIBUS checksums. The second sequence must have the length selected by `forLength`.
     pub fn apply(self: CombineOperator, first: u16, second: u16) u16 {
         const operator: Core.CombineOperator = .{ .factor = self.factor };
         return operator.apply(first, second);
     }
 };
 
-/// Combines finalized checksums using the exact u64 second byte length, without original data.
+/// Joins two finalized CRC-16/GENIBUS checksums in stream order. Pass the exact byte length of the
+/// second sequence. The checksums and length are sufficient.
 pub fn combine(first: u16, second: u16, second_length: u64) u16 {
     return CombineOperator.forLength(second_length).apply(first, second);
 }

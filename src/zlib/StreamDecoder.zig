@@ -92,7 +92,7 @@ field_bytes: usize = 0,
 /// Requested full-dictionary Adler-32, meaningful only during dictionary negotiation.
 id: u32 = 0,
 /// Adler-32 over restored payload bytes only.
-checksum: adler32.Hasher = .init,
+checksum: adler32.Hasher = adler32.Hasher.init(),
 /// Final input was accepted; pending output or dictionary negotiation can still drain.
 eof: bool = false,
 /// A failed operation requires reset before further work.

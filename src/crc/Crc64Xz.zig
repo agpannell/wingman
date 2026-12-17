@@ -1,23 +1,28 @@
-//! CRC-64/XZ, the checksum used by XZ containers. Input and output are reflected. Normal polynomial
-//! 0x42f0e1eba9ea3693 omits its leading term. Initial remainder and final XOR are
-//! 0xffffffffffffffff; the check of "123456789" is 0x995dc9bbdf1939fa. This is a checksum, not
-//! authentication. The caller owns the state. Copies continue independently; reset by assigning a
-//! new `init()`. Operations allocate nothing, read exact unaligned slices, and retain no input.
-//! Numeric output has no serialized byte order; the enclosing format defines its own fields.
+//! CRC-64/XZ computes the 64-bit checksum used by XZ. Use `hash` for a whole slice or `init()`,
+//! `update` and `final` for pieces. The result is a u64 checksum.
+//!
+//! The caller owns the state and can copy it to continue the same prefix independently. Combine
+//! separately computed checksums using `combine` and the second sequence's byte length. To reuse
+//! that length, prepare a `CombineOperator`.
+//!
+//! The normal polynomial is 0x42f0e1eba9ea3693 with its leading term omitted. The initial remainder
+//! and final XOR are 0xffffffffffffffff. Input and output are reflected. The check of "123456789"
+//! is 0x995dc9bbdf1939fa. [XZ file format](https://tukaani.org/xz/xz-file-format.txt).
 const Crc64Xz = @This();
 const Core = @import("portable.zig").Algorithm(u64, 0x42f0e1eba9ea3693, true);
 const std = @import("std");
 
-/// Reflected running remainder before the final XOR. Initialize through `init` or copy a valid
-/// state.
+/// Reflected running value before the final XOR. Start with `init()` or copy a valid state. Use
+/// `final` to obtain a checksum for comparison, storage or combination.
 remainder: u64,
 
-/// Starts an empty stream with numeric checksum zero.
+/// Returns a fresh state with checksum zero. Assign this value to start another sequence.
 pub fn init() Crc64Xz {
     return .{ .remainder = 0xffffffffffffffff };
 }
 
-/// Appends exact bytes without retaining input or requesting memory. Empty fragments are accepted.
+/// Adds these bytes to the running sequence. Empty slices leave the state as it was. Input can have
+/// any alignment and only needs to stay readable during the call.
 pub fn update(self: *Crc64Xz, bytes: []const u8) void {
     if (@inComptime()) {
         var comptime_state: Core = .{ .remainder = self.remainder };
@@ -57,12 +62,12 @@ test update {
     try std.testing.expectEqual(hash("1234other"), copy.final());
 }
 
-/// Returns a numeric snapshot without changing this stream. Later updates extend the same input.
+/// Returns the current u64 checksum. Later updates extend the same sequence.
 pub fn final(self: Crc64Xz) u64 {
     return self.remainder ^ 0xffffffffffffffff;
 }
 
-/// Checksums one complete exact byte slice without allocation or retained input.
+/// Computes the u64 checksum of a complete slice. Empty input returns zero.
 pub fn hash(bytes: []const u8) u64 {
     var state = init();
     state.update(bytes);
@@ -89,27 +94,30 @@ test "compile-time CRC64/XZ crosses the folding threshold" {
     try std.testing.expectEqual(complete, streamed);
 }
 
-/// Immutable word-sized polynomial advance factor. Copies may be shared concurrently.
+/// Combines finalized checksums when the second sequence has a fixed byte length. Prepare the
+/// operator with `forLength`, then call `apply` for each pair. Copies can be shared.
 pub const CombineOperator = struct {
     /// Advance factor for a second sequence of `n` bytes: `x^(8*n)` modulo this CRC's generator.
     /// Bit `i` represents `x^i` even though the checksum is reflected. Construct with
     /// `forLength(n)`; for zero bytes the factor is one.
     factor: u64,
 
-    /// Precomputes an operator for a second sequence of any u64 byte length without reading input.
+    /// Prepares an operator for exactly `second_length` bytes in the second sequence. Accepts any
+    /// u64 length, including zero.
     pub fn forLength(second_length: u64) CombineOperator {
         return .{ .factor = Core.CombineOperator.forLength(second_length).factor };
     }
 
-    /// Combines finalized checksums in first-then-second order. The second sequence must have the
-    /// length selected by `forLength`. No input is retained or reread.
+    /// Returns the checksum of the first sequence followed by the second. Supply the finalized
+    /// CRC-64/XZ checksums. The second sequence must have the length selected by `forLength`.
     pub fn apply(self: CombineOperator, first: u64, second: u64) u64 {
         const operator: Core.CombineOperator = .{ .factor = self.factor };
         return operator.apply(first, second);
     }
 };
 
-/// Combines finalized checksums using the exact u64 second byte length, without original data.
+/// Joins two finalized CRC-64/XZ checksums in stream order. Pass the exact byte length of the
+/// second sequence. The checksums and length are sufficient.
 pub fn combine(first: u64, second: u64, second_length: u64) u64 {
     return CombineOperator.forLength(second_length).apply(first, second);
 }

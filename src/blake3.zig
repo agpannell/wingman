@@ -1,56 +1,27 @@
-//! BLAKE3 supplies cryptographic content digests, keyed authentication and context-based key
-//! derivation over exact caller bytes. The default digest is 32 raw bytes; extended output supplies
-//! more bytes from the same final state.
+//! BLAKE3 hashes bytes into a 32-byte digest. Use unkeyed hashing for content, keyed hashing for an
+//! authentication tag, or derivation to produce a key for a named purpose.
 //!
-//! ## Hash a buffer or a stream
-//!
-//! Use `Hasher.hash` for one complete buffer. For incremental input, call
+//! Use `Hasher.hash` for a complete unkeyed buffer. For incremental input, call
 //! [reset](#wingman.blake3.hasher.HasherFor.reset),
 //! [update](#wingman.blake3.hasher.HasherFor.update) for each fragment, then
-//! [final](#wingman.blake3.hasher.HasherFor.final) to obtain the digest.
+//! [final](#wingman.blake3.hasher.HasherFor.final) for a digest snapshot. Updates append bytes.
+//! Encode field boundaries in the caller when the boundaries matter.
 //!
-//! `Hasher` incrementally consumes a byte stream. Each update continues that stream; call
-//! boundaries are not encoded. Hashing "ab" then "c" therefore hashes the same bytes as "a" then
-//! "bc". Frame fields and domains in the caller when hashing structured values. The hasher performs
-//! no allocation and retains no allocator or input/output pointer. Parallel updates use the
-//! supplied `std.Io` provider for scheduling. Give each mutating caller its own state or serialize
-//! its calls.
+//! Start keyed hashing with [resetKeyed](#wingman.blake3.hasher.HasherFor.resetKeyed) or derivation
+//! with [resetDerive](#wingman.blake3.hasher.HasherFor.resetDerive).
+//! [finalizeSeek](#wingman.blake3.hasher.HasherFor.finalizeSeek) writes a selected byte range from
+//! the same output. Offset zero starts with the ordinary digest.
 //!
-//! ## Storage and lifetime
+//! Initialize the state in caller-owned storage. It copies pending input and keeps no input or
+//! output pointers after the call. Digest snapshots can outlive the state. An initialized copy
+//! continues independently. [clear](#wingman.blake3.hasher.HasherFor.clear) erases the state
+//! reservation, including retained key-derived scratch. Clear each sensitive copy separately.
 //!
-//! Construct the large state directly at its final address. Each update consumes its borrowed input
-//! before returning, and the copied digest outlives both the input and the state. The
-//! [incremental example](#wingman.blake3.hasher.HasherFor.update) demonstrates those lifetimes.
-//!
-//! Reuse a reservation through its pointer. The reset methods begin a new stream in possibly
-//! uninitialized storage; `hash` resets, hashes one complete unkeyed buffer and finalizes. No
-//! deinit is needed. State size and alignment depend on the compile-time CPU target; use
-//! `@sizeOf(Hasher)` and the type's alignment when reserving storage. Keep inputs, outputs and
-//! state disjoint.
-//!
-//! `final` snapshots the current stream without consuming it. Repeated finalization agrees; later
-//! updates extend the accepted bytes. `finalizeSeek` copies any admitted range of the same extended
-//! output: offset zero begins with the ordinary digest. Update length overflow leaves accepted
-//! state unchanged; seek-range overflow leaves output unchanged. A new reset/hash intentionally
-//! replaces the previous stream.
-//!
-//! A copy of an initialized state continues independently, including its own retained key-derived
-//! values. Clear each sensitive copy separately.
-//!
-//! The clear method erases the entire reservation, including retained key-derived values. Reset
-//! before reuse. Resetting or destroying state does not clear it, and caller keys, material and
-//! copied output retain their separate lifetimes. The
-//! [keyed](#wingman.blake3.hasher.HasherFor.resetKeyed) and
-//! [derived-output](#wingman.blake3.hasher.HasherFor.finalizeSeek) doctests show explicit clearing.
-//!
-//! ## Parallel and low-level operations
-//!
-//! CPU features follow the compile-time build target. The compression namespace exposes scalar, row
-//! SIMD and batched chunk/parent primitives. `ScalarHasher` provides portable scalar hashing with
-//! the same byte and lifetime contract. Parallel updates explicitly borrow a `std.Io` provider and
-//! caller-owned `ParallelWorkspace` entries; ordinary updates never start workers. Algorithm and
-//! modes:
-//! https://github.com/BLAKE3-team/BLAKE3/blob/f55849f89cd85083c1c9daa2c5de20766f309c00/README.md
+//! `Hasher` selects a kernel from the build target. `ScalarHasher` has the same interface and uses
+//! scalar compression. [updateParallel](#wingman.blake3.hasher.HasherFor.updateParallel) takes a
+//! supplied `std.Io` provider and `ParallelWorkspace` storage. Use `compression` for individual
+//! blocks, chunks and parents when you own the tree.
+//! <https://github.com/BLAKE3-team/BLAKE3/blob/f55849f89cd85083c1c9daa2c5de20766f309c00/README.md>.
 
 const hasher = @import("blake3/hasher.zig");
 const parallel = @import("blake3/parallel.zig");
@@ -67,11 +38,10 @@ pub const ScalarHasher = hasher.ScalarHasher;
 pub const ParallelOptions = parallel.ParallelOptions;
 pub const ParallelWorkspace = @import("blake3/ParallelWorkspace.zig");
 
-/// Low-level BLAKE3 block and tree compression. Most callers use `Hasher`; these primitives serve
-/// applications that manage chunk counters, mode flags and tree/root construction themselves. A
-/// chaining value (`Cv`) is an internal tree value, rather than a finalized digest. Input chunks
-/// contain 1024 bytes; message blocks contain 64 bytes. Kernel selection follows the compile-time
-/// target. Scalar and vector kernels produce identical algorithm words and never allocate.
+/// Block, chunk and parent operations for callers that build their own BLAKE3 tree. Supply the
+/// counters, flags and storage. A chunk contains 1024 input bytes, divided into 64-byte blocks.
+/// Compression returns numeric words. An interior node carries eight of those words forward as a
+/// chaining value (`Cv`). The root flag selects digest or extended-output words.
 pub const compression = struct {
     pub const Cv = compression_impl.Cv;
     pub const Block = compression_impl.Block;

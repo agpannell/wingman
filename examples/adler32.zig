@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
     const split = input.len / 2;
 
     const complete = adler32.hash(input);
-    var stream: adler32.Hasher = .init;
+    var stream = adler32.Hasher.init();
     stream.update(input[0..split]);
     stream.update(input[split..]);
     const combined = adler32.combine(

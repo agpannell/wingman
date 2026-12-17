@@ -1,7 +1,9 @@
-//! Polynomial folding for CRC-64/XZ. Constants are derived from the normal generator polynomial.
-//! Reflected Barrett reduction follows the XZ CRC design by Lasse Collin and Ilya Kurdyukov. Fold
-//! powers and reciprocal below are calculated by polynomial arithmetic rather than imported. Design
-//! reference:
+//! Advance CRC-64/XZ through large blocks with carryless multiplication. Folding moves each block's
+//! contribution forward in the stream so it can be joined with the next block. The final reduction
+//! returns the result to the 64-bit remainder used by the scalar steps.
+//!
+//! The powers and reciprocal are derived from the generator polynomial. Reflected Barrett reduction
+//! follows the XZ CRC design by Lasse Collin and Ilya Kurdyukov.
 //! https://github.com/tukaani-project/xz/blob/a6711d1c4ad681aad985372d01a7deb21b4a1b8b/src/liblzma/check/crc_x86_clmul.h
 const std = @import("std");
 const builtin = @import("builtin");

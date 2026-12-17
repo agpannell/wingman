@@ -1043,7 +1043,7 @@ test "ICC borrowed tag bodies preserve version-specific storage outside the pack
 test "Adler-32 one-shot streaming and byte order" {
     const result = adler32.hash("Wikipedia");
     try std.testing.expectEqual(@as(u32, 0x11e60398), result);
-    var state: adler32.Hasher = .init;
+    var state = adler32.Hasher.init();
     state.update("Wiki");
     const snapshot = state.final();
     state.update("pedia");
@@ -1056,12 +1056,12 @@ test "Adler-32 one-shot streaming and byte order" {
 
 test "Adler-32 retired inputs independent states and combination" {
     var input = "123456789".*;
-    var state: adler32.Hasher = .init;
+    var state = adler32.Hasher.init();
     state.update(&input);
     @memset(&input, 0xff);
     try std.testing.expectEqual(@as(u32, 0x091e01de), state.final());
     var copy = state;
-    state = .init;
+    state = adler32.Hasher.init();
     state.update("");
     try std.testing.expectEqual(@as(u32, 1), state.final());
     copy.update("0");

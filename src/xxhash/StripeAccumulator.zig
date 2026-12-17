@@ -1,7 +1,8 @@
-//! XXH3's eight-lane stripe accumulator, shared by complete and streamed long inputs. Each stripe
-//! contains 64 bytes. Callers select the secret stripe and the block-scrambling cadence; the
-//! complete `hash` helper also reserves the final stripe and merges the result. Algorithm
-//! reference: xxHash v0.8.4, designed by Yann Collet and contributors.
+//! The long-input XXH3 mix keeps eight running values, one for each word in a 64-byte stripe. It
+//! mixes the input with a sliding window of secret bytes. The caller chooses the window and when to
+//! scramble after a block. Complete and streamed digests share the stripe mix.
+//!
+//! Algorithm reference: xxHash v0.8.4, designed by Yann Collet and contributors.
 
 const std = @import("std");
 const testing = std.testing;
@@ -89,7 +90,8 @@ test "stripe lanes mix neighbors and scrambleBlock independently" {
 
 const HashWords = struct { low: u64, high: u64 };
 
-// Reserving the final stripe is essential even when the input ends at a block boundary.
+// The last 64 input bytes always use a distinct secret window. Leave the final full stripe out of
+// the ordinary loop even when the input ends on a block boundary.
 pub fn hash(comptime result_bits: u8, input: []const u8, secret: []const u8) HashWords {
     if (result_bits != 64 and result_bits != 128) @compileError(
         "XXH3 result width must be 64 or 128",

@@ -9,12 +9,12 @@ const CompressionInput = @import("CompressionInput.zig");
 const ChainingValue = compression.Cv;
 const chunk_bytes = compression.chunk_bytes;
 
-/// Admission thresholds for explicitly scheduled hashing. Tune for the caller's scheduler and CPU.
-/// Small updates always use the ordinary update path.
+/// Byte thresholds for scheduling parallel updates. A region must also have enough aligned complete
+/// chunks for at least two participants to start a round.
 pub const ParallelOptions = struct {
     /// Minimum update bytes before any tasks are submitted.
     minimum_bytes: usize = 256 * 1024,
-    /// Minimum bytes per participant, rounded up to whole chunks with a minimum of two chunks.
+    /// Minimum bytes per participant, rounded up to whole 1024-byte chunks and at least two chunks.
     minimum_job_bytes: usize = 64 * 1024,
 };
 

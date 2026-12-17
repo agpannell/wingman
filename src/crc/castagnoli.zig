@@ -1,4 +1,6 @@
-//! CRC-32C instructions operate on reflected, unfinalized remainders.
+//! Advance a reflected CRC-32C remainder with the target's CRC instructions. On bulk input, three
+//! independent spans avoid one long serial dependency. Advance each result to the end of the group
+//! before joining it with XOR.
 // Research reference for independent instruction chains and polynomial skip operators:
 // https://github.com/google/crc32c/blob/89f69843a135108ff1fcc82660bb3d784f4f987a/src/crc32c_sse42.cc
 // Skip tables here are derived from the reflected recurrence rather than imported constants.
@@ -97,10 +99,8 @@ fn advance(comptime span: usize, remainder: u32) u32 {
     return result;
 }
 
-/// Appends exact input to the raw register. Three chains overlap instruction latency for bulk
-/// blocks; zero-initialized secondary chains contribute only their own input. Polynomial skips then
-/// place each contribution at the same final position. Larger x86 spans amortize those joins, with
-/// smaller spans covering the remainder. Short calls avoid parallel setup.
+/// Updates the running remainder from the supplied bytes. Call on targets where `available` is
+/// true. Short input follows one chain to avoid the cost of joining spans.
 pub fn update(initial: u32, bytes: []const u8) u32 {
     if (x86) {
         // Keep small calls inlinable without duplicating the bulk hierarchy in every caller.
@@ -136,6 +136,8 @@ fn updateBlocks(initial: u32, bytes: []const u8) u32 {
                     std.mem.readInt(u64, bytes[position + 2 * span + offset ..][0..8], .little),
                 );
             }
+            // The first contribution is followed by two spans, the second by one. Align both with
+            // the third before merging the three remainders.
             remainder = advance(span, advance(span, first) ^ second) ^ third;
         }
     }

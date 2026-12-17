@@ -1,7 +1,9 @@
-//! Shared XXH3 streaming state for both result widths. It owns pending input, stripe cadence and
-//! seeded secret bytes; custom secret bytes remain borrowed. Finalization snapshots the lanes and
-//! history so later updates can continue. Algorithm reference: xxHash v0.8.4, designed by Yann
-//! Collet and contributors.
+//! Shared XXH3 streaming state for both result widths. The accumulator tracks which secret window
+//! to use for the next stripe, regardless of how the caller splits the input. The history holds
+//! pending bytes and enough of the previous stripe to reconstruct the final 64-byte mix. A digest
+//! uses copies of the running mix so the same stream can continue.
+//!
+//! Algorithm reference: xxHash v0.8.4, designed by Yann Collet and contributors.
 
 const std = @import("std");
 const one_shot = @import("xxh3.zig");
@@ -36,7 +38,7 @@ const History = struct {
 const Accumulator = struct {
     /// Eight running lanes after all complete stripes already removed from history.
     lanes: StripeAccumulator = .{},
-    /// Next secret stripe within the current block; advances independently of the stream length.
+    /// Index of the next 64-byte secret window. Consecutive windows start eight bytes apart.
     next_stripe: usize = 0,
 
     fn appendStripes(self: *Accumulator, data: []const u8, count: usize, secret: []const u8) void {
@@ -96,6 +98,8 @@ pub fn reset(self: *Xxh3State, seed: u64) void {
     self.configure(.{ .seed = seed });
 }
 
+/// Starts a stream borrowing an already validated secret. The public wrapper checks the secret's
+/// length and separation from the destination before calling this method.
 pub fn resetSecret(self: *Xxh3State, secret: []const u8) void {
     self.configure(.{ .secret = secret });
 }

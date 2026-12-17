@@ -1,4 +1,6 @@
-//! Table-driven named CRCs. Parameters use the normal polynomial without its leading bit.
+//! Shared byte tables and combination arithmetic for named CRCs. Supply the polynomial in normal
+//! coefficient order, with its leading bit omitted. The state follows the algorithm's bit
+//! orientation, while the combine operator always stores normal coefficients.
 const std = @import("std");
 const castagnoli = @import("castagnoli.zig");
 const folded64 = @import("folded64.zig");
@@ -27,6 +29,8 @@ pub fn Algorithm(comptime Word: type, comptime polynomial: Word, comptime reflec
             return (remainder << 8) ^ tables[0][index];
         }
 
+        // Table zero processes one byte. The other tables advance that byte through the zero bytes
+        // that follow its position in an eight-byte block.
         const tables = blk: {
             @setEvalBranchQuota(100000);
             var result: [8][256]Word = undefined;
@@ -115,9 +119,7 @@ pub fn Algorithm(comptime Word: type, comptime polynomial: Word, comptime reflec
             return state.final();
         }
 
-        // Combination works in normal polynomial orientation, independent of the table direction.
-        // Both initial and final XOR are all ones for these named algorithms, so their affine
-        // offsets cancel: advance(first, length) XOR second combines finalized checksums.
+        // Multiply two normally ordered polynomials and reduce modulo the generator.
         fn multiply(left: Word, right: Word) Word {
             var factor = left;
             var terms = right;
@@ -157,6 +159,9 @@ pub fn Algorithm(comptime Word: type, comptime polynomial: Word, comptime reflec
 
             /// Combines finalized checksums. The second checksum must have the selected length.
             pub fn apply(self: CombineOperator, first: Word, second: Word) Word {
+                // Advance the first checksum across the second sequence, then XOR in the second
+                // checksum. Their equal initial and final masks cancel, so the inputs can be the
+                // finalized values. Convert reflected values at the boundary.
                 const normal = if (reflected) @bitReverse(first) else first;
                 const advanced = multiply(normal, self.factor);
                 return (if (reflected) @bitReverse(advanced) else advanced) ^ second;

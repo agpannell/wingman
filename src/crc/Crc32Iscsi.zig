@@ -1,23 +1,29 @@
-//! CRC-32/ISCSI (Castagnoli), used by iSCSI. Input and output are reflected. Normal polynomial
-//! 0x1edc6f41 omits its leading term. Initial remainder and final XOR are 0xffffffff; the check of
-//! "123456789" is 0xe3069283. This is a checksum, not authentication. The caller owns the state.
-//! Copies continue independently; reset by assigning a new `init()`. Operations allocate nothing,
-//! read exact unaligned slices, and retain no input. Numeric output has no serialized byte order;
-//! the enclosing format defines its own fields.
+//! CRC-32C (Castagnoli) computes the checksum used by iSCSI. Use `hash` for a whole slice or
+//! `init()`, `update` and `final` for pieces. The result is a u32 checksum.
+//!
+//! The caller owns the state and can copy it to continue the same prefix independently. Combine
+//! separately computed checksums using `combine` and the second sequence's byte length. To reuse
+//! that length, prepare a `CombineOperator`.
+//!
+//! The normal polynomial is 0x1edc6f41 with its leading term omitted. The initial remainder and
+//! final XOR are 0xffffffff. Input and output are reflected. The check of "123456789" is
+//! 0xe3069283.
+//! [iSCSI digest calculation](https://www.rfc-editor.org/rfc/rfc7143.html#section-13.1).
 const Crc32Iscsi = @This();
 const Core = @import("portable.zig").Algorithm(u32, 0x1edc6f41, true);
 const std = @import("std");
 
-/// Reflected running remainder before the final XOR. Initialize through `init` or copy a valid
-/// state.
+/// Reflected running value before the final XOR. Start with `init()` or copy a valid state. Use
+/// `final` to obtain a checksum for comparison, storage or combination.
 remainder: u32,
 
-/// Starts an empty stream with numeric checksum zero.
+/// Returns a fresh state with checksum zero. Assign this value to start another sequence.
 pub fn init() Crc32Iscsi {
     return .{ .remainder = 0xffffffff };
 }
 
-/// Appends exact bytes without retaining input or requesting memory. Empty fragments are accepted.
+/// Adds these bytes to the running sequence. Empty slices leave the state as it was. Input can have
+/// any alignment and only needs to stay readable during the call.
 pub fn update(self: *Crc32Iscsi, bytes: []const u8) void {
     var state: Core = .{ .remainder = self.remainder };
     state.update(bytes);
@@ -36,12 +42,12 @@ test update {
     try std.testing.expectEqual(hash("1234other"), copy.final());
 }
 
-/// Returns a numeric snapshot without changing this stream. Later updates extend the same input.
+/// Returns the current u32 checksum. Later updates extend the same sequence.
 pub fn final(self: Crc32Iscsi) u32 {
     return self.remainder ^ 0xffffffff;
 }
 
-/// Checksums one complete exact byte slice without allocation or retained input.
+/// Computes the u32 checksum of a complete slice. Empty input returns zero.
 pub fn hash(bytes: []const u8) u32 {
     var state = init();
     state.update(bytes);
@@ -52,27 +58,30 @@ test hash {
     try std.testing.expectEqual(@as(u32, 0xe3069283), hash("123456789"));
 }
 
-/// Immutable word-sized polynomial advance factor. Copies may be shared concurrently.
+/// Combines finalized checksums when the second sequence has a fixed byte length. Prepare the
+/// operator with `forLength`, then call `apply` for each pair. Copies can be shared.
 pub const CombineOperator = struct {
     /// Advance factor for a second sequence of `n` bytes: `x^(8*n)` modulo this CRC's generator.
     /// Bit `i` represents `x^i` even though the checksum is reflected. Construct with
     /// `forLength(n)`; for zero bytes the factor is one.
     factor: u32,
 
-    /// Precomputes an operator for a second sequence of any u64 byte length without reading input.
+    /// Prepares an operator for exactly `second_length` bytes in the second sequence. Accepts any
+    /// u64 length, including zero.
     pub fn forLength(second_length: u64) CombineOperator {
         return .{ .factor = Core.CombineOperator.forLength(second_length).factor };
     }
 
-    /// Combines finalized checksums in first-then-second order. The second sequence must have the
-    /// length selected by `forLength`. No input is retained or reread.
+    /// Returns the checksum of the first sequence followed by the second. Supply the finalized
+    /// CRC-32C checksums. The second sequence must have the length selected by `forLength`.
     pub fn apply(self: CombineOperator, first: u32, second: u32) u32 {
         const operator: Core.CombineOperator = .{ .factor = self.factor };
         return operator.apply(first, second);
     }
 };
 
-/// Combines finalized checksums using the exact u64 second byte length, without original data.
+/// Joins two finalized CRC-32C checksums in stream order. Pass the exact byte length of the second
+/// sequence. The checksums and length are sufficient.
 pub fn combine(first: u32, second: u32, second_length: u64) u32 {
     return CombineOperator.forLength(second_length).apply(first, second);
 }

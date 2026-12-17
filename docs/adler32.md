@@ -1,130 +1,125 @@
 # Adler-32
 
-Adler-32 summarizes a byte sequence as a 32-bit integer. Zlib stores it after the compressed content
-so a decoder can compare the checksum of the recovered bytes. The calculation is simple enough to
-update as data arrives, without keeping those earlier bytes.
+A checksum is a short number computed from some bytes. Save the number with the bytes, then
+recompute it after reading them to detect many accidental changes. Adler-32 produces a 32-bit
+number. A [zlib stream](zlib.md) stores it at the end so the decoder can check the recovered bytes.
+Different inputs can share a checksum, so use it for accidental corruption detection.
 
-Use it for zlib-compatible checksums and accidental corruption detection. It is a noncryptographic
-checksum with a small output; matching values do not establish that two inputs are identical.
-
-Use [the package setup](../README.md#use-it-in-a-project) with Zig 0.17.0. From the checkout,
-run `zig build example` or `zig build example -- "your text"` to try the runnable
-[example](../examples/adler32.zig).
+Set up the [named Wingman dependency](../README.md#use-it-in-a-project) with Zig 0.17.0
+to copy the tests below into your test target. Run
+`zig build example` from the checkout to see the checksum `091e01de` and its four stored bytes for
+`123456789`. Pass your own text with `zig build example -- "your text"`.
+[Runnable Adler-32 example](../examples/adler32.zig).
 
 ## Complete and incremental input
 
+Call `hash` when you have all the bytes. If input arrives in pieces, start a `Hasher` and call
+`update` with each piece in order. The pieces may be different lengths, including zero.
+
 ```zig
 const std = @import("std");
 const adler32 = @import("wingman").adler32;
 
-test "continue after a snapshot" {
-    var state: adler32.Hasher = .init;
+test "checksum a complete buffer and pieces of it" {
+    const expected: u32 = 0x091e01de;
+    try std.testing.expectEqual(expected, adler32.hash("123456789"));
+
+    var state = adler32.Hasher.init();
     state.update("1234");
     const prefix = state.final();
     state.update("56789");
+
     try std.testing.expectEqual(adler32.hash("1234"), prefix);
-    try std.testing.expectEqual(@as(u32, 0x091e01de), state.final());
+    try std.testing.expectEqual(expected, state.final());
 }
 ```
 
-`final` reads a snapshot. It does not reset or finish the state, so further updates extend the same
-sequence. Copies of `Hasher` continue independently; assign `.init` to start over. Empty input has
-checksum one, and empty updates have no effect.
+`final` makes a snapshot, so the next update continues the same sequence. For example, keep a copy
+of the state after a common prefix and update each copy with a different ending. To start over,
+assign `state = adler32.Hasher.init();`. The state holds two sums and needs no cleanup.
+Input only needs to remain readable while `hash` or `update` runs. Ordinary slices work at any
+alignment, with no extra bytes required beyond the slice.
 
-The state occupies eight bytes and owns two reduced sums. It retains no allocator or input and
-needs no cleanup. Any input alignment is accepted. The implementation reads exactly the supplied
-slice, with no padding requirement. Keep input readable during `update`; it can retire afterward.
-Serialize mutation when several threads share one state. Manually constructed state must keep both
-sums below 65521, as documented by its fields and `update`.
+## Combine separately processed chunks
 
-`hash`, `update` and `final` have no allocation or recoverable error path. Their contract assumes
-valid readable input slices and a valid initialized state.
+Use `combine` when you already have each piece's finalized checksum and need the checksum of the
+pieces in sequence. Supply the exact byte length of the **second** piece. This works even after
+you have released both original buffers.
+
+```zig
+const std = @import("std");
+const adler32 = @import("wingman").adler32;
+
+test "combine checksums and reuse a fixed right-hand length" {
+    const prefix = adler32.hash("Wiki");
+    const ending = "pedia";
+    const joined = adler32.combine(prefix, adler32.hash(ending), ending.len);
+    try std.testing.expectEqual(@as(u32, 0x11e60398), joined);
+
+    const operator = adler32.CombineOperator.forLength(ending.len);
+    try std.testing.expectEqual(joined, operator.apply(prefix, adler32.hash(ending)));
+    try std.testing.expectEqual(
+        adler32.hash("Wikimedia"),
+        operator.apply(prefix, adler32.hash("media")),
+    );
+}
+```
+
+Both endings contain five bytes, so the same operator works with either checksum. To combine more
+than two pieces, use the result so far as `first` each time and pass the length of the next piece.
+An empty piece has length zero and checksum one.
 
 ## Numeric result and byte order
 
-The low half of the returned integer contains the byte sum; the high half contains its accumulated
-prefix sum. The number itself has no serialized byte order. Zlib writes it most-significant byte
-first:
+The result is a `u32` value. If a format stores that value in four consecutive bytes, use the
+format's byte order. Zlib puts the most significant byte first, an order called big-endian.
 
 ```zig
 const std = @import("std");
 const adler32 = @import("wingman").adler32;
 
-test "zlib footer bytes" {
-    var footer: [4]u8 = undefined;
-    std.mem.writeInt(u32, &footer, adler32.hash("123456789"), .big);
-    try std.testing.expectEqual([4]u8{ 0x09, 0x1e, 0x01, 0xde }, footer);
+test "write the checksum in zlib trailer order" {
+    var trailer: [4]u8 = undefined;
+    std.mem.writeInt(u32, &trailer, adler32.hash("123456789"), .big);
+    try std.testing.expectEqual([4]u8{ 0x09, 0x1e, 0x01, 0xde }, trailer);
 }
 ```
 
-The runnable [Adler-32 example](../examples/adler32.zig) shows complete, incremental and combined
-input and writes the footer bytes.
+## API reference
 
-## Combining separately processed chunks
+| API | Contract |
+| --- | --- |
+| `hash(bytes)` | Returns a complete checksum, with a result of 1 for zero bytes. |
+| `Hasher`, `Hasher.init()` | Eight-byte value. Start a new stream or copy an existing state. Keep updates to a shared instance serialized. |
+| `Hasher.update(bytes)` | Adds the offered bytes to this state. An empty update leaves the state as it was. |
+| `Hasher.final()` | Returns a `u32` with `first` in the low 16 bits and `second` in the high 16 bits. The state remains usable for updates. |
+| `Hasher.first`, `Hasher.second` | The running byte sum (starting at one) and the sum of its successive values. Each is reduced to 0 through 65,520. If you supply the sums yourself, keep that range. |
+| `combine(first, second, second_length)` | Takes two finalized checksums in concatenation order and the second piece's length in bytes. The length accepts the full `u64` range. |
+| `CombineOperator.forLength(second_length)`, `CombineOperator.apply(first, second)` | Prepare and reuse the same combination for any two valid checksums whose second piece has the selected length. Copies of the operator can be shared. |
+| `CombineOperator.length_mod` | Holds the second length's remainder after division by 65,521. This four-byte operator keeps only that remainder. Construct it with `forLength`. |
 
-`combine` uses two checksums and the exact length of the second sequence to compute the checksum
-of their concatenation. It does not read either original input:
+These operations allocate nothing and have no recoverable error return. The caller supplies
+readable slices, valid sums, and matching lengths and checksums.
 
-```zig
-const std = @import("std");
-const adler32 = @import("wingman").adler32;
+## How the calculation works
 
-test "join checksums without original bytes" {
-    const first = adler32.hash("Wiki");
-    const second = adler32.hash("pedia");
-    const whole = adler32.combine(first, second, 5);
-    try std.testing.expectEqual(@as(u32, 0x11e60398), whole);
-}
-```
+Start with the two sums at 1 and 0. Add each byte to the first sum, then add the new first sum to
+the second. Keep the remainder after dividing each sum by 65,521. The second sum gives earlier
+bytes more weight. In a three-byte input, the first byte contributes to three successive sums and
+the last byte contributes to one. This is how the calculation accounts for the input order.
 
-Lengths use the full `u64` range, independently of the host's address width. The caller supplies
-valid finalized checksums and the matching second length. For many equally sized second chunks,
-`CombineOperator.forLength(length)` reduces that length once; `apply(first, second)` reuses it.
-Copies of the operator are immutable and can be shared. No allocation or cleanup is required.
+The implementation uses that weighting to process blocks of bytes together. For a block of
+`n` bytes, add their sum to `first`. Add `n` times the incoming `first` and the contribution of
+the bytes with weights `n, n - 1, …, 1` to `second`. The vector paths can accumulate those
+contributions independently, then add them together. For complete inputs shorter than 16 bytes,
+the fixed initial sums and the input length permit a scalar calculation without reduction.
 
-The four-byte operator stores only the second length modulo 65521, in `length_mod`. Construct it
-with `forLength`; the field is a reduced byte count in 0...65520, rather than the full length.
-An empty second sequence uses length zero and checksum one.
+The delayed reduction fits both sums in `u32` for up to 5,552 bytes with reduced incoming sums.
+Some vector paths reduce sooner to stay within signed 16-bit multiply inputs. The build target's
+CPU features choose between portable columns, x86 SSE2/AVX2, and byte dot products on supported
+x86 targets. All paths honor the same slice boundaries and result. [Implementation](../src/adler32.zig).
 
-## How the vector calculation works
-
-The scalar definition maintains two sums modulo the prime 65521. For each byte, add it to the
-first sum, then add the first sum to the second. Starting from `(1, 0)` gives the empty checksum one.
-
-A block of `n` bytes can express the same work as two independent reductions:
-
-- Add the sum of the bytes to the first sum.
-- Add `n` times the incoming first sum, plus bytes weighted `n, n-1, …, 1`, to the second sum.
-
-For complete inputs shorter than sixteen bytes, the initial sums stay below the modulus even for
-maximum-valued bytes. The one-shot operation uses the scalar recurrence directly and skips both
-vector setup and modular division. Incremental updates retain reduction for arbitrary valid
-incoming sums.
-
-The weights count how many later prefix sums contain each byte. This removes the serial per-byte
-dependency from the inner loop. Portable vector columns accumulate equal positions across blocks;
-x86 SSE2 and AVX2 use byte sums and paired multiplies; VNNI paths use byte dot products. Four
-independent dot-product chains provide parallel work before their ordered contributions are joined.
-Masked tails are enabled only with the required byte-mask and vector-length features. Other tails
-use bounded column or scalar processing.
-
-Reduction is delayed only while intermediate sums fit. With reduced incoming sums and bytes at
-most 255, 5,552 bytes is the `u32` reduction bound. Column routes impose a tighter bound where
-signed 16-bit multiply lanes require it. Generated positional weights follow the actual lane order,
-including AVX2's 128-bit unpack lanes. These bounds and input extents are tested near each boundary.
-
-The source's architecture gates select kernels from the target's declared CPU features. This does
-not probe the running machine. Portable code handles targets without the x86 instructions.
-
-## Validation scope
-
-The tests retain independently calculated checksum values, compare against the standard library's
-scalar implementation, exercise each short length and alignment, stress maximal reduced state and
-check chunk splits and concatenation. Linux protected-page tests place input next to unreadable
-memory to exercise exact tails; that particular test skips on other operating systems.
-
-The full-`u64` combination test uses a separate closed form for repeated-byte sequences. It checks
-length arithmetic without claiming to allocate or read a maximum-sized buffer. There is no
-throughput comparison or universal speed claim attached to this implementation.
-
-See [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950.html) for the checksum and zlib format.
+The tests compare independent checksum values and a scalar implementation, exercise fragmented
+input, alignment and maximal reduced state, and check reads at protected page boundaries on Linux.
+A repeated-byte formula checks combinations across the full `u64` length range. [RFC 1950, §2.2
+and §8](https://www.rfc-editor.org/rfc/rfc1950.html).
