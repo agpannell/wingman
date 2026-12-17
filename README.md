@@ -44,7 +44,7 @@ record for boundaries and integrity; zlib and gzip carry checksums, and LZ4 fram
 | --- | --- | --- |
 | [`lz4`](docs/lz4.md) | Raw/frame encoding and decoding, dictionaries, resumable codecs and bounded HC search | `lz4-example` |
 | [`deflate`](docs/deflate.md) | Raw DEFLATE encoding and decoding, dictionaries and resumable streams | `deflate-example` |
-| [`zlib`](docs/zlib.md) | zlib stream framing, checksum verification, dictionaries and Reader decoding | `zlib-example` |
+| [`zlib`](docs/zlib.md) | zlib stream framing, checksum verification, dictionaries and Reader decoding | `zlib-example`, `zlib-stream-example` |
 | [`gzip`](docs/gzip.md) | gzip member encoding, verified decoding, metadata and concatenation | `gzip-example` |
 
 ### Audio files and containers

@@ -1,6 +1,9 @@
-//! Bounded greedy or HC frame encoder. Workspaces are borrowed between calls. Pending input and
-//! dictionaries are copied; processed caller fragments may retire immediately. Reset at the final
-//! address before use.
+//! Write a frame in fragments. The encoder copies accepted input and its initial dictionary to
+//! caller scratch. Drain the header, blocks, and footer through step, reusing your fragment buffers
+//! as their bytes retire.
+//!
+//! Reset at the worker's final address and keep the borrowed storage stable and exclusive. Pending
+//! wire bytes may refer to staging fields in the worker itself.
 
 const std = @import("std");
 const Xxh32 = @import("../xxhash.zig").Xxh32;
@@ -23,21 +26,27 @@ pub const Error = StepError || error{ InvalidOptions, OutputTooSmall };
 
 /// Failures while accepting source, emitting blocks or completing a frame.
 pub const StepError = error{
+    /// A fragment or reservation overlaps storage that must be independent.
     OverlappingStorage,
+    /// A size or address range cannot fit its integer type.
     SizeOverflow,
+    /// The current frame reached a byte, frame, or work limit.
     LimitExceeded,
+    /// A previous step failed.
     NeedReset,
+    /// More input was offered after finish had accepted its final bytes.
     InvalidState,
+    /// A cumulative counter cannot fit its integer type.
     CounterOverflow,
+    /// The original input size disagrees with the value written in the header.
     ContentSizeMismatch,
 };
 
-/// Distinct streaming requests. Flush emits pending bytes without ending the frame. Finish enforces
-/// the declared content size and emits its footer.
+/// A request to accept bytes, flush a partial block, or finish the frame.
 pub const Action = enum {
     /// Accept source bytes and emit complete blocks while keeping the frame open.
     process,
-    /// Emit a pending partial block and return `Status.flushed` without ending the frame.
+    /// Emit a pending partial block. The frame stays open at `Status.flushed`.
     flush,
     /// Accept the final source bytes, enforce any declared size and emit the frame footer.
     finish,
@@ -105,8 +114,8 @@ hc_work: u64,
 const Phase = enum { pending, prefix, body, suffix, input, footer, done, failed };
 
 /// Copied cumulative observations. Byte totals include admitted work before a later failure. HC
-/// effort includes completed blocks; a failing block's partial effort remains in
-/// hc_workspace.stats.
+/// effort includes completed blocks. Read the HC workspace's stats for a failing block's partial
+/// effort.
 pub const Counts = struct {
     /// Source bytes admitted by framing.
     input_bytes: u64,
@@ -131,9 +140,9 @@ pub fn counts(self: *const FrameStreamEncoder) Counts {
     };
 }
 
-/// Begins a frame and copies the dictionary suffix. Existing buffer reservations may be reused for
-/// any block size that fits their capacity. A refused setup leaves the active encoder and its
-/// reservations unchanged.
+/// Starts a frame at this address and copies the dictionary suffix. Reuse existing reservations for
+/// any block size within their capacities. A refused setup preserves the active encoder and its
+/// reservations.
 pub fn reset(
     self: *FrameStreamEncoder,
     storage: encode.Storage,
@@ -211,9 +220,9 @@ pub fn reset(
     self.pending = self.small[0..size];
 }
 
-/// Advances framing and compression without allocation. Finish is latched only after all supplied
-/// input is accepted; subsequent calls drain with empty input. An explicit flush returns flushed
-/// exactly when drained. Every step error requires reset before reuse.
+/// Advances the encoder and copies pending wire bytes into output. On need_output, continue with
+/// the same action and unconsumed source. After accepting all input for finish, keep draining with
+/// empty input until completion. Reset after a failed step.
 pub fn step(
     self: *FrameStreamEncoder,
     input: []const u8,
@@ -286,8 +295,8 @@ pub fn step(
             read += count;
             const input_accepted = read == input.len;
             if (input_accepted and action == .finish) self.finish_requested = true;
-            // A block may be emitted only after this call's input is accepted. Process keeps a
-            // short block pending; flush and finish publish it at the caller's request.
+            // Full blocks can emit while input remains. Flush and finish can also emit a short
+            // block once this call's input is accepted.
             const action_requests_flush = action != .process or self.finish_requested;
             const flush_pending = input_accepted and self.input_used != 0 and action_requests_flush;
             if (self.input_used == block_capacity or flush_pending) {

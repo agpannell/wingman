@@ -1,6 +1,6 @@
-//! Complete LZ4 frame encoding. Reserve bound bytes and explicit workspace storage, then call into.
-//! The returned slice borrows the used output prefix. Streaming uses the same options and storage
-//! but may emit extra blocks when explicitly flushed.
+//! Encode a frame from a complete input slice. Reserve output with bound and supply an encoding
+//! workspace. The result borrows the used output prefix. The streaming encoder uses the same
+//! options and storage. An explicit flush can add a short block.
 
 const std = @import("std");
 const Xxh32 = @import("../xxhash.zig").Xxh32;
@@ -33,16 +33,16 @@ test {
     _ = skippable;
 }
 
-/// Greedy encoding or bounded HC search. The policy contains no dictionary; frame Options own
-/// dictionary bytes and their application ID.
+/// Fast greedy encoding or deeper HC search with its own work allowance. The frame options supply
+/// dictionary bytes and their application identifier for either choice.
 pub const Compression = union(enum) { fast, hc: hc_encoder.Policy };
 
-/// Mutable reservations for one encoding operation/owner. Unused HC capacity may be supplied with
-/// fast policy; only the selected encoder's reservations are borrowed and checked.
+/// Mutable reservations for complete or fragmented encoding. Select HC to borrow its extra
+/// workspace. Fast encoding leaves that workspace available for other use.
 pub const Storage = struct {
     /// Required block buffers, history and greedy table reservation.
     workspace: *FrameEncodeWorkspace,
-    /// Required only for HC policy; ignored and unborrowed for fast policy.
+    /// Additional scratch required by HC policy.
     hc_workspace: ?*hc_encoder.Workspace = null,
 };
 
@@ -86,9 +86,9 @@ pub fn bound(input_bytes: usize, options: Options) error{SizeOverflow}!usize {
     return std.math.add(usize, input_bytes, framing_bytes) catch error.SizeOverflow;
 }
 
-/// Encodes one complete frame with no allocation after workspace construction. Requires `bound`
-/// capacity and returns the used output prefix. Size fields are optional; supply source.len
-/// explicitly to serialize that field.
+/// Encodes one frame and returns the used output prefix. Give it bound capacity and keep the used
+/// scratch separate from source and output. Set content_size to source.len to include the optional
+/// field. A failed call can change output and scratch.
 pub fn into(source: []const u8, output: []u8, storage: Storage, options: Options) Error![]u8 {
     if (output.len < try bound(source.len, options)) return error.OutputTooSmall;
     if (options.dictionary == null and options.compression == .fast) {
@@ -196,10 +196,11 @@ fn encodeFastFrame(
 
 /// Application metadata carried in standard skippable frames; decoding counts and skips it.
 pub const skippable = struct {
+    /// Payload length, output capacity, or storage failures when writing a skippable frame.
     pub const Error = error{ InputTooLarge, SizeOverflow, OverlappingStorage, OutputTooSmall };
 
-    /// Builds the eight-byte header of a skippable frame. Emit this copied value followed by
-    /// exactly payload_size application bytes when writing fragments.
+    /// Builds the eight-byte header of a skippable frame. The tag selects one of 16 markers. Write
+    /// this value followed by exactly payload_size application bytes.
     pub fn header(payload_size: u32, tag: u4) [8]u8 {
         var wire_header: [8]u8 = undefined;
         std.mem.writeInt(u32, wire_header[0..4], skip_magic + @as(u32, tag), .little);

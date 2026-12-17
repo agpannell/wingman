@@ -1,5 +1,5 @@
-//! Size/admit and write a gzip metadata header. Admission precedes raw reset; writing receives an
-//! already-sized framing-output loan and retains none of the caller's metadata pointers.
+//! Measure and validate a gzip header before borrowing its output span. The serialized header lives
+//! in the encoder's scratch until it is emitted, so the caller's metadata can retire.
 const std = @import("std");
 const Crc32IsoHdlc = @import("../crc.zig").Crc32IsoHdlc;
 const deflate = @import("../deflate.zig");
@@ -51,7 +51,7 @@ pub fn write(output: []u8, options: Options) void {
     bytes[3] = flags;
     std.mem.writeInt(u32, bytes[4..8], options.modification_time, .little);
     const compression = options.compression;
-    // XFL is an informational hint; stored and restricted strategies leave it unspecified.
+    // Only ordinary matching uses the level hints for fastest and maximum compression.
     bytes[8] = if (compression.level == 0 or compression.strategy != .default)
         0
     else if (compression.level == 1) 4 else if (compression.level == 9) 2 else 0;

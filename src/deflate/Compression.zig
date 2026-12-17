@@ -26,7 +26,8 @@ offline_pricing: OfflinePricing = .full,
 /// Standard refinement is the default.
 offline_refinement: OfflineRefinement = .standard,
 
-/// Rejects unsupported level and strategy combinations without changing encoder state.
+/// Checks the level, strategy, lookahead, pricing and refinement combination. Returns
+/// InvalidOptions for an unsupported policy.
 pub fn validate(self: Compression) error{InvalidOptions}!void {
     if (self.level > 9) return error.InvalidOptions;
     if (self.lazy_lookahead == .reduced and (self.level < 4 or self.level > 6 or self.strategy !=
@@ -82,8 +83,8 @@ pub const Strategy = enum {
     huffman_only,
     /// Match only repeated four-byte patterns, using prebuilt dynamic codebooks or stored blocks.
     /// Levels 1–9 use the same fast policy; level 0 stores. Useful for four-byte residuals, but
-    /// output may be much larger on other data. This is a byte-stream policy: matches may cross
-    /// input fragments and image rows. It does not select a PNG filter.
+    /// output may be much larger on other data. Matches can cross input fragments and image rows.
+    /// Select any PNG filter before passing the bytes to the encoder.
     four_byte_runs,
 };
 

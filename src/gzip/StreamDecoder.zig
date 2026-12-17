@@ -1,8 +1,10 @@
-//! Resumable gzip framing over raw DEFLATE. Workspace/history/capture buffers remain exclusive
-//! external borrows. The worker may move between calls, retiring the old copy and keeping those
-//! reservations disjoint from its new address and all fragments. Fragments can retire immediately.
-//! No allocator or transport is retained. Output remains private until its member's CRC and ISIZE
-//! succeed. Each new member resets DEFLATE history, checksums, size and metadata independently.
+//! Restore gzip members from short input and output slices. The worker verifies each trailer
+//! against the restored bytes for that member. Use iterate selection when the caller needs to
+//! inspect each header or release each payload at its verified boundary.
+//!
+//! Keep the workspace, history and capture storage exclusive until a successful reset or the end of
+//! use. The worker can move between calls with stable reservations and the old copy retired.
+//! Advance input by the consumed count and copy or use the produced prefix before reusing output.
 
 const std = @import("std");
 const Crc32IsoHdlc = @import("../crc.zig").Crc32IsoHdlc;
@@ -33,36 +35,36 @@ const empty = fixtures.empty;
 const fixture_text = fixtures.fixture_text;
 const dynamic_text = fixtures.dynamic_text;
 
-/// Exclusive reservations retained by a resumable decoder until reset/end of use.
+/// Caller reservations borrowed until a successful reset or the end of use.
 pub const Storage = struct {
     /// Exclusive address-stable decoding tables.
     workspace: *Workspace,
-    /// Independent history, reset for each member.
+    /// Separate 32 KiB of history. Each member starts with empty history.
     history: *[32768]u8,
-    /// Null skips optional bytes while still exposing their lengths and flags.
+    /// Caller buffers for every present optional field. Null skips copying those bytes and still
+    /// reports their lengths and presence flags.
     capture: ?Header.CaptureBuffers = null,
 };
 
-/// Streaming framing policy and independent cumulative/header limits.
+/// Member selection with per-header and cumulative resource limits.
 pub const Options = struct {
     /// Single stops after the first verified member, preserving lookahead.
     members: Member.Selection = .single,
-    /// Bounds applied to each header before optional fields are copied.
+    /// Size bounds for each header, independent of capture capacity.
     header_limits: Header.Limits = .{},
     /// Limits for the entire selected stream, including all members/framing.
     limits: Limits = .{},
 };
 
-/// Streaming resource or verified member/container boundary.
+/// The resource or verified boundary that stopped a decoding step.
 pub const Status = enum {
     /// Supply more encoded input, preserving any unconsumed suffix.
     need_input,
     /// Supply output capacity and resubmit any unconsumed input.
     need_output,
-    /// A member's CRC-32 and size are verified; call `StreamDecoder.nextMember` to continue
-    /// iteration.
+    /// This member's trailer is verified. Call `nextMember` to continue explicit iteration.
     member_end,
-    /// The selected member policy has finished successfully.
+    /// The selected member or sequence of members has finished successfully.
     complete,
 };
 
@@ -76,15 +78,23 @@ pub const Progress = struct {
     status: Status,
 };
 
-/// Failed step/nextMember calls poison the decoder until reset.
+/// Failures from step. Reset after a failed step or member continuation.
 pub const Error = error{
+    /// Invalid gzip framing, raw payload, or a header or trailer checksum or size mismatch.
     InvalidStream,
+    /// An encoded-byte, restored-byte, or combined work limit prevented progress.
     LimitExceeded,
+    /// A fragment or reservation overlaps other storage that must be independent.
     OverlappingStorage,
+    /// A header field or whole header exceeds its limit or the supplied capture capacity.
     HeaderTooLong,
+    /// The final input ended before the current member was complete.
     Truncated,
+    /// A previous step or member continuation failed.
     NeedReset,
+    /// The worker received input after end-of-input or a continuation outside member_end.
     InvalidState,
+    /// A cumulative counter cannot represent the new count.
     CounterOverflow,
 };
 
@@ -153,9 +163,8 @@ output_bytes: u64 = 0,
 /// Number of members whose trailers have passed validation.
 members: u64 = 0,
 
-/// Starts fresh state without clearing reservations. Capture buffers must remain stable until the
-/// next reset or end of use. Invalid reservations are refused before setup; setup must succeed
-/// before any other method.
+/// Starts a fresh stream and its exclusive storage borrows. Scratch and history can start
+/// undefined. Keep the worker and all reservations disjoint. A setup refusal preserves prior state.
 pub fn reset(
     self: *StreamDecoder,
     storage: Storage,
@@ -200,8 +209,8 @@ pub fn reset(
     };
 }
 
-/// Returns cumulative byte accounting and fully verified member count. A failed step publishes no
-/// accepted progress; these observations do not validate provisional output.
+/// Copies cumulative byte counts and the number of verified trailers. A step can verify a trailer
+/// before a later failure. Advance input and output only using progress from a successful step.
 pub fn counts(self: *const StreamDecoder) Counts {
     return .{
         .input_bytes = self.input_bytes,
@@ -210,15 +219,15 @@ pub fn counts(self: *const StreamDecoder) Counts {
     };
 }
 
-/// Copied metadata with explicit borrowed views, available once the header is admitted and until
-/// the next member starts/reset. Capture bytes can be overwritten by the next member; copy them
-/// first if they must outlive it.
+/// Copies the admitted header or returns null while the header is incomplete or after failure.
+/// Field views borrow caller capture buffers. Copy needed bytes before another member or reset can
+/// reuse those buffers. Header availability precedes verification of the payload.
 pub fn header(self: *const StreamDecoder) ?Header {
     return if (!self.failed and self.header_ready) self.metadata else null;
 }
 
-/// Starts looking for another member after an iterate-policy member_end. The following step returns
-/// complete on EOF, or parses the next header.
+/// Allows the next step to continue past member_end during explicit iteration. The next step parses
+/// another header or returns complete at end of input. Reset after a refused transition.
 pub fn nextMember(self: *StreamDecoder) error{ NeedReset, InvalidState }!void {
     if (self.failed) {
         @branchHint(.unlikely);
@@ -231,9 +240,9 @@ pub fn nextMember(self: *StreamDecoder) error{ NeedReset, InvalidState }!void {
     self.phase = .between;
 }
 
-/// Advances through arbitrary fragments. Concatenate aggregates until EOF; iterate stops at each
-/// member_end until nextMember. Empty output permits headers, empty members and trailers. Failure
-/// requires reset.
+/// Restores bytes and verifies the selected member boundaries. Keep input and output separate from
+/// each other, the worker, and its reservations. Empty output still allows framing progress.
+/// Preserve the final flag on an unconsumed suffix. Publish output after its trailer verifies.
 pub fn step(self: *StreamDecoder, input: Input, output: []u8) Error!Progress {
     if (self.failed) {
         @branchHint(.unlikely);

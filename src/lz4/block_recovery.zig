@@ -1,5 +1,6 @@
-//! Complete raw-block recovery and admitted sequence kernels. Decoded history is borrowed;
-//! streaming workers supply a read-only ring view without coupling these kernels to their state.
+//! Restore raw LZ4 sequences into a caller buffer. A complete call can borrow earlier bytes from
+//! two adjacent spans of decoded history. The sequence parser can also read a streaming worker's
+//! ring, which lets that worker retire output fragments between calls.
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
 const overlaps = byte_ranges.overlapsChecked;
@@ -13,15 +14,23 @@ const test_encoding = @import("greedy_encode.zig"); // Inline round-trip fixture
 pub const Limits = @import("BlockDecodeLimits.zig");
 const OutputSize = @import("../lz4.zig").OutputSize;
 
-/// Complete raw-block format, storage or admission failure; no accepted result is returned.
+/// Complete raw-block format, extent, storage, and resource failures.
 pub const Error = error{
+    /// The encoded slice ends before a required field or run is complete.
     Truncated,
+    /// The destination fills while more bytes must be restored.
     OutputTooSmall,
+    /// The block ends at a different extent from the one requested.
     OutputSizeMismatch,
+    /// The match reaches outside available history or has distance zero.
     InvalidOffset,
+    /// The final literal or last-match position violates the block format.
     InvalidTermination,
+    /// A length, capacity, or address-range calculation cannot fit its integer type.
     SizeOverflow,
+    /// The destination overlaps live input or reachable history.
     OverlappingStorage,
+    /// A byte or work allowance prevents recovery.
     LimitExceeded,
 };
 
@@ -73,10 +82,10 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// Decodes one complete raw block. Exact output is the default; bounded output reports its used
-/// prefix. Optional two-span history and per-call byte admission are independent. Complete input
-/// and disjointness are required; trailing encoded bytes cannot bypass parsing. Returns copied
-/// counts. Failure may change output, but never writes outside it or mutates source.
+/// Restores one complete block and returns copied counts for the whole encoded slice and the
+/// restored output prefix. Exact output requires the restored length to match the destination.
+/// Bounded output accepts spare capacity. Keep output disjoint from source and reachable history. A
+/// failed call can change output.
 ///
 /// The doctest's helper checks an application-selected decoded-byte cap before allocating exact
 /// output. Failure frees unpublished output; success transfers the complete allocation to the

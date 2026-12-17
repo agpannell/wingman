@@ -1,5 +1,6 @@
-//! Complete raw LZ4 recovery with independently selected output extent and borrowed history.
-//! Streaming recovery owns a copied history ring and its own lifecycle options/progress.
+//! Restore a complete raw block or read it in fragments. A complete call uses caller output and
+//! optionally borrows preceding bytes as history. The streaming decoder copies reachable history
+//! into a separate caller ring, so consumed and produced fragments can retire.
 const recovery = @import("block_recovery.zig");
 
 pub const into = recovery.into;

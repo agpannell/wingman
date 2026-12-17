@@ -1,6 +1,6 @@
-//! Complete-buffer DEFLATE admission and result publication. Ordinary calls use output as history;
-//! dictionary calls delegate to a fresh streaming worker with independent caller-owned history.
-//! Block execution owns optimized decoding, while this owner enforces output extent and limits.
+//! Decode a complete raw DEFLATE stream into caller output. Ordinary decoding uses that output as
+//! history for backward matches. A preset dictionary needs a separate history buffer. The returned
+//! counts describe the first completed stream and its restored bytes.
 
 const std = @import("std");
 const BitReader = @import("BitReader.zig");
@@ -18,10 +18,12 @@ pub const Limits = @import("DecodeLimits.zig");
 pub const Workspace = DecodeWorkspace;
 pub const Result = block_decoding.Result;
 
-/// Required restored extent for one complete decode; independent of trailing input policy.
+/// Restored size policy. `.bounded` accepts any size that fits. `.exact` requires the full
+/// destination length and checks that size against the byte and work limits.
 pub const OutputSize = enum { bounded, exact };
 
-/// Whether bytes beyond the selected stream may remain unconsumed.
+/// Following input policy. `.allow` leaves bytes after the stream unconsumed. `.reject` requires
+/// the stream to occupy the entire source slice.
 pub const TrailingData = enum { allow, reject };
 
 /// Policy for one complete raw stream. Optional dictionary bytes are borrowed until return;
@@ -54,28 +56,36 @@ pub const Storage = struct {
     history: ?*[32768]u8 = null,
 };
 
-/// Failures return no accepted result. Direct incomplete input can be InvalidStream; dictionary
-/// decoding can report Truncated. OutputSizeMismatch means the final block ended before an exact
-/// destination was filled, before trailing-data acceptance or any enclosing integrity check.
+/// Complete decoding failures. Failure can change the destination and returns no progress.
 pub const Error = error{
+    /// Invalid raw data, including incomplete direct input or trailing bytes rejected by policy.
     InvalidStream,
+    /// Invalid window limit or missing history storage for a supplied dictionary.
     InvalidOptions,
+    /// An input, output or work limit was reached.
     LimitExceeded,
+    /// More restored bytes need room in the destination.
     OutputTooSmall,
+    /// Buffers or reservations that require separate storage overlap.
     OverlappingStorage,
+    /// Dictionary decoding exhausted final input before completing the raw stream.
     Truncated,
+    /// Byte or work accounting cannot fit its integer representation.
     CounterOverflow,
+    /// The raw stream ended before it filled an exact destination. This precedes checking the
+    /// trailing-data policy.
     OutputSizeMismatch,
 };
 
-/// Decodes one complete raw stream without allocating or retaining buffer pointers. Output extent,
-/// trailing input and cumulative admission are independent selections. Dictionary-free calls retain
-/// direct-buffer kernels and require no separate history. Missing dictionary history or an invalid
-/// window returns `InvalidOptions`. Exact output reserves the entire destination against output and
-/// work limits even if the stream ends short. Work admission precedes `OutputSizeMismatch`, which
-/// precedes rejected trailing data. A short exact result is an error and may change any part of the
-/// unpublished output. If input ends before EOB, direct decoding can report `InvalidStream` and
-/// dictionary decoding can report `Truncated`; an earlier admission failure takes precedence.
+/// Decodes the first complete raw stream into the supplied output. Return counts give the bytes
+/// through the raw endpoint and the initialized output prefix.
+///
+/// Keep source, output and the used reservations disjoint. In dictionary mode the dictionary can
+/// overlap source or output because setup copies it into separate history.
+///
+/// Exact output checks the full destination against output and work limits even if the stream ends
+/// short. Work admission precedes OutputSizeMismatch, which precedes a trailing-data refusal. A
+/// failed call can modify unpublished output and scratch.
 pub fn into(source: []const u8, output: []u8, storage: Storage, options: Options) Error!Result {
     const limits = options.limits;
     if (options.window_bytes == 0 or options.window_bytes > 32768) return error.InvalidOptions;

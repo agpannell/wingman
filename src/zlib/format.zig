@@ -2,16 +2,18 @@
 
 const std = @import("std");
 
-/// Validates exactly the two-byte header without changing caller storage. Requires DEFLATE method
-/// 8, CINFO 0..7, valid FCHECK and no preset dictionary. This checks only framing admission; decode
-/// also checks payload and checksum.
+/// Checks a two-byte zlib header for use in a format that forbids preset dictionaries. Admits
+/// DEFLATE method 8, a history window of 256 through 32768 bytes and a valid header check value.
+/// Use a decode to verify the payload and trailer.
 pub fn validateDictionaryFreeHeader(header: *const [2]u8) error{InvalidStream}!void {
     if (header[1] & 32 != 0) return error.InvalidStream;
     return admitHeader(header);
 }
 
+/// Checks the common header fields before the caller applies its dictionary policy.
 pub fn admitHeader(header: *const [2]u8) error{InvalidStream}!void {
     if (header[0] & 15 != 8 or header[0] >> 4 > 7) return error.InvalidStream;
+    // FCHECK makes the two header bytes, taken as one big-endian integer, divisible by 31.
     const encoded = std.mem.readInt(u16, header, .big);
     if (encoded % 31 != 0) return error.InvalidStream;
 }

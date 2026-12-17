@@ -1,5 +1,5 @@
-//! Per-block input/output admission. Work charges encoded plus decoded bytes once; copied initial
-//! history is excluded. A streaming worker restarts these counters at each nextBlock.
+//! Resource limits for one raw block. Work adds accepted encoded bytes to restored bytes.
+//! Dictionary setup is outside this count. A streaming worker restarts its counters at nextBlock.
 const std = @import("std");
 
 /// Maximum accepted encoded bytes in one raw block.

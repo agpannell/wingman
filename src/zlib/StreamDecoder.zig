@@ -1,8 +1,12 @@
-//! Resumable zlib decoding with Adler-32 verification. Call reset before use; retain tables/history
-//! until reset or end of use. The small state may move between calls because all retained pointers
-//! refer to those external reservations. A transfer retires the old state; do not continue two
-//! copies sharing its reservations. Input/output fragments can retire after each step. No allocator
-//! is retained and no operation allocates. Output remains private until checksum success.
+//! Decode a zlib stream in pieces. Call `reset` with separate table and history storage, then drive
+//! `step` or `readInto` until .complete verifies the trailer. Advance input by the returned count
+//! and keep unconsumed bytes for the next call. At .need_dictionary, select the bytes using
+//! `dictionaryId` and attach them with `setDictionary`.
+//!
+//! The decoder retains only its reservations, so input and output slices can retire after each
+//! call. The reservations stay exclusively borrowed until the next successful reset or end of use.
+//! Move the state between calls by retiring the old value and keeping both reservations at their
+//! addresses. Operations allocate nothing.
 
 const std = @import("std");
 const adler32 = @import("../adler32.zig");
@@ -26,7 +30,8 @@ const transferred_wire = [_]u8{
     0x1c, 0x15, 0x24, 0x24, 0x08, 0x00, 0x6e, 0x45, 0x03, 0xdf,
 };
 
-/// Resumable admission; dictionary negotiation remains `dictionaryId`/`setDictionary`.
+/// Window and resource limits for one stream. Attach a requested dictionary separately through
+/// `setDictionary`.
 pub const Options = struct {
     /// Maximum match distance, additionally bounded by the declared window.
     window_bytes: usize = 32768,
@@ -47,11 +52,12 @@ pub const Status = enum {
     complete,
 };
 
-/// Per-call copied counts; complete includes the verified Adler-32 trailer.
+/// Counts for this call. Check status even when the output buffer is full.
 pub const Progress = struct {
     /// Accepted bytes, leaving following streams or application data untouched.
     consumed: usize,
-    /// Restored bytes in the supplied output span.
+    /// Number of bytes written at the start of the output slice. The trailer can still invalidate
+    /// these bytes until status is .complete.
     produced: usize,
     /// Resource needed next, or successful stream completion.
     status: Status,
@@ -62,14 +68,21 @@ pub const Progress = struct {
 /// before admitting matches. Failed steps and dictionary attachment require reset.
 pub const Error = StepError || error{ InvalidOptions, WrongDictionary };
 
-/// Failures while advancing a zlib stream, including its header, DEFLATE payload and checksum.
+/// Failures while advancing a zlib stream. A successful reset restores the worker after failure.
 pub const StepError = error{
+    /// The header, compressed payload or checksum is invalid.
     InvalidStream,
+    /// An encoded-byte, restored-byte or work limit was reached.
     LimitExceeded,
+    /// The offered buffers overlap each other or decoder storage.
     OverlappingStorage,
+    /// Final input ended before completing the payload and trailer.
     Truncated,
+    /// An earlier call failed. Reset the worker before continuing.
     NeedReset,
+    /// The offered input is incompatible with the current state, such as new bytes after EOF.
     InvalidState,
+    /// Per-call or cumulative progress does not fit the count type.
     CounterOverflow,
 };
 
@@ -110,8 +123,9 @@ input_bytes: u64 = 0,
 /// Restored bytes, excluding preset dictionary bytes.
 output_bytes: u64 = 0,
 
-/// Ends old stream state and starts a fresh header. Cumulative limits also include wrapper bytes.
-/// No reservation contents need initialization.
+/// Starts a fresh stream and resets byte and work counts. Keep the decoder, tables and history in
+/// separate storage. Scratch contents need no initialization. Advance the decoder only after reset
+/// succeeds.
 pub fn reset(
     self: *StreamDecoder,
     storage: Storage,
@@ -137,8 +151,8 @@ pub fn reset(
     try self.raw.reset(.{ .workspace = workspace, .history = history }, .{ .limits = .{} });
 }
 
-/// Returns cumulative framing and payload byte accounting. A failure publishes no accepted progress
-/// and does not validate provisional output.
+/// Copies byte counts since reset. The input count includes the zlib framing. Use progress from
+/// successful calls to advance buffers and wait for .complete before publishing output.
 pub fn counts(self: *const StreamDecoder) Counts {
     return .{ .input_bytes = self.input_bytes, .output_bytes = self.output_bytes };
 }
@@ -148,9 +162,9 @@ pub fn dictionaryId(self: *const StreamDecoder) ?u32 {
     return if (!self.failed and self.phase == .dictionary) self.id else null;
 }
 
-/// Verifies the full dictionary and copies its reachable suffix into raw history. The caller can
-/// retire dictionary storage immediately on return. Wrong IDs and attachment outside a request
-/// poison the decoder.
+/// Attaches the requested dictionary. Hashes the complete slice and copies the suffix that matches
+/// can reach into history, so the caller can release the dictionary on return. A failed attachment
+/// requires a successful reset before retrying.
 pub fn setDictionary(
     self: *StreamDecoder,
     dictionary: []const u8,
@@ -166,9 +180,14 @@ pub fn setDictionary(
     };
 }
 
-/// Accepts arbitrary input/output fragments, including empty output while parsing headers/trailers.
-/// Final input remains latched while output or a dictionary is pending. Any failure requires reset
-/// before reuse.
+/// Advances the stream with input and output slices disjoint from each other and decoder storage.
+/// Continue from the unconsumed input suffix with fresh output space as needed. Keep the final flag
+/// on any remainder of the last fragment. Once all final bytes are accepted, the decoder remembers
+/// the end of input while waiting for output space or a dictionary.
+///
+/// The last restored byte can arrive before the checksum. Keep stepping until .complete, even if
+/// you already have the expected number of bytes. An empty output slice is enough to check a
+/// pending trailer. On error, discard the unverified output and reset the decoder before reuse.
 pub fn step(self: *StreamDecoder, input: Input, output: []u8) StepError!Progress {
     if (self.failed) {
         @branchHint(.unlikely);
@@ -257,6 +276,7 @@ fn advance(self: *StreamDecoder, supplied_input: Input, supplied_output: []u8) S
         },
         .dictionary => break :parse .need_dictionary,
         .body => {
+            // Framing bytes already accepted in this call count against the same work limit.
             self.raw.limitWork(self.work_left - consumed - produced);
             const result = try self.raw.step(
                 .{ .bytes = input.bytes[consumed..], .final = input.final or self.eof },
@@ -298,11 +318,10 @@ fn advance(self: *StreamDecoder, supplied_input: Input, supplied_output: []u8) S
     return .{ .consumed = consumed, .produced = produced, .status = status };
 }
 
-/// Drives this initialized decoder from a caller-owned Reader until output, dictionary negotiation
-/// or completion. Resume with the same worker and reader; after need_dictionary attach the
-/// dictionary before calling again. Buffered lookahead stays in the Reader, including following
-/// application bytes. Use a buffered Reader for bulk throughput; zero-capacity Readers also work.
-/// ReadFailed remains a transport error and poisons the decoder until reset.
+/// Drives an initialized decoder from a caller-owned reader until it needs output space, requests a
+/// dictionary, or completes. Resume with the same reader, which keeps buffered lookahead and any
+/// following stream bytes. ReadFailed reports a reader failure. A decoder or reader failure during
+/// this call requires a reset before reuse.
 pub fn readInto(
     self: *StreamDecoder,
     reader: *std.Io.Reader,

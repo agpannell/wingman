@@ -1,7 +1,6 @@
-//! Parsed header facts. Whole-buffer parsing borrows optional fields from the source. Streaming
-//! parsing borrows caller capture buffers, or leaves views empty/null when capture is disabled;
-//! lengths and flags remain available. Names/comments are uninterpreted bytes, never paths or UTF-8
-//! assumptions.
+//! Metadata from the start of a gzip member. In a complete-buffer parse, optional field views
+//! borrow from the encoded source. With a streaming decoder they borrow from caller capture
+//! buffers. The lengths and presence bits remain available when capture is disabled.
 
 const std = @import("std");
 const Crc32IsoHdlc = @import("../crc.zig").Crc32IsoHdlc;
@@ -17,19 +16,20 @@ const reserved_flags = format.reserved_flags;
 
 const Header = @This();
 
-/// RFC flags, including presence bits for optional fields.
+/// Wire flag byte, including the text hint and presence bits for the checksum and optional fields.
 flags: u8,
-/// Unix timestamp in seconds; zero means the header provides no timestamp.
+/// Unix timestamp in seconds. Zero means the time is unspecified.
 modification_time: u32,
-/// Compressor's extra flags.
+/// Compressor's hint byte (XFL). Its meaning depends on the compression method.
 extra_flags: u8,
-/// Operating-system identifier as an uninterpreted byte.
+/// Wire operating-system identifier byte. The value 255 means the identifier is unspecified.
 operating_system: u8,
-/// Borrowed extra-field bytes, empty when uncaptured or absent.
+/// Borrowed extra bytes. Use the presence bit to distinguish an absent field from one of length
+/// zero.
 extra: []const u8 = &.{},
-/// Borrowed name without NUL; null when uncaptured or absent.
+/// Borrowed name bytes without the terminator. Null when absent or uncaptured.
 name: ?[]const u8 = null,
-/// Borrowed comment without NUL; null when uncaptured or absent.
+/// Borrowed comment bytes without the terminator. Null when absent or uncaptured.
 comment: ?[]const u8 = null,
 /// Full extra-field length, even when uncaptured.
 extra_length: usize = 0,
@@ -38,18 +38,18 @@ name_length: usize = 0,
 /// Full comment length, excluding NUL, even when uncaptured.
 comment_length: usize = 0,
 
-/// Bounds for optional fields, excluding their terminating NUL, and the entire header including its
-/// fixed portion and CRC. Bounds never authorize storage.
+/// Per-member bounds on optional field contents and the whole serialized header. Streaming capture
+/// also requires each field to fit its caller-provided buffer.
 pub const Limits = struct {
-    /// Maximum bytes in each extra, name or comment field.
+    /// Maximum bytes in each extra, name or comment field, excluding text terminators.
     field_bytes: usize = 65535,
-    /// Maximum total header bytes.
+    /// Maximum header bytes including the fixed prefix, field lengths, terminators and checksum.
     header_bytes: usize = 262144,
 };
 
 /// Header admission or caller capture capacity failure.
 pub const Error = error{
-    /// Wrong signature, method or flags; incomplete fields; or failed header CRC.
+    /// Wrong signature, method, or flags, incomplete fields, or a failed header checksum.
     InvalidStream,
     /// A field/header allowance or supplied capture capacity cannot admit the header.
     HeaderTooLong,
@@ -63,9 +63,9 @@ pub const Result = struct {
     consumed: usize,
 };
 
-/// Parses a bounded complete header without decoding payload. Returned views borrow source until it
-/// retires. Reserved flags, wrong methods and FHCRC mismatch reject; optional fields cannot scan
-/// beyond the configured bounds.
+/// Reads and checks one header at the start of source. The result borrows its optional field slices
+/// from source and gives the byte offset of the compressed payload. Use member decoding to verify
+/// the payload and trailer.
 pub fn parse(source: []const u8, limits: Limits) Error!Result {
     if (source.len < 10) return error.InvalidStream;
     if (!std.mem.eql(u8, source[0..3], &signature)) return error.InvalidStream;
@@ -92,6 +92,7 @@ pub fn parse(source: []const u8, limits: Limits) Error!Result {
     inline for (.{ "name", "comment" }, .{ flag_name, flag_comment }) |field, flag| {
         if (header.flags & flag != 0) {
             const available = @min(source.len - position, limits.header_bytes - position);
+            // Allow the terminator after a field that uses its full byte allowance.
             const admitted = @min(available, limits.field_bytes +| 1);
             const length = std.mem.indexOfScalar(u8, source[position..][0..admitted], 0) orelse {
                 if (available < source.len - position) return error.HeaderTooLong;
@@ -115,10 +116,9 @@ pub fn parse(source: []const u8, limits: Limits) Error!Result {
     return .{ .header = header, .consumed = position };
 }
 
-/// Caller-owned bounded copies for fragmented headers. Enable capture by supplying all desired
-/// field capacities; an admitted field must fit in its corresponding buffer. The three spans stay
-/// exclusively borrowed until reset or end of use, and must be disjoint from every other
-/// reservation/fragment.
+/// Optional field storage for the streaming decoder. When capture is enabled, every present field
+/// must fit its slice. Keep the three spans disjoint from each other, other reservations, and
+/// fragments. The decoder borrows them exclusively until a successful reset or the end of use.
 pub const CaptureBuffers = struct {
     /// Capacity for the complete extra field.
     extra: []u8 = &.{},

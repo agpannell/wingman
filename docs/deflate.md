@@ -1,136 +1,228 @@
 # Raw DEFLATE
 
-DEFLATE compresses byte streams using backward references and Huffman codes. `wingman.deflate`
-encodes and decodes raw [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951) streams, including
-stored, fixed-Huffman and dynamic-Huffman blocks. It supports complete buffers and resumable input,
-preset dictionaries, work limits and caller-owned storage.
+DEFLATE compresses bytes in blocks. It replaces repeated bytes with a length and a distance
+back into earlier output. It also uses short bit codes for common symbols. Use
+`@import("wingman").deflate` when a file format or protocol asks for the raw compressed payload.
 
-A raw DEFLATE stream has no checksum, decoded-size field or dictionary identifier. Formats such as
-zlib and gzip provide their own wrapper and integrity checks; this library accepts the raw stream,
-not those wrappers. Use [`wingman.zlib`](zlib.md) for zlib framing or [`wingman.gzip`](gzip.md) for
-gzip members. The enclosing format or application must select the matching dictionary, bound
-resources and verify integrity before using untrusted output.
+An enclosing format can wrap these raw bytes in a header and trailer for details such as a
+checksum, the original size, or a dictionary identifier. Use zlib for zlib streams or gzip for
+gzip members when you need their headers, trailers, and integrity checks. [Zlib guide](zlib.md) ·
+[Gzip guide](gzip.md) ·
+[DEFLATE format](https://www.rfc-editor.org/rfc/rfc1951.html).
 
-Use [the package setup](../README.md#use-it-in-a-project) with Zig 0.17.0 and import
-`@import("wingman").deflate`. From the package checkout, run `zig build deflate-example` or
-`zig build deflate-example -- "your text"`. The [example](../examples/deflate.zig) encodes and
-recovers both complete and fragmented raw streams.
+Set up the [named Wingman dependency](../README.md#use-it-in-a-project) with Zig 0.17.0 to run
+the tests below. From the checkout, run `zig build deflate-example` for a complete and a
+fragmented round trip. Pass your own text with `zig build deflate-example -- "your text"`.
+[Runnable example](../examples/deflate.zig).
 
 ## Complete buffers
 
-Create separate encoding and decoding workspaces at stable addresses with the allocator that will
-later destroy them. Codec calls allocate nothing and retain neither buffer nor allocator. An encoder
-workspace contains substantial search storage; avoid placing a large temporary on the stack.
-Workspace sizes depend on the target and compiler; use `@sizeOf(deflate.encode.Workspace)` and
-`@sizeOf(deflate.decode.Workspace)` for the selected build. Streaming decoding also needs a separate
-32 KiB history buffer.
+Use `encode.into` and `decode.into` when the source is available in one slice. A workspace is
+reusable scratch memory for the codec. Create one workspace for encoding and one for decoding.
+Keep them at their allocated addresses and release each with the same allocator after its last
+use. Encoding scratch can be several MiB. For caller-reserved typed memory, use the size and
+alignment of the workspace type in your build. [Storage reference](deflate-reference.md#workspaces).
 
 ```zig
+const std = @import("std");
 const deflate = @import("wingman").deflate;
 
-const encoder = try deflate.encode.Workspace.create(allocator);
-defer encoder.destroy(allocator);
-defer encoder.clear();
-const decoder = try deflate.decode.Workspace.create(allocator);
-defer decoder.destroy(allocator);
-const storage = try allocator.alloc(u8, try deflate.encode.bound(source.len));
-defer allocator.free(storage);
-const encoded = try deflate.encode.into(source, storage, encoder, .{});
+test "compress and restore one raw stream" {
+    const allocator = std.testing.allocator;
+    const source = "Repeat these bytes. Repeat these bytes. Repeat these bytes.";
+    const encoder = try deflate.encode.Workspace.create(allocator);
+    defer encoder.destroy(allocator);
+    defer encoder.clear();
+    const decoder = try deflate.decode.Workspace.create(allocator);
+    defer decoder.destroy(allocator);
 
-const restored = try allocator.alloc(u8, expected_size);
-defer allocator.free(restored);
-const result = try deflate.decode.into(encoded, restored, .{ .workspace = decoder }, .{
-    .output_size = .exact,
-    .trailing_data = .reject,
-});
-// result.consumed == encoded.len and result.produced == expected_size.
+    const storage = try allocator.alloc(u8, try deflate.encode.bound(source.len));
+    defer allocator.free(storage);
+    const wire = try deflate.encode.into(source, storage, encoder, .{});
+
+    var restored: [source.len]u8 = undefined;
+    const result = try deflate.decode.into(wire, &restored, .{ .workspace = decoder }, .{
+        .output_size = .exact,
+        .trailing_data = .reject,
+    });
+    try std.testing.expectEqual(wire.len, result.consumed);
+    try std.testing.expectEqual(source.len, result.produced);
+    try std.testing.expectEqualStrings(source, restored[0..result.produced]);
+}
 ```
 
-Encoding returns a prefix borrowed from output; retain the full reservation for cleanup. Set
-`encode.Options.compression.level` from 0 through 9 to choose the effort spent on compression. Level
-0 stores bytes without compression; levels 1–3 use greedy matching, 4–6 use lazy matching and 7–9
-use offline parsing. The default is level 6. Higher levels generally spend more effort to seek
-smaller output, but neither time nor size is guaranteed to improve for every input. Level numbers
-are not equivalent to another encoder's settings.
+The encoded slice is the used prefix of `storage`. Keep the allocation alive while using the
+slice. Decode returns how many source bytes the stream used and how many output bytes it
+initialized. The default `.bounded` policy accepts any restored size that fits, and
+`.allow` leaves following input at `source[result.consumed..]`. Choose `.exact` when the
+destination length is the expected size, and `.reject` when the supplied slice contains only
+one raw stream. A failed decode can change the destination. Use restored bytes after success
+and after any integrity check required by your format.
+[Complete-buffer contracts](deflate-reference.md#complete-buffer-operations).
 
-Use `.{ .compression = .{ .level = 9 } }` when more encoding work is appropriate, or set
-`compression.strategy = .huffman_only` to skip match search. Level 0 always stores bytes, even with
-the Huffman-only strategy. The `four_byte_runs` strategy searches only for patterns repeated at
-distance four, then selects among prebuilt dynamic codebooks and stored blocks. It can reduce work
-for four-byte residual data, but other input can expand substantially compared with general
-matching. Levels 1–9 select the same run policy; level 0 still stores. The strategy operates on
-bytes and does not choose PNG filtering. The streaming `encode.four_byte_runs.StreamEncoder` uses
-the smaller `encode.four_byte_runs.Workspace`. Its `encode.four_byte_runs.Options` defaults to
-`.mode = .runs`; select `.mode = .stored` for uncompressed blocks. Both modes accept window,
-dictionary and limits, with no ordinary match-search controls. The workspace has the same `create`,
-`clear` and `destroy` lifecycle as `encode.Workspace`.
+### Compression settings and limits
 
-Each encoding operation can limit input, output and algorithmic work. Work units are not elapsed
-time or instruction counts; some bounded pricing scans and dictionary or wrapper metadata work are
-not charged. Bound input and metadata separately when those costs matter.
+Encoding defaults to level 6. Use level 0 to copy bytes into stored blocks. Higher levels
+change how much work the encoder spends looking for matches and selecting which to write.
+Choose `.huffman_only` to code literal bytes without searching for matches. Choose
+`.four_byte_runs` to search at distance four, which suits repeated four-byte patterns.
+The compact `encode.four_byte_runs` family also offers a smaller streaming workspace and a
+workspace-free operation for short input. [Compression settings](deflate-reference.md#compression-settings).
 
-The default compression settings perform full lazy lookahead and full offline pricing with standard
-refinement. For ordinary matching at levels 4–6, `lazy_lookahead = .reduced` spends less search
-effort on the position after a candidate match. `lazy_lookahead = .automatic` selects reduced
-lookahead for ordinary level 6 and full lookahead for other valid combinations. At levels 7–9,
-`offline_pricing = .reduced` prices the first retained match supporting each length; that match need
-not be the nearest. `offline_pricing = .maximum_lengths` prices only each retained match's longest
-length. Both can exclude choices considered by full pricing. `offline_refinement = .early` can stop
-after the second pass when the dynamic cost improved by at most 1%; that threshold does not bound
-the final change in compressed size. Standard refinement continues until costs stop improving or the
-pass limit is reached.
+You can cap input bytes, output bytes, and algorithmic work independently. The limit fields
+default to the largest `u64`. For decoding, one work unit is charged for each encoded byte
+accepted or each output byte restored. For encoding, work units count selected operations such
+as match probes and pricing. [Limits and accounting](deflate-reference.md#limits-and-accounting).
 
-These choices can change encoded bytes, work used and whether a finite work allowance is exhausted;
-they do not guarantee faster encoding or smaller output for every input. Explicit reduced lookahead
-is valid only for ordinary matching at levels 4–6; automatic is valid for any otherwise valid
-combination. Nondefault offline pricing or refinement requires ordinary matching at levels 7–9.
-Other combinations return `InvalidOptions`. The input and output limits remain independent of these
-settings.
+### Preset dictionaries
 
-Decoding defaults to bounded output and allows following input. On success, copied `consumed` and
-`produced` counts identify the raw stream and initialized output; unused output stays unchanged. Use
-`.output_size = .exact` to require the full destination and `.trailing_data = .reject` to require
-all supplied input. Decode limits bound accepted input, restored output and their combined work
-units. A dictionary-free decode needs only a decoder workspace. A selected preset dictionary also
-needs an independent 32 KiB history reservation in `decode.Storage`.
+A preset dictionary is a byte sequence both sides already have. It supplies earlier bytes
+for matches near the beginning of the stream. The raw payload has no dictionary identifier,
+so arrange for the decoder to use the correct bytes. Dictionary bytes are history and are
+outside the restored result.
 
-Exact decoding reserves the whole requested destination against output and work limits, even if the
-stream ends short. After work admission, a valid raw end before the destination is filled returns
-`OutputSizeMismatch`; that result does not validate trailing input or an enclosing checksum. A
-rejected trailing suffix is checked after the exact extent. Direct decoding can report
-`InvalidStream` for truncated input, while dictionary decoding can report `Truncated`.
+For complete calls, set the `dictionary` field of the encoder and decoder options. A complete
+decoder with a dictionary also needs a separate `[32 * 1024]u8` history buffer supplied through
+`decode.Storage.history`. With streaming, pass the dictionary to reset or call
+`setDictionary` after reset and before the first step. Setup copies the portion the stream's
+matches can reach. The original dictionary can be released after the setup call.
 
-Source, output and workspace must be disjoint. Overlap is refused before mutation; other failures
-can modify output or workspace and publish no progress. Do not publish partial output from a failed
-call. A complete-call workspace can be reused after success or failure. `encode.Workspace.clear`
-clears retained input and scratch when the caller no longer needs them.
+## Encode fragments
 
-## Fragmented streams
+Use `encode.StreamEncoder` when input arrives gradually or the destination accepts only small
+writes. Reset the worker with an exclusive workspace. Each call to `step` reports how many
+input bytes it accepted and how many output bytes it initialized. Advance by exactly those
+counts. With `.need_output`, repeat the action with fresh output space and any unconsumed input.
 
-`encode.StreamEncoder.reset` exclusively borrows an `encode.Workspace` and copies any supplied
-dictionary. `step` accepts input and output fragments with `.process`, `.flush`, `.full_flush` or
-`.finish`. Progress reports consumed and produced bytes plus `need_input`, `need_output`, `flushed`
-or `complete`. Repeat a pending action with its unconsumed input suffix; while draining a latched
-flush or finish, pass empty input and the same action. A flush retains history; a full flush clears
-it for subsequent input. Keep the workspace stable until streaming ends. The small worker can
-transfer between calls with its exclusive workspace borrow; retire the old copy after transfer.
+| Action | When to use it |
+| --- | --- |
+| `.process` | Supply ordinary input. The encoder can buffer bytes for a block. |
+| `.flush` | Make the output so far available at a byte-aligned boundary. Later matches can use existing history. |
+| `.full_flush` | Make the same kind of boundary and clear the history for subsequent matches. |
+| `.finish` | Supply the last input, emit the final block, and pad the last byte. |
 
-`decode.StreamDecoder.reset` borrows a decoder workspace and a separate 32 KiB history buffer. Each
-`step` returns copied progress and `need_input`, `need_output` or `complete`. Set
-`decode.StreamDecoder.Input.final` only when that fragment reaches the actual end of the raw stream;
-retain the flag with any unconsumed suffix. Consumed fragments may retire immediately because
-history is retained in caller storage. Stream limits are cumulative. An error requires reset before
-reusing a streaming owner; previously returned output can be incomplete and must not be treated as a
-validated complete stream.
+Repeat a flush or finish action until it reports `.flushed` or `.complete`, respectively.
+Once all the input for the action is accepted, drain it with empty input. A flush lets a
+decoder read the available prefix while the stream stays open. `encode.bound` covers a stream
+without explicit flushes. This example reserves enough space for its two small fragments and
+passes the encoder three output bytes at a time.
 
-For a complete input of at most `encode.four_byte_runs.short.max_input_bytes`,
-`encode.four_byte_runs.short.into` writes directly to caller output without a workspace. Reserve
-`encode.four_byte_runs.short.output_capacity` bytes, including temporary padding; bytes beyond the
-returned prefix may change. It uses no dictionary or work limit. Source and output must be disjoint.
-Oversized input returns `LimitExceeded`; length, capacity and overlap refusals leave output
-unchanged.
+```zig
+const std = @import("std");
+const deflate = @import("wingman").deflate;
 
-A streaming encoder's `inputBuffer` lends workspace for an immediate fill and `commitInput` call. Do
-not call another encoder operation while holding the slice. The commit consumes its initialized
-prefix with process semantics and may produce output; drain that output before continuing. A null
-borrow means input cannot currently be accepted. Commit failures require reset.
+test "flush a prefix and finish the same raw stream" {
+    const allocator = std.testing.allocator;
+    const first = "first repeat first repeat ";
+    const second = "next repeat next repeat";
+    const source = first ++ second;
+    const workspace = try deflate.encode.Workspace.create(allocator);
+    defer workspace.destroy(allocator);
+    defer workspace.clear();
+
+    var encoder: deflate.encode.StreamEncoder = undefined;
+    try encoder.reset(workspace, .{});
+    var wire: [256]u8 = undefined;
+    var written: usize = 0;
+    const actions = [_]deflate.encode.Action{ .flush, .finish };
+    const boundaries = [_]deflate.encode.Status{ .flushed, .complete };
+    for ([_][]const u8{ first, second }, actions, boundaries) |input, action, boundary| {
+        var accepted: usize = 0;
+        while (true) {
+            const room = @min(3, wire.len - written);
+            if (room == 0) return error.OutputTooSmall;
+            const progress = try encoder.step(input[accepted..], wire[written..][0..room], action);
+            accepted += progress.consumed;
+            written += progress.produced;
+            if (progress.status == .need_output) continue;
+            try std.testing.expectEqual(boundary, progress.status);
+            try std.testing.expectEqual(input.len, accepted);
+            break;
+        }
+    }
+
+    const decoder = try deflate.decode.Workspace.create(allocator);
+    defer decoder.destroy(allocator);
+    var restored: [source.len]u8 = undefined;
+    const result = try deflate.decode.into(wire[0..written], &restored, .{ .workspace = decoder }, .{
+        .output_size = .exact,
+        .trailing_data = .reject,
+    });
+    try std.testing.expectEqualStrings(source, restored[0..result.produced]);
+}
+```
+
+A full flush keeps the same raw stream open. For direct producer input or for staging an outer
+header in otherwise unused encoder storage, see the [buffer loans](deflate-reference.md#encoder-buffer-loans).
+
+## Decode fragments
+
+Use `decode.StreamDecoder` with a workspace and a separate 32 KiB history buffer. Retire the
+consumed input prefix. Use or copy the produced prefix before reusing its output buffer.
+The decoder keeps its own history, so earlier output buffers can retire.
+
+- On `.need_input`, supply more encoded bytes, starting with any unconsumed suffix.
+- On `.need_output`, give the worker more output space and the same unconsumed input.
+- On `.complete`, the final raw block ended. Continue the enclosing format at the first
+  unconsumed byte.
+
+Set `Input.final` when you know there are no more encoded bytes beyond the offered input.
+Keep the flag with its unconsumed suffix. Once all its bytes are accepted, you can drain with
+empty input. A request for more input after that boundary returns `Truncated`. The decoder
+can recognize a final block without waiting for the end of the surrounding input.
+
+```zig
+const std = @import("std");
+const deflate = @import("wingman").deflate;
+
+test "read fragments and preserve the next record" {
+    // Final stored block, length 5 and its complement, followed by payload and the next record.
+    const wire = [_]u8{ 0x01, 0x05, 0x00, 0xfa, 0xff } ++ "helloNEXT".*;
+    const allocator = std.testing.allocator;
+    const workspace = try deflate.decode.Workspace.create(allocator);
+    defer workspace.destroy(allocator);
+    var history: [32 * 1024]u8 = undefined;
+    var decoder: deflate.decode.StreamDecoder = undefined;
+    try decoder.reset(.{ .workspace = workspace, .history = &history }, .{});
+
+    var available: usize = 3;
+    var consumed: usize = 0;
+    var produced: usize = 0;
+    var restored: [5]u8 = undefined;
+    var output_piece: [2]u8 = undefined;
+    while (true) {
+        const progress = try decoder.step(
+            .{ .bytes = wire[consumed..available], .final = available == wire.len },
+            &output_piece,
+        );
+        consumed += progress.consumed;
+        if (progress.produced > restored.len - produced) return error.OutputTooSmall;
+        @memcpy(restored[produced..][0..progress.produced], output_piece[0..progress.produced]);
+        produced += progress.produced;
+        switch (progress.status) {
+            .need_input => available += @min(3, wire.len - available),
+            .need_output => {},
+            .complete => break,
+        }
+    }
+
+    try std.testing.expectEqualStrings("hello", restored[0..produced]);
+    try std.testing.expectEqualStrings("NEXT", wire[consumed..]);
+}
+```
+
+Keep each active worker's reservations exclusive until a successful reset or the end of use.
+If a step fails, reset the worker and handle any output as provisional or incomplete.
+[Streaming contracts and failures](deflate-reference.md#streaming-decoding).
+
+## How raw blocks work
+
+A *literal* is a byte carried directly as a symbol. A *match* says how many bytes to reproduce
+from a specified distance back. The decoder can copy from earlier blocks as long as the bytes
+are within the 32 KiB maximum distance. Stored blocks copy bytes
+directly. Fixed-Huffman blocks use predefined bit codes. Dynamic-Huffman blocks carry the
+code lengths that the decoder uses to build its tables. The final-block flag marks the last
+block of a raw stream. [RFC 1951 block format](https://www.rfc-editor.org/rfc/rfc1951.html#section-3.2.3).
+
+The [API reference](deflate-reference.md) covers the options, workspace fields, streaming types,
+and errors for these operations.

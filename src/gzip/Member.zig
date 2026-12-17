@@ -1,6 +1,5 @@
-//! A verified gzip member returned by Iterator. Iteration restores and checks each member before
-//! publishing its header and byte counts. Metadata views borrow the iterator's encoded source;
-//! restored bytes remain in the caller's output span.
+//! A verified member returned by Iterator. Its metadata views borrow the encoded source. The byte
+//! counts locate the next member in that source and the restored prefix in caller output.
 
 const std = @import("std");
 const deflate = @import("../deflate.zig");
@@ -14,23 +13,21 @@ const overlaps = byte_ranges.overlaps;
 
 /// Borrowed header metadata for this member.
 header: Header,
-/// Byte counts relative to the member and supplied output.
+/// Encoded byte count including framing and restored byte count in the supplied output.
 result: deflate.decode.Result,
 
-/// Selection of first-member completion, explicit iteration, or automatic aggregation.
-/// Concatenation requires EOF and refuses trailing garbage.
+/// When a streaming decoder stops. Concatenation verifies through the end of input.
 pub const Selection = enum {
     /// Finish after one verified member, leaving following input unconsumed.
     single,
-    /// Return a verified member_end boundary after each member until nextMember is called.
+    /// Return `.member_end` after each verified member. Call `nextMember` to continue.
     iterate,
     /// Decode all members until explicit EOF, rejecting trailing garbage.
     concatenate,
 };
 
-/// Iterates complete-buffer members. Set `source` to the complete encoded input and leave
-/// `position` at zero. `next` advances only after full validation, returns null at the exact source
-/// end, and rejects trailing garbage. Output/workspace can be reused between calls.
+/// Iterates the members of a complete encoded slice. Initialize `source` and call `next` with
+/// reusable caller storage. Each member verifies before the position advances.
 pub const Iterator = struct {
     /// Header admission, payload recovery and output storage failures for one member.
     pub const Error = Header.Error || member_decoding.Error;
@@ -42,7 +39,10 @@ pub const Iterator = struct {
     /// Admission limits applied independently to each member header.
     header_limits: Header.Limits = .{},
 
-    /// Decodes the next member into caller storage, without allocation.
+    /// Restores and verifies the next member. Null marks the exact end of the encoded slice. Keep
+    /// the iterator separate from the source, output, and workspace. The unconsumed source, output,
+    /// and workspace must also be disjoint. A failure can change output or scratch. The position
+    /// still identifies the member that failed.
     pub fn next(self: *Iterator, output: []u8, workspace: *deflate.decode.Workspace) Error!?Member {
         if (overlaps(std.mem.asBytes(self), self.source)) return error.OverlappingStorage;
         if (overlaps(std.mem.asBytes(self), output)) return error.OverlappingStorage;

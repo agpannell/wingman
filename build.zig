@@ -66,6 +66,12 @@ pub fn build(b: *std.Build) void {
             .description = "Encode and verify a zlib stream",
         },
         .{
+            .step = "zlib-stream-example",
+            .source = "examples/zlib_stream.zig",
+            .executable = "zlib-stream",
+            .description = "Decode fragmented zlib input with a preset dictionary",
+        },
+        .{
             .step = "gzip-example",
             .source = "examples/gzip.zig",
             .executable = "gzip-roundtrip",

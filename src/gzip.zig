@@ -1,33 +1,24 @@
-//! Compress or restore RFC 1952 gzip members, each with an optional metadata header, DEFLATE body,
-//! CRC-32 checksum and original-size trailer. Concatenated members have independent histories.
+//! Compress or restore a gzip file. Each member contains a header, a DEFLATE payload, and a trailer
+//! with its checksum and original size modulo 2^32. A file can contain several independent members.
 //!
-//! `encode.into` writes one member using flat `encode.Options` for compression, window, limits and
-//! metadata. `encode.bound(source.len, options)` reserves sufficient output capacity. Timestamps
-//! are explicit; encoding reads no clock and copies metadata during reset. Gzip has no preset
-//! dictionary facility.
+//! Use [encode.into](#wingman.gzip.encode.into) to write one complete member and
+//! [decode.into](#wingman.gzip.decode.into) to verify and restore one or more members. Complete
+//! calls borrow caller buffers and scratch until return. The encoder takes timestamps and optional
+//! metadata from its options.
 //!
-//! `decode.into` verifies one member by default, or all supplied members with concatenate
-//! selection. Bounded/exact output and trailing-data rejection are independent choices.
-//! `Header.parse` checks metadata without verifying a body or trailer; its views borrow encoded
-//! source. `Member.Iterator` verifies and returns complete members one at a time. Names/comments
-//! are uninterpreted bytes; callers own text decoding, path handling and filename policy.
+//! [Header.parse](#wingman.gzip.Header.parse) reads metadata whose views borrow the encoded input.
+//! Header inspection ends at the start of the payload.
+//! [Member.Iterator](#wingman.gzip.Member.Iterator) restores and verifies members one at a time.
 //!
-//! `encode.StreamEncoder` supports fragments, flush/finish and `nextMember`. Supplied metadata can
-//! retire after reset; accepted input and returned output fragments can retire after each step.
-//! `counts()` reports the last successfully checked aggregate across members; a failed call
-//! publishes neither progress nor new counts.
+//! For fragments, use [encode.StreamEncoder](#wingman.gzip.encode.StreamEncoder) or
+//! [decode.StreamDecoder](#wingman.gzip.decode.StreamDecoder). Advance by the returned counts. The
+//! workers borrow exclusive scratch. Decoding also uses 32 KiB of caller history and can copy
+//! metadata to caller capture buffers. Publish each member's restored bytes after its trailer
+//! verifies.
 //!
-//! `decode.StreamDecoder` supports single, iterate and concatenate member selection. Its storage
-//! includes decoding tables, 32 KiB history and optional `Header.CaptureBuffers`. Captured views
-//! borrow those buffers; uncaptured fields still report lengths/flags. Keep streamed output private
-//! until its member's checksum and size pass verification.
-//!
-//! Encoding and decoding have separate caller-owned workspaces shared with DEFLATE. Construct them
-//! at stable addresses, use independent source/output/reservations, and destroy allocated storage
-//! through its original allocator after all borrows. Codec calls allocate nothing; complete calls
-//! retain no buffers. Errors can change output and scratch; streaming errors require reset.
-//!
-//! Format: https://www.rfc-editor.org/rfc/rfc1952
+//! Keep the used storage separate and release workspaces through their construction allocator.
+//! Codec calls allocate nothing. A failed step can change scratch or output and requires reset.
+//! [RFC 1952 format reference](https://www.rfc-editor.org/rfc/rfc1952.html).
 
 pub const encode = @import("gzip/encode.zig");
 pub const decode = @import("gzip/decode.zig");

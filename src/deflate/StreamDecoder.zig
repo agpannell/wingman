@@ -1,12 +1,13 @@
-//! Resumable DEFLATE decoding with retired fragments and caller-owned tables/history. reset starts
-//! an independent stream. Keep workspace and history exclusively borrowed until reset or end of
-//! use. The worker may move between calls: it retains no self pointer, allocator or input/output
-//! fragment; moving retires the old copy. Owner, reservations and fragments must be mutually
-//! disjoint.
+//! Restore a raw DEFLATE stream from fragments. Reset with disjoint caller-owned tables and
+//! history. Advance input by the accepted count and copy or use the produced prefix before reusing
+//! output. The history ring lets matches reach earlier bytes after output buffers retire.
 //!
-//! Failure returns no progress and requires reset. Output remains provisional until its enclosing
-//! format/checksum succeeds. Empty output can still admit headers and end markers; completion
-//! leaves following trailers unconsumed.
+//! Keep the reservations at their addresses and exclusively borrowed until a successful reset or
+//! the end of use. A worker can move between calls if the old copy retires. It keeps no fragment
+//! pointers or allocator.
+//!
+//! Stop at `.complete`. Bytes following the raw stream stay unread. An enclosing format can then
+//! read its trailer and check integrity. A failed step returns no progress and requires reset.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -25,8 +26,8 @@ const Entry = huffman.Entry;
 const fixed = huffman.fixed;
 const leaf = huffman.leaf;
 
-/// Resumable policy. Output capacity and final input belong to each `step`, so complete-call extent
-/// and trailing-data selections are deliberately absent. Dictionary history is copied during reset.
+/// History policy and cumulative limits for a raw streaming decoder. Each step supplies its output
+/// capacity and input boundary. Reset copies the initial dictionary history.
 pub const Options = struct {
     /// Maximum backward match distance in 1..32768.
     window_bytes: usize = 32768,
@@ -41,13 +42,12 @@ const copyMatch = copying.copyMatch;
 const frozen_fixtures = fixtures.frozen_fixtures;
 const general_pairs = fixtures.general_pairs;
 
-/// Borrowed input for one step. `final` marks the end of this fragment as EOF; preserve it with an
-/// unconsumed suffix. Once consumed, EOF stays latched while pending output drains. Accepted
-/// fragments can retire immediately on return.
+/// Input available for one step. Mark the last offered bytes with `final` and keep that flag on an
+/// unconsumed suffix. Once the end is accepted, it stays in effect while output drains.
 pub const Input = struct {
     /// Bytes available now; no input pointer is retained.
     bytes: []const u8,
-    /// No source bytes follow this fragment.
+    /// This fragment reaches the end of the available source.
     final: bool = false,
 };
 
@@ -186,9 +186,9 @@ output_bytes: u64 = 0,
 /// Remaining combined accepted-input/produced-output allowance.
 work_left: u64 = 0,
 
-/// Starts a new independent stream, ending all previous borrows and failure state. History contents
-/// need no initialization; no bytes are cleared. Invalid windows and overlaps among the incoming
-/// dictionary, owner and reservations fail before setup.
+/// Starts a fresh stream and ends the old reservations' borrow. History can start undefined. The
+/// dictionary's reachable suffix is copied during setup. An unsupported window or overlapping
+/// incoming reservation leaves the old state intact.
 pub fn reset(
     self: *StreamDecoder,
     storage: Storage,
@@ -225,16 +225,16 @@ pub fn counts(self: *const StreamDecoder) Counts {
     return .{ .input_bytes = self.input_bytes, .output_bytes = self.output_bytes };
 }
 
-/// Tightens the remaining combined input/output work allowance between steps. This cannot grant
-/// more work and does not reset a failed worker; its next step still returns NeedReset. Container
-/// decoders use it to charge framing bytes against the same allowance as their DEFLATE payload.
+/// Replaces the remaining work allowance with the smaller of the current and supplied values. Use
+/// between steps. A container can account for the framing it read before setting the remaining
+/// allowance for both framing and the DEFLATE payload.
 pub fn limitWork(self: *StreamDecoder, remaining_units: u64) void {
     self.work_left = @min(self.work_left, remaining_units);
 }
 
-/// Seeds a fresh stream from only the reachable suffix. The dictionary is copied, can retire on
-/// return, and is not included in output or counters. Call before the first step; wrappers own
-/// dictionary identity checks.
+/// Copies the dictionary suffix that fits the selected window, replacing any previous initial
+/// history. Call after reset and before the first step. The dictionary may retire on return.
+/// Dictionary bytes are outside the input and output counts.
 pub fn setDictionary(
     self: *StreamDecoder,
     dictionary: []const u8,
@@ -250,9 +250,9 @@ pub fn setDictionary(
     };
 }
 
-/// Advances until input/output is needed or the raw stream ends. Repeated blocked empty calls do no
-/// work. EOF turns need_input into Truncated, including when final bytes were consumed during an
-/// earlier output stall.
+/// Restores bytes until the stream ends or a buffer is needed. Keep input and output separate from
+/// the worker and its reservations. Continue from the unconsumed input suffix with fresh output
+/// space as needed. If another input byte is needed after final input, returns Truncated.
 pub fn step(self: *StreamDecoder, input: Input, output: []u8) StepError!Progress {
     if (self.failed) {
         @branchHint(.unlikely);

@@ -1,6 +1,5 @@
-//! Complete gzip member selection, admission and aggregate result publication. Each selected member
-//! is verified before success. Header parsing and verified metadata iteration have their own
-//! owners; fragmented input uses StreamDecoder.
+//! Verify and restore gzip members from a complete input slice. Decode one member and leave
+//! following input available, or restore all supplied members into one output buffer.
 
 const std = @import("std");
 const deflate = @import("../deflate.zig");
@@ -24,26 +23,28 @@ pub const Workspace = deflate.decode.Workspace;
 pub const Limits = deflate.decode.Limits;
 pub const OutputSize = deflate.decode.OutputSize;
 pub const TrailingData = deflate.decode.TrailingData;
+
+/// Header, payload, trailer, or resource failures for complete members.
 pub const Error = Header.Error || member_decoding.Error;
 
-/// Complete selected-member counts. Byte counts exclude trailing application data.
+/// Verified member count and the encoded and restored byte extents.
 pub const Result = struct {
     /// Encoded bytes occupied by the verified selected members.
     consumed: usize,
-    /// Restored destination prefix; its remaining suffix is unchanged.
+    /// Number of bytes in the restored destination prefix.
     produced: usize,
     /// Number of fully verified members.
     members: usize = 1,
 };
-/// Required mutable tables for complete decoding. No separate history is needed.
+/// Scratch for complete decoding. The destination provides the history for backward matches.
 pub const Storage = struct {
-    /// Exclusive address-stable decoding tables, reusable after success or failure.
+    /// Exclusive workspace scratch, reusable after success or failure.
     workspace: *Workspace,
 };
-/// Complete-member selection and admission. Default header admission preserves the complete
-/// decoder's unbounded optional fields; callers can select finite Header.Limits explicitly.
+/// Member selection and bounds for complete decoding. Header field and total limits default to the
+/// largest usize. Set a finite Header.Limits value to cap each member header.
 pub const Options = struct {
-    /// Single decodes one member; use Member.Iterator for complete-input metadata iteration.
+    /// Single decodes one member. Concatenate verifies and restores every supplied member.
     members: enum { single, concatenate } = .single,
     /// Exact requires the complete destination extent after all selected members.
     output_size: OutputSize = .bounded,
@@ -58,10 +59,10 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// Decodes and verifies the selected gzip members without allocation. Counts include verified
-/// framing; unused output is preserved. Concatenation requires the entire supplied source to
-/// consist of members, rejecting trailing garbage. Source, output and workspace must be disjoint.
-/// Errors publish no counts and may change output and scratch.
+/// Restores the selected members, verifies their checksums and sizes, and returns copied counts.
+/// Keep source, output and workspace disjoint. Concatenation requires the full source to consist of
+/// members. A failed call can change output and scratch. An exact-size refusal can occur before
+/// verifying the affected member's trailer.
 pub fn into(source: []const u8, output: []u8, storage: Storage, options: Options) Error!Result {
     const limits = options.limits;
     const state = std.mem.asBytes(storage.workspace);

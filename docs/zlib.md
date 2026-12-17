@@ -1,121 +1,133 @@
-# zlib streams
+# Zlib streams
 
-A zlib stream wraps DEFLATE-compressed bytes with a header and an Adler-32 checksum. Use
-`wingman.zlib` to encode or decode the [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950)
-representation, including optional preset dictionaries. For unwrapped compressed data, use
-[`wingman.deflate`](deflate.md). Adler-32 detects accidental corruption; it does not authenticate
-content.
+A zlib stream stores compressed bytes with enough information to check the result after
+decompression. It starts with a short header, carries a [DEFLATE](deflate.md) payload, and ends
+with an [Adler-32 checksum](adler32.md) of the original bytes. Some streams also identify a
+preset dictionary, a set of bytes both sides already have. Use `wingman.zlib` when a file format
+or protocol asks for zlib framing. Use [DEFLATE](deflate.md) for the raw payload or
+[gzip](gzip.md) for gzip framing. [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950.html).
 
-Use [the package setup](../README.md#use-it-in-a-project) with Zig 0.17.0 and import
-`@import("wingman").zlib`. From the package checkout, run `zig build zlib-example` or
-`zig build zlib-example -- "your text"`. The [example](../examples/zlib.zig) encodes a complete
-stream and verifies its checksum while decoding.
+Set up the [named Wingman dependency](../README.md#use-it-in-a-project) with Zig 0.17.0
+to try the test below. From the checkout, run `zig build zlib-example` to compress and recover
+text, or `zig build zlib-stream-example` for a fragmented stream that requests a dictionary.
 
 ## Complete buffers
 
-Use separate caller-owned encoding and decoding workspaces. Construct them at stable addresses with
-`create(allocator)` and destroy them through the same allocator. The workspaces are shared with the
-raw DEFLATE library; the [storage guide](deflate.md#complete-buffers) explains how to determine
-their target-specific sizes. Codec operations allocate nothing and retain no buffer pointers or
-allocator.
+When you have the entire input, the simplest path is a pair of complete calls. A workspace is
+reusable scratch memory the codec borrows. Create one workspace for encoding and one for
+decoding, and release each with the same allocator once you have finished using it. The codec
+writes into buffers you supply.
 
 ```zig
+const std = @import("std");
 const zlib = @import("wingman").zlib;
 
-const encoder = try zlib.encode.Workspace.create(allocator);
-defer encoder.destroy(allocator);
-defer encoder.clear();
-const decoder = try zlib.decode.Workspace.create(allocator);
-defer decoder.destroy(allocator);
-const storage = try allocator.alloc(u8, try zlib.encode.bound(source.len, .{}));
-defer allocator.free(storage);
-const encoded = try zlib.encode.into(source, storage, encoder, .{});
+test "compress and verify a zlib stream" {
+    const allocator = std.testing.allocator;
+    const original = "Keep the bytes. Keep the bytes. Keep the bytes.";
 
-const restored = try allocator.alloc(u8, expected_size);
-defer allocator.free(restored);
-const result = try zlib.decode.into(encoded, restored, .{ .workspace = decoder }, .{
-    .output_size = .exact,
-    .trailing_data = .reject,
-});
-// result.consumed == encoded.len and result.produced == expected_size.
+    const encoder = try zlib.encode.Workspace.create(allocator);
+    defer encoder.destroy(allocator);
+    const decoder = try zlib.decode.Workspace.create(allocator);
+    defer decoder.destroy(allocator);
+
+    const capacity = try zlib.encode.bound(original.len, .{});
+    const storage = try allocator.alloc(u8, capacity);
+    defer allocator.free(storage);
+    const compressed = try zlib.encode.into(original, storage, encoder, .{});
+
+    var restored: [original.len]u8 = undefined;
+    const result = try zlib.decode.into(
+        compressed,
+        &restored,
+        .{ .workspace = decoder },
+        .{ .output_size = .exact, .trailing_data = .reject },
+    );
+    try std.testing.expectEqual(compressed.len, result.consumed);
+    try std.testing.expectEqualStrings(original, restored[0..result.produced]);
+}
 ```
 
-The encoded prefix borrows its output reservation. Successful decoding verifies the header, declared
-window, payload and Adler-32 trailer; its copied counts include the zlib framing. The default
-accepts a bounded destination and leaves following input unconsumed. Select exact output and
-rejected trailing data independently when the enclosing format supplies those constraints. Unused
-output stays unchanged on success. An exact-output mismatch detected in the raw stream returns
-`InvalidStream`; the Adler-32 trailer has not necessarily been verified when that error is returned.
+`encode.bound` gives enough destination space for a complete call. The returned `compressed`
+slice is the part of `storage` holding the zlib stream. Keep that storage alive while the slice is
+in use. After decoding succeeds, `result.produced` tells you which bytes in `restored` were
+verified. `consumed` includes the header and checksum at either end of the compressed payload.
 
-Keep the source, output and workspaces separate to avoid `OverlappingStorage`. Failures can
-change output or scratch and return no progress counts; do not publish failed output. Byte and
-algorithmic work limits are explicit options. `encode.Options` directly describes compression,
-window, dictionary and limits; its output limit includes zlib framing.
+This example knows the size of the original message and where the compressed stream ends.
+If you know only how much output you can accept, use the default `.bounded` output policy
+and read the returned count. If zlib is one record inside a larger
+buffer, use the default `.allow` trailing-data policy and continue with `source[result.consumed..]`.
+A failed decode can modify the destination. Use the restored bytes only after success.
+[Runnable complete-buffer example](../examples/zlib.zig).
 
-A container that forbids preset dictionaries can check two header bytes with
-`decode.validateDictionaryFreeHeader`. This validates the method, window declaration and header
-check bits; it does not verify the payload or Adler-32 trailer.
+## Choose an API
 
-The raw compression options select levels 0–9, with level 6 as the default and level 0 producing
-stored blocks. Level and strategy affect encoding effort, output size, and the header's
-informational FLEVEL hint and FCHECK bits. Adler-32 verification remains the same. See the
-[DEFLATE guide](deflate.md#complete-buffers) for the level, optional search and pricing settings,
-their work and output tradeoffs, and workspace storage contracts.
+| Task | Public entry |
+| --- | --- |
+| Compress a complete buffer into caller storage | `encode.into` and `encode.bound` |
+| Verify and recover a complete stream | `decode.into` |
+| Check the two header bytes in a format that forbids dictionaries | `decode.validateDictionaryFreeHeader` |
+| Compress or decode as buffers become available | `encode.StreamEncoder` and `decode.StreamDecoder` |
+| Drive a streaming decoder from a Zig reader | `decode.StreamDecoder.readInto` |
+| Give another API a `std.Io.Reader` of decompressed bytes | `Reader` |
+| Read a stream whose blocks are known to store bytes uncompressed | `decode.consumeStoredReader` |
+| Use a smaller encoder for stored data or repeated four-byte patterns | `encode.short_stored` and `encode.four_byte_runs` |
+
+The [API reference](zlib-reference.md) covers storage, options, state transitions, and error
+recovery for each path. A history window is the maximum distance an encoded reference can look
+back into the recovered bytes. Complete dictionary-free decoding uses the destination as
+history. Fragmented decoding uses a separate 32 KiB history buffer, so earlier output fragments
+can be reused or released.
 
 ## Preset dictionaries
 
-For complete encoding, pass the dictionary in `encode.Options.dictionary`. For complete decoding,
-pass it in `decode.Options.dictionary` and supply an independent 32 KiB `decode.Storage.history`.
-The header identifies the full dictionary by Adler-32; the codec uses only the reachable suffix as
-history. An attached empty dictionary is distinct from no dictionary. The checksum is an identity
-check for this format, not cryptographic proof of identity.
+A preset dictionary supplies earlier bytes the compressor can refer to even near the start of a
+stream. Both sides need the same bytes. The identifier in the header is the Adler-32 of the
+entire dictionary. The codec copies the suffix it can reach through the selected window. Passing
+an empty dictionary still requests a dictionary identifier.
 
-A streaming decoder returns `need_dictionary`; obtain `dictionaryId`, choose the matching bytes,
-then call `setDictionary`. The decoder copies the required history, so dictionary backing may retire
-on return. A mismatch returns `WrongDictionary`. Encoding takes the dictionary directly in
-`encode.Options.dictionary`.
+For encoding, set `encode.Options.dictionary` to those bytes and pass the same options to
+`encode.bound` and `encode.into`. A streaming encoder takes the dictionary in its `reset` options.
+For complete decoding, supply both `decode.Options.dictionary` and separate
+`decode.Storage.history` of 32 KiB. For fragmented decoding, wait for `.need_dictionary`, use
+`dictionaryId` to choose the bytes, and call `setDictionary` before continuing. A failed attachment
+requires a reset before the worker can be used again.
 
 ## Fragmented streams and Readers
 
-`encode.StreamEncoder` and `decode.StreamDecoder` use caller-owned workspaces and report consumed
-and produced counts for each fragment. Encoding supports process, flush, full-flush and finish;
-decoding reports input, output, dictionary or completion boundaries. Input fragments may retire
-after each call. Streaming output is provisional until `complete` confirms the checksum. After an
-error, reset the owner before reuse. A decoder needs a separate 32 KiB history buffer. Encoder and
-decoder state can transfer between calls with exclusive access to their stable reservations;
-retire the old state after transfer.
+A fragment is the portion of input you can offer now. Initialize a `decode.StreamDecoder` with a
+workspace and a separate history buffer. Each `step` reports how far it read and how much it
+wrote. Advance past exactly `consumed` input bytes and keep the remainder for the next call.
+Copy or stage the `produced` prefix before reusing its output buffer. Hold all recovered bytes
+until the trailer has been verified. Try a damaged trailer
+to see how a decoder can return all the expected text and still reject the stream.
 
-An encoder step that fails returns no progress value. Its cumulative `counts()` can still include
-input and work admitted during the failed step, along with framing bytes already copied to output.
+| Status | Next action |
+| --- | --- |
+| `.need_input` | Supply more encoded bytes, starting with any unconsumed remainder. |
+| `.need_output` | Continue with more output space and the same unconsumed input. |
+| `.need_dictionary` | Attach the requested dictionary, then continue from the reported input position. |
+| `.complete` | The checksum is verified. The first unconsumed byte belongs to whatever follows the stream. |
 
-`decode.StreamDecoder.readInto` drives an initialized decoder from `std.Io.Reader` and keeps
-buffered lookahead in the reader. Transport failures remain `ReadFailed`.
-`decode.consumeStoredReader` is a separate, workspace-free operation for stored blocks only. It
-returns null for compressed blocks, possibly after consuming input and writing a prefix; rewind or
-recreate the reader before a general decode. Errors may also change reader and output state. Neither
-Reader API performs I/O scheduling itself.
+Set `Input.final` when the offered bytes reach the end of the input. Keep that flag on a final
+fragment's unconsumed suffix. Once the end has been accepted, empty input can still drain pending
+output. A stream that needs more input after the final fragment reports `Truncated`.
 
-`Reader` offers a pull interface when the consumer expects a `std.Io.Reader`. Construct it at its
-final address, supply `Reader.history_bytes` of separate caller-owned history and call `init` with
-the compressed input reader. Its `reader` field yields decompressed bytes. Keep the adapter, input
-reader and history stable and disjoint through use. Drain to `EndOfStream` to verify the checksum;
-reading only the expected payload length can leave the trailer unchecked. Following input remains
-available in the compressed reader. Malformed streams, dictionary requests and transport failures
-become `ReadFailed`; reinitialize before reuse. Use `decode.StreamDecoder` when dictionary handling
-or explicit work limits are required.
+Run `zig build zlib-stream-example` to see this loop with three input bytes and five output bytes
+per fragment. It selects the known dictionary through `dictionaryId`, checks the restored text
+after completion, and verifies that a following `NEXT` record remains unconsumed.
+[Runnable fragmented example](../examples/zlib_stream.zig).
 
-For small complete streams, `encode.short_stored.into` accepts up to
-`encode.short_stored.max_input_bytes` and needs input length plus 11 output bytes.
-`encode.four_byte_runs.short.into` accepts up to `encode.four_byte_runs.short.max_input_bytes` and
-requires `encode.four_byte_runs.short.output_capacity` bytes, including padding that may change
-after the returned prefix. Both use a 32 KiB window, no dictionary or work limit, disjoint source
-and output, and allocate nothing. Oversized input returns `LimitExceeded`; length, capacity and
-overlap refusals leave output unchanged.
+Encoding also has a fragment loop. Use `.process` for ordinary input and `.finish` when offering
+the final source bytes. Append each produced prefix in order. On `.need_output`, repeat the same
+action with the unconsumed input and fresh output space. Continue `.finish` with empty input
+once all source bytes have been accepted. The stream is ready after `.complete` has emitted the
+checksum. The [streaming encoder reference](zlib-reference.md#streaming-encoding) covers flush
+boundaries and direct input loans.
 
-`encode.four_byte_runs.StreamEncoder` uses a smaller workspace for stored and four-byte-run
-streaming. Its options default to `.mode = .runs`; choose `.mode = .stored` for uncompressed blocks.
-Window, dictionary and limits remain available. Its workspace supports `create`, `clear` and
-`destroy` like the full workspace. Its `inputBuffer` and `commitInput` methods also exist on
-`encode.StreamEncoder`: drain the zlib header first, fill the borrowed slice, then immediately
-commit its initialized prefix without another operation. The borrow ends at commit, which may
-produce output and poisons the encoder on error.
+If compressed data already comes through a `std.Io.Reader`, `StreamDecoder.readInto` can supply
+the input for you while retaining explicit status and dictionary handling. If the next layer
+expects a reader of decompressed bytes, initialize a `zlib.Reader` at its final address and
+pass `&adapter.reader`. Read through `EndOfStream` to check the trailer even if the expected
+number of bytes has already arrived. The [Reader reference](zlib-reference.md#reader-apis)
+explains storage, error mapping, and the stored-block shortcut.

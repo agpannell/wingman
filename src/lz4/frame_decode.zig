@@ -1,5 +1,6 @@
-//! Complete LZ4 frame recovery without an allocation or history workspace. The selected frames are
-//! verified before a result is returned. Bounded output is the default; spare bytes survive.
+//! Verify and restore one or more complete LZ4 frames using the destination for history. The
+//! default reads one frame and allows spare output capacity. The counts locate the restored prefix
+//! and the encoded bytes after that frame.
 
 const std = @import("std");
 const Xxh32 = @import("../xxhash.zig").Xxh32;
@@ -34,8 +35,8 @@ test {
     _ = Workspace;
 }
 
-/// Cumulative admission across ordinary/skippable frames. Work charges accepted encoded bytes plus
-/// produced decoded bytes once, including skippable payload; dictionary setup is excluded.
+/// Cumulative limits across ordinary and skippable frames. Work adds accepted encoded bytes to
+/// restored bytes. Dictionary setup is outside that count.
 pub const Limits = struct {
     /// Maximum accepted encoded bytes, including frame fields and skippable payload.
     input_bytes: u64 = std.math.maxInt(u64),
@@ -49,13 +50,14 @@ pub const Limits = struct {
     block_bytes: usize = 4 * 1024 * 1024,
 };
 
-/// Complete frame policy; dictionaries without IDs apply out of band to descriptors without IDs.
+/// Complete frame selection, output extent, resource limits, and optional dictionary. The caller
+/// can arrange which dictionary to use when the descriptor has no ID.
 pub const Options = struct {
     /// Which complete frames to verify before returning.
     frames: Selection = .single,
-    /// Borrowed initial history and optional application ID; absent IDs use out-of-band agreement.
+    /// Initial history borrowed for this call. An indicated frame ID must match its identifier.
     dictionary: ?framing.Dictionary = null,
-    /// Bounded accepts spare capacity; exact requires the full destination length.
+    /// Bounded accepts spare capacity. Exact requires the full destination length.
     output_size: OutputSize = .bounded,
     /// Whether bytes following the selected complete frame may remain.
     trailing_data: TrailingData = .allow,
@@ -79,7 +81,7 @@ pub const Result = struct {
     skippable_frames: u64,
 };
 
-/// Which complete frames to verify; explicit boundary events belong to StreamDecoder.Selection.
+/// Which complete frames to verify. Use StreamDecoder for individual boundary events.
 pub const Selection = enum {
     /// Verify the first ordinary or skippable frame and return its consumed length.
     single,
@@ -87,9 +89,9 @@ pub const Selection = enum {
     concatenate,
 };
 
-/// Recovers complete frames directly into bounded output without a workspace or allocation. The
-/// used output prefix is result.produced bytes. Exact input ends and output capacity are enforced;
-/// trailing capacity remains untouched. Use result.consumed to advance after selecting one frame.
+/// Restores and verifies the selected frames directly into output. Keep output disjoint from source
+/// and reachable dictionary bytes. The counts give the restored and verified encoded prefixes.
+/// Spare output remains untouched on success. Failure can change unpublished output.
 pub fn into(source: []const u8, output: []u8, options: Options) Error!Result {
     if (try overlaps(source, output)) return error.OverlappingStorage;
     if (options.dictionary) |dict| {

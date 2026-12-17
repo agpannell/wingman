@@ -1,5 +1,7 @@
-//! Complete RFC 1950 decoding and destructive stored-block reader decoding. Success verifies
-//! Adler-32; failures return no accepted result and may change unpublished output and scratch.
+//! Restore a complete zlib stream into caller storage with `into`. A successful result gives the
+//! restored byte count and the input position after the verified checksum. `consumeStoredReader`
+//! attempts the same check for stored blocks, whose payload bytes are uncompressed. Keep output
+//! private until the operation succeeds.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -31,22 +33,28 @@ pub const OutputSize = deflate.decode.OutputSize;
 pub const TrailingData = deflate.decode.TrailingData;
 pub const validateDictionaryFreeHeader = format.validateDictionaryFreeHeader;
 
-/// Complete decoding failures return no accepted result. Malformed input, extent/trailing-data
-/// rejection and failed Adler-32 use InvalidStream. Dictionary decoding can also end with Truncated
-/// or WrongDictionary. Output and scratch may have changed before a failure.
+/// Complete decoding failures. The destination or scratch can already have changed.
 pub const Error = error{
+    /// Invalid framing, payload or checksum, or a violation of the selected size or suffix policy.
     InvalidStream,
+    /// Invalid window limit or missing dictionary history storage.
     InvalidOptions,
+    /// An input, output or work limit was reached.
     LimitExceeded,
+    /// The destination has no room for more decoded bytes.
     OutputTooSmall,
+    /// Buffers or scratch reservations that need separate storage overlap.
     OverlappingStorage,
+    /// The supplied dictionary's checksum differs from the identifier in the header.
     WrongDictionary,
+    /// Decoding with dictionary storage reached the end before a complete stream.
     Truncated,
+    /// Progress cannot be represented by the cumulative counters.
     CounterOverflow,
 };
 
-/// Complete RFC 1950 admission. Dictionary identity covers the full supplied dictionary; decoding
-/// copies only its reachable suffix into the optional history reservation.
+/// Options for decoding one complete zlib stream. A dictionary's checksum covers its full slice.
+/// Only the suffix that fits the selected history window is copied into history storage.
 pub const Options = struct {
     /// Maximum match distance, additionally bounded by the stream's declared window.
     window_bytes: usize = 32768,
@@ -56,14 +64,15 @@ pub const Options = struct {
     output_size: OutputSize = .bounded,
     /// Allow leaves following records unconsumed.
     trailing_data: TrailingData = .allow,
-    /// Admission includes zlib framing and excludes dictionary bytes.
+    /// Input limits count the zlib header and trailer as well as the payload. Dictionary bytes do
+    /// not count toward the limits.
     limits: Limits = .{},
 };
 
-/// Decodes one complete zlib stream, verifying its window and Adler-32 trailer. Extent and
-/// trailing-data policy are independent. Dictionary-free calls require no history reservation and
-/// retain direct-buffer kernels. Source, destination and used reservations must be disjoint. Errors
-/// publish no counts and may change output; calls allocate nothing and retain no input pointers.
+/// Decodes one complete zlib stream and verifies the header, match distances and Adler-32 trailer.
+/// Dictionary-free decoding uses the output as history. Keep source, destination and used
+/// reservations disjoint. Failure can change output and returns no progress counts. The call
+/// allocates nothing and retains no input or output pointers.
 pub fn into(source: []const u8, output: []u8, storage: Storage, options: Options) Error!Result {
     const limits = options.limits;
     if (options.window_bytes == 0 or options.window_bytes > 32768) return error.InvalidOptions;
@@ -144,6 +153,7 @@ fn decodeBuffer(
 ) Error!Result {
     if (source.len < 2) return error.InvalidStream;
     try validateDictionaryFreeHeader(source[0..2]);
+    // The file's advertised window and the caller's distance limit both constrain matches.
     const window = @as(usize, 1) << @intCast(8 + (source[0] >> 4));
     const raw = deflate.decode.into(
         source[2..],

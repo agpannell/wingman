@@ -1,8 +1,9 @@
-//! Encode gzip members across input/output suspensions. Reset copies metadata into a bounded
-//! framing-output loan, then releases it before DEFLATE reuses the reservation. The checksum and
-//! member counters advance only as source is accepted and framing is returned. The worker may move
-//! between calls with its old copy retired and its external workspace kept exclusively borrowed;
-//! even a pending header refers to that workspace, rather than the worker's own fields.
+//! Write a gzip member in pieces. Reset with an exclusive workspace and drain the header, payload,
+//! and trailer through step. A finished member includes the whole trailer. Use nextMember to start
+//! another member with fresh history and per-member limits.
+//!
+//! Keep the workspace at its address until a successful reset or the end of use. The encoder can
+//! move between calls if the old copy retires. Its pending header lives in that workspace.
 
 const std = @import("std");
 const Crc32IsoHdlc = @import("../crc.zig").Crc32IsoHdlc;
@@ -24,23 +25,27 @@ const Progress = deflate.encode.Progress;
 const Stats = deflate.encode.Stats;
 const StreamEncoder = @This();
 
-/// Encoding and member framing failures. Failed step/nextMember calls poison the worker until
-/// reset.
+/// Setup and step failures. A failed step or nextMember requires a successful reset.
 pub const Error = ResetError || StepError;
 
 /// Header admission, raw setup or refusal of the complete member framing reservation.
 pub const ResetError = header_encode.Error || error{
-    /// Owner, dictionary or reservations overlap.
+    /// The worker, workspace, or metadata overlap where separate storage is required.
     OverlappingStorage,
     /// The output allowance cannot admit the gzip header and trailer.
     LimitExceeded,
 };
-/// Invalid lifecycle, overlapping fragments or exhausted cumulative admission.
+/// Fragment, state, and accounting failures from one encoding step.
 pub const StepError = error{
+    /// The action or supplied fragment is inconsistent with the member's state.
     InvalidState,
+    /// A previous step or member transition failed.
     NeedReset,
+    /// A fragment overlaps the other fragment, the worker, or its scratch.
     OverlappingStorage,
+    /// The active member reached an input, output, or work limit.
     LimitExceeded,
+    /// A byte count, member count, or accumulated counter cannot fit.
     CounterOverflow,
 };
 
@@ -67,14 +72,14 @@ framing_bytes: u64,
 prior: Stats,
 /// Last successfully published aggregate; failures leave this snapshot unchanged.
 last: Stats,
-/// Fully returned members since reset, including nextMember transitions.
+/// Number of fully returned member trailers since reset.
 completed_members: u64,
 /// A failed operation requires reset before continuing.
 failed: bool,
 
-/// Copies a bounded metadata header into scratch, without retaining any metadata pointers. The
-/// complete header must fit the raw wire reservation (65535 + 128 bytes). Metadata, scratch and
-/// owner must be disjoint.
+/// Starts a fresh stream and copies the serialized header into scratch. The complete header must
+/// fit the 65,663-byte wire reservation. Keep metadata separate from the worker and workspace. A
+/// setup refusal leaves the previous state intact.
 pub fn reset(self: *StreamEncoder, workspace: *Workspace, options: Options) ResetError!void {
     if (overlaps(
         std.mem.asBytes(self),
@@ -111,9 +116,8 @@ pub fn reset(self: *StreamEncoder, workspace: *Workspace, options: Options) Rese
     header_encode.write(header[0..header_bytes], options);
 }
 
-/// Starts another independent member after complete; no history crosses a member boundary. Encoding
-/// limits apply independently to each member. Statistics remain cumulative, with checked overflow
-/// across arbitrarily many members.
+/// Starts another independent member after step returns complete. Copies the new header, resets
+/// compression history and limits, and carries forward the published counts. Reset after failure.
 pub fn nextMember(self: *StreamEncoder, options: Options) Error!void {
     if (self.failed) return error.NeedReset;
     self.beginMember(options) catch |err| {
@@ -122,8 +126,7 @@ pub fn nextMember(self: *StreamEncoder, options: Options) Error!void {
     };
 }
 
-/// Copied totals through the last successful step, across all members begun with nextMember. Failed
-/// operations publish neither progress nor counts.
+/// Copies checked totals through the last successful step, including any partially emitted member.
 pub fn counts(self: *const StreamEncoder) Stats {
     return self.last;
 }
@@ -133,8 +136,9 @@ pub fn members(self: *const StreamEncoder) u64 {
     return self.completed_members;
 }
 
-/// Uses process/flush/finish actions; finish closes exactly one member. CRC-32 and ISIZE cover
-/// accepted source exactly once across suspension. Any failure poisons this owner until reset.
+/// Advances the active member by writing into output and accepting input as space allows. Retry
+/// need_output with the same action and unconsumed suffix. Finish returns complete after the entire
+/// trailer is emitted. A failure can change output and scratch and requires reset.
 pub fn step(
     self: *StreamEncoder,
     input: []const u8,
@@ -222,6 +226,7 @@ fn advance(
             };
             self.position = 0;
             if (self.phase == .header) {
+                // The raw encoder can reuse its wire scratch after the copied header drains.
                 try self.raw.releaseFramingOutput();
                 self.header = &.{};
                 self.phase = .body;

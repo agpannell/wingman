@@ -1,5 +1,6 @@
-//! Complete raw LZ4 block encoding. Greedy and HC operations use separate reservations but produce
-//! the same standard block format. Dictionaries are borrowed only for the complete call.
+//! Write complete raw blocks with greedy matching or the HC search. Use bound for either encoder's
+//! output capacity and supply its workspace. The result borrows the used output prefix. Either
+//! encoder borrows an optional dictionary for the call.
 const greedy = @import("greedy_encode.zig");
 
 pub const into = greedy.into;

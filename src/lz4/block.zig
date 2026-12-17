@@ -1,6 +1,7 @@
-//! Raw LZ4 blocks rely on an enclosing record for their encoded boundary, restored extent and
-//! integrity. Complete encode/decode operations retain no input or output; StreamDecoder copies
-//! accepted history into its caller-owned ring. All operations accept exact unaligned slices.
+//! Raw LZ4 blocks encode literals and backward matches. The enclosing record supplies the encoded
+//! boundary and any expected decoded size or integrity check. Complete calls borrow their buffers
+//! until return. Use StreamDecoder with a caller-owned ring to retire fragments as their bytes are
+//! accepted. Byte slices can be unaligned and need no padding.
 
 /// Largest representable backward distance in the raw block wire format.
 pub const maximum_distance: usize = 65535;

@@ -1,10 +1,11 @@
-//! Encode byte streams as zlib: a header describing the history window and optional dictionary, raw
-//! DEFLATE blocks, then an Adler-32 checksum of the source. Complete calls return a prefix of
-//! caller output; StreamEncoder retains framing/checksum state across fragments and flushes. Both
-//! borrow caller-owned workspaces and allocate nothing. Options share DEFLATE's compression,
-//! history and allowance policy. Zlib identifies the entire non-null dictionary, including an empty
-//! one; raw matching copies only its reachable suffix. Output limits include the header, optional
-//! dictionary ID and Adler-32 trailer.
+//! Write a zlib stream with `into` for complete input or `StreamEncoder` for fragments. A zlib
+//! stream stores a header, DEFLATE blocks and an Adler-32 checksum of the source. These entry
+//! points use caller-owned workspace and output, with no internal allocation.
+//!
+//! The header advertises the maximum backward match distance. A preset dictionary seeds that
+//! history before the first source byte. Zlib identifies the whole dictionary by its checksum, and
+//! the raw encoder copies the suffix that fits in the history window. Output limits include the
+//! header, optional dictionary ID and trailer.
 
 const std = @import("std");
 const adler32 = @import("../adler32.zig");
@@ -60,17 +61,19 @@ pub fn into(source: []const u8, output: []u8, workspace: *Workspace, options: Op
     return output[0..progress.produced];
 }
 
-/// Bounded workspace-free stored encoding.
+/// Write a short zlib stream as one uncompressed block without workspace.
 pub const short_stored = struct {
+    /// Largest source length accepted by `into`, in bytes.
     pub const max_input_bytes = 75;
     /// Sufficient capacity for every admitted input; an individual call needs source.len + 11.
     pub const output_capacity = max_input_bytes + 11;
+    /// Input length, output capacity and overlap failures. These leave output unchanged.
     pub const Error = error{ LimitExceeded, OutputTooSmall, OverlappingStorage };
 
-    /// Encodes one stored zlib stream with a 32 KiB window and no dictionary. Source and output
-    /// must be disjoint. Requires `source.len + 11` destination bytes and returns a borrowed
-    /// prefix. Length, capacity and overlap errors precede writes; oversized input returns
-    /// LimitExceeded.
+    /// Encodes one stored zlib stream with a 32 KiB window and no dictionary. Keep the entire
+    /// output slice separate from the source, including any unused capacity. Requires
+    /// `source.len + 11` destination bytes and returns a borrowed prefix. Length, capacity and
+    /// overlap errors precede writes; oversized input returns LimitExceeded.
     pub fn into(source: []const u8, output: []u8) @This().Error![]u8 {
         if (source.len > max_input_bytes) return error.LimitExceeded;
         if (output.len < source.len + 11) return error.OutputTooSmall;
@@ -128,13 +131,16 @@ pub const short_stored = struct {
     }
 };
 
-/// Resumable zlib encoding with format-owned checksums and framing. Fragment and dictionary bytes
-/// retire on return. Scratch stays exclusively borrowed until reset/end of use; no allocator is
-/// retained. Move between calls by retiring the old copy and preserving the exclusive workspace
-/// borrow; no owner-relative pointer is retained. Errors poison the owner until reset.
+/// Encode a zlib stream in pieces. Start with `reset`, pass input and output fragments to `step`,
+/// and finish when the trailer has been emitted. Read cumulative totals with `counts`.
+///
+/// The workspace stays exclusively borrowed until a successful reset or end of use. Fragment
+/// buffers and dictionary bytes can retire after the call that uses them. To move the encoder,
+/// retire the old copy and leave its workspace at the same address. Reset after a failed step or
+/// commit.
 pub const StreamEncoder = EncoderImpl(raw_encoding.StreamEncoder, Workspace, Options);
 
-/// Stored/four-byte-run streaming with a smaller workspace, and a bounded workspace-free operation.
+/// Specialized encoders for stored data or repetitions at a distance of four bytes.
 pub const four_byte_runs = struct {
     pub const Workspace = raw_encoding.four_byte_runs.Workspace;
     pub const Options = raw_encoding.four_byte_runs.Options;
@@ -144,6 +150,7 @@ pub const four_byte_runs = struct {
         @This().Options,
     );
 
+    /// Encode a complete short stream with the four-byte-run strategy and no workspace.
     pub const short = struct {
         pub const max_input_bytes = raw_encoding.four_byte_runs.short.max_input_bytes;
         /// Required output capacity, including temporary wide-write padding.
@@ -373,18 +380,25 @@ fn EncoderImpl(
     return struct {
         const Self = @This();
 
-        /// Invalid encoding policy, overlapping reservations or refusal of zlib framing capacity.
+        /// A failed reset leaves the encoder's prior state intact. Check storage overlap, window
+        /// and compression options, and room for the header and trailer.
         pub const ResetError = error{ InvalidOptions, OverlappingStorage, LimitExceeded };
 
-        /// Invalid lifecycle, overlapping fragments or exhausted cumulative admission.
+        /// Failures while advancing the stream. Reset before continuing after a failed call.
         pub const StepError = error{
+            /// Input, action or commit length is invalid for the current state.
             InvalidState,
+            /// An earlier step or commit failed.
             NeedReset,
+            /// The offered buffers overlap each other or reserved storage.
             OverlappingStorage,
+            /// An input, output or work limit was reached.
             LimitExceeded,
+            /// A capacity calculation or cumulative count cannot fit its integer type.
             CounterOverflow,
         };
-        /// Setup and streaming failures; methods return their relevant subsets.
+
+        /// Setup and streaming failures. Individual methods return their applicable subsets.
         pub const Error = ResetError || StepError;
         /// Exclusive scratch handle retained independently of the raw worker's mechanism state.
         workspace: *Reservation,
@@ -408,16 +422,17 @@ fn EncoderImpl(
         /// An operation failed; only reset restores usable state.
         failed: bool,
 
-        /// Borrows input storage for an immediate fill and commit, with no intervening operation.
-        /// The header must first be drained through step. The borrow ends at commit; input bytes
-        /// can then be reused by the encoder. Null means input cannot currently be accepted.
+        /// Borrows input storage for an immediate fill and commit. Drain the zlib header through
+        /// `step` first. Null means the encoder cannot currently accept staged input. Fill only a
+        /// prefix and pass its initialized length to `commitInput` before any other operation.
         pub fn inputBuffer(encoder: *Self) ?[]u8 {
             if (encoder.failed or encoder.phase != .body) return null;
             return encoder.raw.inputBuffer();
         }
 
-        /// Commits the initialized prefix with process semantics. Output must not overlap the owner
-        /// or workspace. Errors poison the encoder until reset.
+        /// Commits the initialized prefix of `inputBuffer` with the `.process` action. The loan
+        /// ends at this call and the encoder can reuse those bytes. Keep output away from the
+        /// encoder and workspace. Reset after a failed commit.
         pub fn commitInput(encoder: *Self, length: usize, output: []u8) StepError!Progress {
             if (encoder.failed) return error.NeedReset;
             return encoder.commitBufferedInput(length, output) catch |err| {
@@ -439,10 +454,10 @@ fn EncoderImpl(
             return encoder.raw.commitInput(length, output);
         }
 
-        /// Starts a new stream, copying dictionary history and hashing its full identity. Null
-        /// omits DICTID; an attached empty dictionary has an identity. The output allowance must
-        /// admit the header and trailer before raw options are validated. Dictionary bytes may
-        /// retire on return; no output is published here.
+        /// Starts a fresh stream with fresh counts, abandoning any pending output from a prior
+        /// stream. Copies the reachable suffix of a supplied dictionary and hashes the whole slice,
+        /// including an empty one. Null omits the dictionary ID. The caller can release dictionary
+        /// bytes on return. Write output with `step`.
         pub fn reset(
             self: *Self,
             workspace: *Reservation,
@@ -459,6 +474,7 @@ fn EncoderImpl(
                     std.mem.asBytes(workspace),
                 )) return error.OverlappingStorage;
             }
+            // Reserve the header and trailer before giving the body its output allowance.
             const framing: u64 = if (options.dictionary != null) 10 else 6;
             if (options.limits.output_bytes < framing) return error.LimitExceeded;
             const RawOptions = if (EncodingOptions == Options) raw_encoding
@@ -514,8 +530,10 @@ fn EncoderImpl(
             return stats;
         }
 
-        /// Uses the raw encoder's process/flush/finish protocol. Adler-32 covers accepted source
-        /// once, across all suspensions and synchronization points.
+        /// Encodes into the supplied output prefix. Keep input and output disjoint from each other,
+        /// the encoder and its workspace. Advance by `consumed` and repeat the action with any
+        /// remaining input. Adler-32 covers each accepted source byte once across all steps.
+        /// `.complete` means the final block and checksum trailer have both been emitted.
         pub fn step(
             self: *Self,
             input: []const u8,

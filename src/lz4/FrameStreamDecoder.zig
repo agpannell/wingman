@@ -1,8 +1,10 @@
-//! Resumable LZ4 frame parsing and checksum verification. Call reset before use. State may transfer
-//! between calls; retire the old copy so only one owner mutates the external workspace. Keep that
-//! workspace stable and disjoint from the active owner. Dictionary setup copies its input; caller
-//! fragments may retire after step. Copied descriptor and cumulative counts remain available after
-//! completion. Internal fields are modified only by methods.
+//! Restore LZ4 frames from fragments. Reset with a caller workspace, then advance by each step's
+//! consumed and produced counts. A dictionary request pauses after the descriptor. Use verified
+//! frame boundaries to decide when to publish the restored bytes.
+//!
+//! The decoder copies dictionary bytes into its workspace. Keep the workspace stable and exclusive
+//! until a successful reset or the end of use. The worker can move between calls if the old copy
+//! retires.
 
 const std = @import("std");
 const Xxh32 = @import("../xxhash.zig").Xxh32;
@@ -22,18 +24,21 @@ const magic = format.magic;
 const skip_magic = format.skip_magic;
 const FrameStreamDecoder = @This();
 
-/// Streaming format, storage, resource and lifecycle failures. Missing dictionaries are reported by
-/// Status.need_dictionary; output capacity is reported by Status.need_output.
+/// Streaming format, storage, resource and lifecycle failures. Use Status.need_dictionary to
+/// resolve dictionaries and Status.need_output to provide more output space.
 pub const Error = blocks.decode.StreamDecoder.Error || error{
+    /// Invalid frame identifier, descriptor, or block extent.
     InvalidFrame,
+    /// A descriptor, block, or content checksum fails verification.
     ChecksumMismatch,
+    /// Restored byte count disagrees with the frame's declared size.
     ContentSizeMismatch,
+    /// The supplied dictionary identifier differs from the one in the descriptor.
     WrongDictionary,
 };
 
-/// Resumable policy. Dictionary bytes are copied at reset; extent and trailing data are
-/// complete-call selections and do not constrain the capacity or finality of an individual
-/// fragment.
+/// Frame selection, resource limits, and optional dictionary for fragmented decoding. Each step
+/// supplies its own buffers and input finality.
 pub const Options = struct {
     /// How to stop or advance at verified frame boundaries.
     frames: Selection = .single,
@@ -43,8 +48,7 @@ pub const Options = struct {
     limits: decode.Limits = .{},
 };
 
-/// Single stops at the first frame, including a skippable frame. Iterate returns frame_end and
-/// waits for nextFrame; concatenate proceeds until explicit EOF.
+/// Where a streaming decoder stops. Skippable frames count toward all three selections.
 pub const Selection = enum {
     /// Stop after the first ordinary or skippable frame, preserving following input.
     single,
@@ -79,8 +83,8 @@ pub const Progress = struct {
     status: Status,
 };
 
-/// Streaming totals remain representable after more than usize.max bytes pass through a smaller
-/// address space.
+/// Copied cumulative observations. Byte counts use u64 so total stream size can exceed the largest
+/// individual slice.
 pub const Counts = struct {
     /// Encoded bytes admitted across ordinary and skippable frames.
     input_bytes: u64,
@@ -153,9 +157,8 @@ const Phase = enum {
     failed,
 };
 
-/// Starts a stream, copying any configured dictionary. Setup allocates nothing; owners, workspace
-/// and dictionary must be disjoint. A refused setup leaves the active decoder and its workspace
-/// unchanged.
+/// Starts a stream and copies the configured dictionary suffix. Keep that suffix, the worker, and
+/// workspace disjoint. A refused setup preserves the active decoder and workspace.
 pub fn reset(
     self: *FrameStreamDecoder,
     workspace: *FrameDecodeWorkspace,
@@ -199,8 +202,8 @@ pub fn reset(
     if (options.dictionary) |dict| self.copyDictionary(dict);
 }
 
-/// Resolves a validated descriptor's dictionary request. IDs are compared exactly, including zero.
-/// A wrong attempt leaves the request available.
+/// Resolves need_dictionary by copying the reachable suffix of the supplied bytes. Use the ID from
+/// descriptor, including zero. A wrong ID leaves the request available to retry.
 pub fn setDictionary(
     self: *FrameStreamDecoder,
     id: u32,
@@ -216,16 +219,16 @@ pub fn setDictionary(
     try self.beginContent();
 }
 
-/// Releases an iterate-policy frame_end event. EOF is still remembered; a following step at final
-/// EOF completes without inventing another frame.
+/// Allows the next step to continue past frame_end during explicit iteration. If the input has
+/// already ended, that step returns complete.
 pub fn nextFrame(self: *FrameStreamDecoder) error{ NeedReset, InvalidState }!void {
     if (self.phase == .failed) return error.NeedReset;
     if (self.phase != .frame_end) return error.InvalidState;
     self.phase = .magic;
 }
 
-/// Returns framing totals after admitted fields and successful raw steps. A failing raw step
-/// publishes no progress here; its private partial charges are excluded.
+/// Copies counts from admitted framing fields and successful raw steps. A failed raw step can
+/// charge private work before reporting failure. These totals track only its successful steps.
 pub fn counts(self: *const FrameStreamDecoder) Counts {
     return .{
         .input_bytes = self.counter.input,
@@ -236,9 +239,9 @@ pub fn counts(self: *const FrameStreamDecoder) Counts {
     };
 }
 
-/// Advances a stream. A frame_end consumes exactly its own footer; no following magic is lost to
-/// lookahead. Empty steps after completion return zero progress. Every step error requires reset
-/// before reuse.
+/// Restores bytes and verifies frames as input and output space allow. The frame_end status stops
+/// at that frame's boundary. Preserve the final flag on an unconsumed suffix. Keep output
+/// provisional until its frame verifies. A failed step requires reset.
 pub fn step(self: *FrameStreamDecoder, input: InputFragment, output: []u8) Error!Progress {
     if (self.phase == .failed) return error.NeedReset;
     errdefer self.phase = .failed;

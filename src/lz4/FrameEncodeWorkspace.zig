@@ -1,6 +1,6 @@
-//! Address-stable encoder storage. Reserve input and encoded block buffers for the selected block
-//! size; history/dictionary/codec tables stay in this value. Construct with create rather than
-//! copying a large temporary owner.
+//! Address-stable scratch for frame encoding. Reserve one source block and the raw encoding bound
+//! for that block size. History, dictionary bytes and the greedy table live in this value. Create
+//! allocates the workspace and both block buffers.
 
 const std = @import("std");
 // Inline allocation-failure test only.

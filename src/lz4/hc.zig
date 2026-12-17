@@ -1,9 +1,7 @@
-//! High-compression (HC) LZ4 encoding searches prior matches and prices sequences by their exact
-//! serialized byte cost. It produces ordinary LZ4 blocks; no special decoder is needed. This
-//! implementation uses a 2 KiB parsing horizon, one path per position, and a long-match shortcut.
-//! It does not claim global optimality. Algorithm references: LZ4 1.10.0 lib/lz4hc.c
-//! (BSD-2-Clause), especially LZ4HC_literalsPrice, LZ4HC_sequencePrice and its bounded optimal
-//! parser.
+//! High-compression (HC) encoding searches for several matches and weighs the cost of writing each
+//! sequence. It writes ordinary LZ4 blocks. A 2 KiB parsing horizon, one path per position, and a
+//! shortcut for long matches bound the search. The byte-cost model and bounded parser draw on
+//! [upstream LZ4 HC](https://github.com/lz4/lz4/blob/v1.10.0/lib/lz4hc.c) (BSD-2-Clause).
 
 const std = @import("std");
 const overlaps = @import("../common/byte_ranges.zig").overlaps;
@@ -13,8 +11,8 @@ const test_decoding = @import("block_recovery.zig"); // Inline recovery comparis
 const Writer = @import("BlockWriter.zig");
 const maximum_distance = @import("block.zig").maximum_distance;
 
-/// Dictionary-free search policy. Its allowance covers the enclosing raw call or every HC block in
-/// one frame, including repeated dictionary priming and stored fallbacks.
+/// Search depth, pricing goal, and work allowance. A raw encode uses one allowance. An HC frame
+/// shares its allowance across all blocks, including dictionary priming and stored fallbacks.
 pub const Policy = struct {
     /// Search budgets, independent of upstream compression level numbers.
     pub const Profile = enum {
@@ -24,8 +22,8 @@ pub const Policy = struct {
         offline,
     };
 
-    /// Size prices only serialized bytes; throughput also prices each match and short overlapping
-    /// copies. This is a heuristic, not a latency guarantee.
+    /// Size prices serialized bytes. Throughput also prices match dispatch and short overlapping
+    /// copies to favor sequences that take less work to restore.
     pub const DecoderCost = enum {
         /// Minimize serialized byte cost.
         size,

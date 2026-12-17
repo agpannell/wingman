@@ -1,12 +1,11 @@
-//! Compress byte streams into raw RFC 1951 DEFLATE blocks without allocating. Complete encoding
-//! borrows a workspace and returns a prefix of caller output; StreamEncoder accepts fragments and
-//! explicit flush/finish boundaries. The four_byte_runs family uses a smaller workspace for
-//! repeated four-byte patterns, with a bounded workspace-free short operation.
+//! Write raw DEFLATE with `into` for complete buffers or `StreamEncoder` for fragments. `bound`
+//! gives output capacity for a whole stream or for processing followed by finish. Scratch and
+//! output are caller-owned. The compact `four_byte_runs` family handles stored blocks or matches at
+//! distance four, including a workspace-free short operation.
 //!
-//! Iterative parsing and serialized cost selection were informed by libdeflate and Zopfli:
+//! Iterative parsing and serialized cost selection were informed by libdeflate and Zopfli.
 //! https://github.com/ebiggers/libdeflate/blob/v1.26/lib/deflate_compress.c
-//! https://github.com/google/zopfli/blob/zopfli-1.0.3/src/zopfli/squeeze.c No reference
-//! implementation is called or linked.
+//! https://github.com/google/zopfli/blob/zopfli-1.0.3/src/zopfli/squeeze.c
 
 const std = @import("std");
 const streaming = @import("encode_stream.zig");
@@ -50,10 +49,10 @@ pub const four_byte_runs = struct {
     pub const short = runs.short;
 };
 
-/// Sufficient capacity for one stream, including final padding and a possible empty final block
-/// after process fills its last slab. Accepts a complete call or process calls followed by finish.
-/// Explicit flush/full_flush boundaries need additional capacity; each empty stored synchronization
-/// marker occupies at most six bytes. Overflow returns CounterOverflow.
+/// Returns sufficient output capacity in bytes for a whole stream or `.process` calls followed by
+/// `.finish`. It includes final padding and a possible empty final block. Plan additional capacity
+/// for explicit flushes. Each empty synchronization marker uses at most six bytes. A capacity
+/// outside the usize range returns CounterOverflow.
 pub fn bound(source_bytes: usize) error{CounterOverflow}!usize {
     const partial = @intFromBool(source_bytes % slab_bytes != 0);
     const slabs = @max(1, source_bytes / slab_bytes + partial);
@@ -61,9 +60,9 @@ pub fn bound(source_bytes: usize) error{CounterOverflow}!usize {
     return std.math.add(usize, source_bytes, overhead + 7) catch error.CounterOverflow;
 }
 
-/// Encodes one independent stream into exact unpadded caller storage. The returned prefix borrows
-/// output. Source/output/workspace must be disjoint; failures may change output. No state or
-/// allocator survives this call.
+/// Encodes one raw stream and returns the used prefix of output. The destination needs no padding.
+/// Keep source, output and workspace disjoint. A dictionary may overlap source. Keep it separate
+/// from output and workspace. Failure can change output and scratch.
 pub fn into(source: []const u8, output: []u8, workspace: *Workspace, options: Options) Error![]u8 {
     try disjoint(source, output);
     try disjoint(source, std.mem.asBytes(workspace));

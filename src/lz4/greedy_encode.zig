@@ -16,8 +16,8 @@ pub const Error = error{ OutputTooSmall, SizeOverflow, InputTooLarge, Overlappin
 /// Practical encoding bound, matching LZ4 1.10.0's public input contract.
 pub const max_input_bytes: usize = 0x7e00_0000;
 
-/// Sufficient output capacity for any native encoding of this input length, including empty.
-/// Oversized input/arithmetic fail without allocation. into requires this full capacity.
+/// Returns sufficient output capacity in bytes for one raw block, including empty input. Both
+/// greedy and HC complete encoders require this capacity.
 pub fn bound(input_bytes: usize) error{ InputTooLarge, SizeOverflow }!usize {
     if (input_bytes > max_input_bytes) return error.InputTooLarge;
     return std.math.add(usize, input_bytes, input_bytes / 255 + 16) catch error.SizeOverflow;
@@ -29,9 +29,9 @@ pub const Options = struct {
     dictionary: []const u8 = &.{},
 };
 
-/// Produces a deterministic raw block, borrowing the used prefix of output. Requires
-/// bound(source.len) capacity and disjoint source/output/workspace before writing. Fills no
-/// trailing bytes. Workspace is completely reset for every call.
+/// Encodes a deterministic raw block into the prefix of output and leaves its suffix intact.
+/// Reserve bound(source.len) bytes and keep source, output, and workspace separate. A dictionary's
+/// reachable suffix may overlap source. Keep that suffix separate from output and scratch.
 // Stabilize the hot word-match loop's placement as other codec bodies grow.
 pub fn into(
     source: []const u8,

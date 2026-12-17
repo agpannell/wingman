@@ -1,6 +1,6 @@
-//! Encode one gzip member or drive a resumable member stream. Complete calls return a prefix
-//! borrowed from caller output; streaming metadata is copied during reset. Every member has an
-//! independent DEFLATE history, CRC-32 and size trailer.
+//! Write a gzip member into a complete buffer or with a streaming encoder. Use bound to size output
+//! for a complete call. Each member starts with fresh history and includes its own checksum and
+//! size trailer.
 const std = @import("std");
 const deflate = @import("../deflate.zig");
 const overlaps = @import("../common/byte_ranges.zig").overlaps;
@@ -19,11 +19,12 @@ pub const Status = deflate.encode.Status;
 pub const Progress = deflate.encode.Progress;
 pub const Stats = deflate.encode.Stats;
 
-/// Complete-member failures; no lifecycle errors escape an independent call.
+/// Storage, settings, and encoding failures for one complete member.
 pub const Error = deflate.encode.Error || error{HeaderTooLong};
 
-/// Sufficient capacity for one member and its selected metadata. Header admission and checked size
-/// overflow fail before output can change; compression policy is validated by into/reset.
+/// Returns a sufficient byte capacity for a complete member, including its selected metadata and
+/// trailer. Explicit flushes can require additional bytes. Header sizing checks the metadata here.
+/// The encoder validates compression and resource limits during setup and encoding.
 pub fn bound(
     source_bytes: usize,
     options: Options,
@@ -35,9 +36,9 @@ pub fn bound(
     ) catch error.CounterOverflow;
 }
 
-/// Encode one member into unpadded caller storage. Source/output/workspace must be disjoint;
-/// metadata cannot overlap output. The output prefix borrows the destination. Failure may change
-/// output and scratch and returns no partial result. No pointer or allocator survives this call.
+/// Encodes one member and returns its used prefix in caller output. Keep source, output and
+/// workspace separate. Metadata can overlap source. Keep it disjoint from output and workspace.
+/// Scratch and output can change on failure.
 pub fn into(source: []const u8, output: []u8, workspace: *Workspace, options: Options) Error![]u8 {
     if (overlaps(source, output)) return error.OverlappingStorage;
     if (overlaps(source, std.mem.asBytes(workspace))) return error.OverlappingStorage;

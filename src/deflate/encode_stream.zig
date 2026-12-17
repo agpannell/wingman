@@ -1,6 +1,9 @@
-//! Incremental raw DEFLATE encoding accepts source fragments, accumulates bounded slabs and drains
-//! wire bytes across output suspensions. The stream owns retained history, action boundaries,
-//! counters and failure state; block workers borrow the active source and scratch phases.
+//! Encode raw DEFLATE from source and destination fragments. The worker can keep source bytes until
+//! it has a block to encode. A flush makes pending input decodable at a byte boundary. Finish
+//! closes the final block. Once a flush or finish is pending, drain it before changing actions.
+//!
+//! Each worker borrows one exclusive workspace and reports copied progress. Its state tracks
+//! history, pending encoded bytes and the current action so callers can reuse fragment buffers.
 
 const std = @import("std");
 const Compression = @import("Compression.zig");
@@ -25,9 +28,9 @@ const encodeBound = test_encoding.bound;
 const slab_bytes = 65535;
 const window_bytes = 32768;
 
-/// End-of-fragment operation. Repeat an action with any unconsumed suffix. Flush/finish latch when
-/// that fragment has been accepted. While draining a latched action, supply empty input and the
-/// same action until its boundary.
+/// Operation to perform after accepting the offered source. Repeat it with any unconsumed suffix.
+/// Once the source for a flush or finish is accepted, drain the action with empty input until its
+/// boundary is reported.
 pub const Action = enum {
     /// Accumulate input until a bounded slab can be encoded.
     process,
@@ -35,7 +38,7 @@ pub const Action = enum {
     flush,
     /// Emit a synchronization point and forget history for subsequent input.
     full_flush,
-    /// Close the final block and pad the last byte; no further input is legal.
+    /// Close the final block and pad the last byte. Framed encoders also emit their trailer.
     finish,
 };
 
@@ -47,7 +50,7 @@ pub const Status = enum {
     need_output,
     /// The requested flush/full-flush boundary is fully emitted; a new action may begin.
     flushed,
-    /// The final block and padding are fully emitted; no more source bytes may be added.
+    /// The final block, padding and any enclosing format trailer are fully emitted.
     complete,
 };
 
@@ -63,16 +66,20 @@ pub const Progress = struct {
 
 const EncodeStats = @import("EncodeStats.zig");
 
-/// Persistent bounded encoder. Accepted input and returned output may retire after every step; no
-/// caller input/output pointer or allocator is retained. The worker may move between calls by
-/// exclusive transfer: retire the old state and keep its workspace stable. Do not continue two
-/// copies sharing that reservation. Errors require reset; reset abandons unpublished pending wire
-/// bytes.
+/// Encodes one raw stream in pieces. Start with
+/// [reset](#wingman.deflate.encode.streaming.EncoderImpl.reset) and an exclusive workspace. Call
+/// [step](#wingman.deflate.encode.streaming.EncoderImpl.step) and advance by its progress. Read
+/// cumulative [counts](#wingman.deflate.encode.streaming.EncoderImpl.counts). Keep the workspace at
+/// its address. To move the worker, retire the old copy.
 pub const StreamEncoder = EncoderImpl(EncoderWorkspace, EncodeOptions);
 const Encoder = StreamEncoder;
-/// Streaming encoder using the smaller workspace and a valid stored/four-byte-run policy.
+/// Streaming encoder with the compact workspace and stored or distance-four run policy. Use
+/// [reset](#wingman.deflate.encode.streaming.EncoderImpl.reset) and
+/// [step](#wingman.deflate.encode.streaming.EncoderImpl.step) with the same stream protocol.
 pub const FourByteRunStreamEncoder = EncoderImpl(FourByteRunEncoderWorkspace, FourByteRunOptions);
 
+/// Raw streaming encoding with the selected workspace and option type. The worker tracks pending
+/// input, staged output and any flush or finish across calls.
 fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
     return struct {
         const Self = @This();
@@ -81,13 +88,13 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
         pub const ResetError = error{
             /// Unsupported window/profile configuration or another invalid encoding option.
             InvalidOptions,
-            /// Source, output, dictionary or scratch overlap where independent storage is required.
+            /// The dictionary, workspace or destination state overlap at reset.
             OverlappingStorage,
         };
 
         /// Framing-loan and stream-boundary failures.
         pub const StateError = error{
-            /// The action or dictionary attachment is not valid at this stream boundary.
+            /// An action, attachment or loan is invalid for the encoder's current state.
             InvalidState,
             /// A previous step failed; reset the encoder before continuing.
             NeedReset,
@@ -104,9 +111,9 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
             CounterOverflow,
         };
 
-        /// Setup and streaming failures. Refused reset preserves the current owner; other failed
-        /// calls poison it until reset. Counters may include admitted bytes and effort; published
-        /// output remains a partial stream. No operation allocates.
+        /// Setup and streaming failures. A refused reset preserves the current state. Reset
+        /// successfully after a failed step, commit, dictionary attachment or framing operation.
+        /// Counts can include admitted bytes or work from a failed call.
         pub const Error = ResetError || StepError;
         /// Capacity available for an enclosing format's initial header staging loan.
         pub const framing_output_capacity = @sizeOf(@TypeOf(@as(Workspace, undefined).wire));
@@ -158,11 +165,10 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
         /// An enclosing format exclusively holds the initial staged-output storage.
         framing_output_borrowed: bool,
 
-        /// Borrows otherwise unused staged-output storage for an enclosing format's initial header.
-        /// Call only after reset and before processing input. Drain all copied framing bytes, then
-        /// release the loan before using inputBuffer, commitInput, step or setDictionary. Framing
-        /// bytes are not raw output and do not affect these counts. Misuse poisons the owner until
-        /// reset; a successful reset invalidates the loan.
+        /// Lends staged-output scratch for an enclosing format's initial header. Call after reset
+        /// and before processing input. Copy or drain the header before releasing the loan. Release
+        /// before borrowing producer input, stepping or attaching a dictionary. Header bytes are
+        /// outside raw counts. A successful reset also ends the loan.
         pub fn borrowFramingOutput(self: *Self) StateError![]u8 {
             if (self.failed) return error.NeedReset;
             if (self.started or self.framing_output_borrowed) {
@@ -184,10 +190,9 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
             self.framing_output_borrowed = false;
         }
 
-        /// Direct producer input. A producer may fill the returned prefix and immediately commit
-        /// it, without another encoder operation in between. The borrow ends at commit; block
-        /// construction can reuse these bytes. Ordinary step still requires input disjoint from the
-        /// workspace.
+        /// Lends an unused input slice in the workspace. Fill a prefix and immediately call
+        /// `commitInput`, which may reuse those bytes. Null means the encoder cannot currently
+        /// accept staged input. Ordinary step input uses separate storage.
         pub fn inputBuffer(encoder: *Self) ?[]u8 {
             if (encoder.failed or encoder.finished or encoder.framing_output_borrowed or encoder
                 .boundary != null or encoder.pending != 0 or encoder.sent != 0) return null;
@@ -197,8 +202,9 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
             return encoder.workspace.data[encoder.history + encoder.buffered ..][0..room];
         }
 
-        /// Commits the initialized prefix with process semantics. Output must not overlap the owner
-        /// or workspace. Errors poison the encoder until reset.
+        /// Accepts the initialized prefix from `inputBuffer` with `.process` semantics. Supply
+        /// disjoint output. A successful call reports `length` as consumed and may produce output.
+        /// Reset after a failed commit.
         pub fn commitInput(encoder: *Self, length: usize, output: []u8) StepError!Progress {
             if (encoder.failed) return error.NeedReset;
             return encoder.commitBufferedInput(length, output) catch |err| {
@@ -293,11 +299,10 @@ fn EncoderImpl(comptime Workspace: type, comptime Options: type) type {
             return self.stats;
         }
 
-        /// Processes one fragment. An empty output span may still accept input into scratch. A
-        /// flush boundary is returned once; resume with a new operation. Complete is idempotent
-        /// only with empty input and finish. Failure may change output, returns no progress value
-        /// and requires reset. Counts may still include work or bytes admitted during the failed
-        /// call.
+        /// Processes one fragment. Keep input and output separate from each other, the worker and
+        /// its workspace. Empty output can still allow input to be accepted. After a flushed
+        /// boundary, start a new action. After completion, repeating finish with empty input
+        /// returns zero progress and complete. Failure can change output and requires reset.
         pub fn step(
             self: *Self,
             input: []const u8,

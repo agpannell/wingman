@@ -1,7 +1,9 @@
-//! Resumable raw LZ4 block recovery with an external 64 KiB history ring. Fragments may retire
-//! after step. State may transfer between calls; retire the old copy so only one owner mutates the
-//! ring. Keep the ring stable and disjoint from the active owner. Every step error requires reset
-//! before reuse. Internal fields are modified only by methods.
+//! Restore a raw LZ4 block from short input and output slices. Borrow a 64 KiB caller ring to keep
+//! reachable history, then retire fragments by the returned counts. The caller marks the true block
+//! boundary with InputFragment.final.
+//!
+//! A worker can move between calls if the ring stays in place and the old copy retires. Keep the
+//! worker, its ring, and the fragments disjoint. Reset after a failed step.
 const std = @import("std");
 const recovery = @import("block_recovery.zig");
 const match_copy = @import("match_copy.zig");
@@ -17,17 +19,25 @@ const InputFragment = @import("../lz4.zig").InputFragment;
 const Limits = @import("BlockDecodeLimits.zig");
 const BlockStreamDecoder = @This();
 
-/// Raw format, storage, admission and stream lifecycle failures. Output capacity is reported by
-/// Status.need_output.
+/// Format, storage, and lifecycle failures from step. Supply more output on Status.need_output.
 pub const Error = error{
+    /// The worker needs another encoded byte after accepting the final input.
     Truncated,
+    /// A backward distance is zero or exceeds the available history.
     InvalidOffset,
+    /// The last literal run or match position violates the end-of-block rules.
     InvalidTermination,
+    /// A wire length or address range cannot fit its integer type.
     SizeOverflow,
+    /// A fragment overlaps the other fragment, the worker, or its ring.
     OverlappingStorage,
+    /// The current block reached a byte or work limit.
     LimitExceeded,
+    /// A previous step failed.
     NeedReset,
+    /// More bytes were offered after accepting the final input.
     InvalidState,
+    /// A cumulative byte or work counter cannot fit its integer type.
     CounterOverflow,
 };
 
@@ -41,7 +51,7 @@ pub const Status = enum {
     complete,
 };
 
-/// Copied fragment counts. No source or output borrow is retained.
+/// Copied fragment counts. The fragment borrows end when the call returns.
 pub const Progress = struct {
     /// Encoded fragment bytes accepted by this call.
     consumed: usize,
@@ -120,9 +130,9 @@ const Phase = enum {
     failed,
 };
 
-/// Starts a block, optionally copying initial dictionary bytes. History is initialized as
-/// dictionary/output bytes arrive; the options and dictionary may retire on return. A refused setup
-/// leaves the active decoder and its history unchanged.
+/// Starts a block and copies the reachable suffix of any initial dictionary. The ring can start
+/// undefined. Its exclusive borrow lasts until a successful reset or the end of use. A refused
+/// setup preserves the active decoder and ring.
 pub fn reset(
     self: *BlockStreamDecoder,
     history: *[65536]u8,
@@ -179,9 +189,9 @@ pub fn setDictionary(
     self.remember(bytes);
 }
 
-/// Starts another block after completion or before any block input. Keep history for linked blocks;
-/// otherwise clear it and optionally set another dictionary. Per-block counts/limits restart; no
-/// allocation occurs.
+/// Starts another block after completion or before accepting block input. Retain history for linked
+/// blocks, or clear it for an independent block. Counts restart under the existing or replacement
+/// limits.
 pub fn nextBlock(
     self: *BlockStreamDecoder,
     options: BlockOptions,
@@ -221,8 +231,9 @@ pub fn appendHistory(
     self.remember(bytes);
 }
 
-/// Advances one block. No read/write exceeds the supplied exact spans. Empty steps after completion
-/// return zero progress; every step error requires reset.
+/// Reads a fragment and restores a prefix of output. Keep the final flag with any unconsumed input
+/// suffix. Empty steps after completion return zero progress. An error can change output or the
+/// ring and requires reset before reuse.
 pub fn step(self: *BlockStreamDecoder, input: InputFragment, output: []u8) Error!Progress {
     if (self.phase == .failed) return error.NeedReset;
     errdefer self.phase = .failed;

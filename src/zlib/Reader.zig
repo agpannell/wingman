@@ -1,8 +1,10 @@
-//! Pull reader for an RFC 1950 zlib stream. Initialize this native state at its final address and
-//! keep it disjoint from the borrowed input reader and history until reading ends. Drain reader to
-//! EndOfStream to verify the trailer; an exact payload read alone may leave it unchecked. Malformed
-//! streams, dictionary requests and input failures become ReadFailed. Following compressed input
-//! stays in the input reader. Call init again after failure or reuse.
+//! Presents a zlib stream as a reader of decompressed bytes. Call `init` at the adapter's final
+//! address, then read from `reader` through EndOfStream to verify the checksum. An exact-sized
+//! payload read can return before verification. Following encoded bytes stay in the input reader.
+//!
+//! Keep the adapter, input reader and history live and disjoint until the session ends. Malformed
+//! streams, dictionary requests and input failures become ReadFailed. Reinitialize for another
+//! stream or after a failure.
 
 const std = @import("std");
 const deflate = @import("../deflate.zig");
@@ -26,8 +28,9 @@ buffer: [4096]u8,
 /// Whether the complete zlib stream has been validated.
 complete: bool,
 
-/// Binds the native decoder without copying its large state. Supply at least history_bytes of
-/// caller storage and keep input, history and this owner disjoint and fixed throughout reading.
+/// Connects the compressed input reader and at least history_bytes of caller storage. The output
+/// reader points into this adapter's inline state. Keep its address, the input reader and the
+/// history stable and disjoint while reading.
 pub fn init(self: *Reader, input: *std.Io.Reader, history: []u8) void {
     self.input = input;
     self.complete = false;
@@ -50,7 +53,7 @@ fn stream(
 ) std.Io.Reader.StreamError!usize {
     const self: *Reader = @alignCast(@fieldParentPtr("reader", reader));
     if (self.complete) return error.EndOfStream;
-    // Keep output separate from filtered LZ history and the Reader's buffered prefix.
+    // The decoder requires output disjoint from its history and the reader's buffered prefix.
     var output: [4096]u8 = undefined;
     const progress = self.decoder.readInto(
         self.input,

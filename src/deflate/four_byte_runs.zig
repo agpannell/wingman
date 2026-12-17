@@ -1096,8 +1096,10 @@ pub const BlockEncoder = struct {
     }
 };
 
-/// Workspace-free encoding for bounded complete inputs using the zero-dominant run book.
+/// Encodes a short complete stream with distance-four runs or stored bytes, using caller output as
+/// the only reservation.
 pub const short = struct {
+    /// Input length, output capacity and overlap failures. They leave the destination unchanged.
     pub const Error = error{ LimitExceeded, OutputTooSmall, OverlappingStorage };
 
     /// Maximum input length accepted by into.
