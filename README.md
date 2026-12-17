@@ -270,6 +270,19 @@ with additional CPU features requires those features on the machine that runs it
 baseline x86-64 Linux, including the separate consumer; its results do not establish support on
 every architecture.
 
+To compare public APIs, run these commands in each checkout. Save the tab-separated inventory
+and the sorted list of paths and kinds under separate names for each revision.
+
+```sh
+zig run --dep wingman -Mroot=tools/api_inventory.zig -Mwingman=src/wingman.zig > api.tsv
+cut -f1,2 api.tsv | LC_ALL=C sort > api-paths.tsv
+```
+
+Compare the sorted lists first. Each alias has its own path. The inventory expands image types
+for both sample widths and BLAKE3 workspaces for each supported lane count. The detail column
+uses compiler names, which can change between builds. Check the source for parameter names,
+generic constraints and ownership rules.
+
 ## License
 
 [MIT](LICENSE). Algorithm and format references are credited beside the relevant source.
