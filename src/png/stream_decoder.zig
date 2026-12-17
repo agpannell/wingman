@@ -1,4 +1,5 @@
-//! Fragmented PNG framing and caller-reserved complete row publication.
+//! Read the default PNG picture from a sequence of byte slices. The decoder can pause inside a
+//! chunk or return a row before reaching the end of the file.
 
 const png_format = @import("format.zig");
 const Header = @import("Header.zig");
@@ -16,7 +17,7 @@ const decode_backing = @import("decode_workspace.zig");
 
 const Crc32 = @import("../crc.zig").Crc32IsoHdlc;
 
-/// Source/selection policy plus framing knowledge; omitted region selects the whole source.
+/// The selected rectangle, source limits and optional file length for one decode.
 const StreamDecodeOptions = struct {
     /// Nonempty top-left source-grid selection, checked after the complete IHDR accepts.
     region: ?ImageRegion = null,
@@ -28,9 +29,9 @@ const StreamDecodeOptions = struct {
     policy: regions.Options = .{},
 };
 
-/// Caller-owned backing kept stable and mutually disjoint for the decoder's lifetime. Each input
-/// fragment must also be disjoint during its call. Palette storage is required only for actual
-/// indexed chunks; advertised maximums permit preflight.
+/// Separate buffers borrowed for the lifetime of the decoder. The palette and alpha buffers need
+/// only fit the entries actually present. Use the maxima from `plan` to prepare for any indexed
+/// palette permitted by the header.
 fn StreamStorage(comptime Sample: type) type {
     return struct {
         /// Generic workspace/history and private packed/conversion rows.
@@ -46,7 +47,8 @@ fn StreamStorage(comptime Sample: type) type {
     };
 }
 
-/// Raster, framing and caller-backing failures during suspended decoding.
+/// Format, selection, resource and buffer failures. A failed step keeps reporting its error until
+/// reset. To supply different buffers, initialize a new decoder.
 pub const StreamError = raster.Error || error{ PaletteTooSmall, AlphaTooSmall, OutputRowTooSmall };
 
 /// Input suspension, one complete selected row or persistent terminal result.
@@ -104,8 +106,8 @@ fn planHeader(
     };
 }
 
-/// Borrowed fragment; final identifies physical EOF immediately after these bytes. A row pause may
-/// leave a suffix to resubmit. The end marker remains latched without retaining a fragment pointer.
+/// Bytes offered for one call. Set `final` when no more bytes follow this fragment. A row can
+/// interrupt the final fragment. Resubmit the unused bytes without repeating the flag.
 const InputFragment = struct {
     /// Bytes offered in this call; the decoder retains no fragment pointer.
     bytes: []const u8 = &.{},
@@ -113,8 +115,8 @@ const InputFragment = struct {
     final: bool = false,
 };
 
-/// Exact accepted prefix and one suspension, row or terminal event. Rows borrow the reserved output
-/// row through the next mutating call. Sequential rows are provisional; Adam7 rows follow full EOF.
+/// The number of bytes accepted from this call and the reason it stopped. A row can arrive with
+/// zero bytes consumed. Use it before the next mutating call.
 fn DecodeProgress(comptime Sample: type) type {
     return struct {
         /// The next input request, completed row, or persistent terminal outcome.
@@ -139,43 +141,68 @@ fn DecodeProgress(comptime Sample: type) type {
     };
 }
 
-/// Movable suspended parser; serialized calls retain only copied facts and caller backing. Inspect
-/// documented progress fields but modify decoder state only through its methods. Reset restarts the
-/// same options/storage; persistent failure or cancellation consumes nothing.
+/// Decodes the default PNG picture from fragments, one RGBA row at a time. Choose `u8` or `u16` per
+/// channel. Use [RowReader](#wingman.png.decode.RowReader) if the whole file is available.
+///
+/// Use `plan(header, options)` to size buffers, then `init(storage, options)` to borrow them. Keep
+/// all working buffers stable and separate from each other and from every input fragment. Each
+/// `step` returns the number of bytes consumed and one event. Keep the unused suffix for the next
+/// call. Copy any row you need before the next call changes the output buffer.
+///
+/// Mark the last input with `.final = true`. After the decoder consumes it, keep stepping with
+/// empty input until `.complete` or a failure. Treat sequential rows as provisional until
+/// completion. Adam7 delivers rows only after checking the entire file.
+///
+/// Use `cancel` to stop early. Use `reset` to start a new file with the same options and storage.
+/// The decoder is movable. Use one call at a time and leave its fields unchanged.
 pub fn StreamDecoder(comptime Sample: type) type {
     if (Sample != u8 and Sample != u16) @compileError("PNG output samples must be u8 or u16");
     return struct {
         const Self = @This();
 
+        /// Errors returned by planning and initialization or carried by a failed step.
         pub const Error = StreamError;
 
         /// Framing and selected-output policy; copied at initialization.
         pub const Options = StreamDecodeOptions;
-        /// Caller backing retained at stable, disjoint addresses.
+        /// Supply `raster` from a full-width workspace and `output_row` with at least
+        /// `output_row_samples` elements. For Adam7, reserve `selected.reconstruction_samples`
+        /// elements in `reconstruction`. For indexed images, `palette` holds RGB triples and
+        /// `alpha` holds opacity bytes. The last three slices default to empty. Keep the buffers
+        /// stable and separate from one another and all offered input.
         pub const Storage = StreamStorage(Sample);
         /// Copied header-only capacity and work facts.
         pub const Requirements = StreamRequirements;
         /// One borrowed fragment and its physical end-of-input marker.
         pub const Input = InputFragment;
-        /// Accepted prefix and one suspension, row or terminal event.
+        /// Advance by `consumed` bytes and keep the unused suffix. Switch on `event`. Supply more
+        /// bytes or signal the end on `.need_input`. Copy the borrowed `.row` before the next
+        /// mutating call, even when no input was consumed. Accept the picture on `.complete`. On
+        /// `.failed`, handle the attached error and discard provisional rows. The caller can stop
+        /// decoding with `cancel`, which gives `.canceled`. Terminal events repeat without
+        /// consuming input until `reset`.
         pub const Progress = DecodeProgress(Sample);
 
-        /// Plans copied admitted header geometry without allocating or constructing a decoder.
+        /// Computes buffer sizes for a checked header and selection without allocating. This does
+        /// not check the file or reserve memory. Use the same options for `init`.
         pub fn plan(source_header: Header, options: Options) Error!Requirements {
             return planHeader(Sample, source_header, options);
         }
 
-        /// Complete crop row and explicitly bounded metadata observations.
+        /// One row of the selection and the metadata flags known when it was delivered.
         pub const Row = struct {
-            /// Ascending crop-relative top-left row coordinate.
-            row_index: u32,
+            /// First column in the source, counted from zero at the left edge.
+            x: u32,
+            /// Row in the source, counted from zero at the top. Subtract the crop's y to index it.
+            y: u32,
             /// Copied source facts plus exact row samples borrowing reserved output row storage.
             image: regions.View(Sample),
-            /// False for provisional sequential rows; true after Adam7 accepts complete EOF.
+            /// True for Adam7 rows delivered after the file ends. Sequential rows can precede later
+            /// metadata chunks. This flag does not validate metadata values.
             metadata_presence_complete: bool,
         };
 
-        /// Exact accepted prefix and at most one complete row, with persistent terminal cause.
+        /// Internal result before mapping parser states to public events.
         const InternalStep = struct {
             /// Bytes accepted from this call; resubmit its unused suffix.
             consumed: usize,
@@ -245,8 +272,9 @@ pub fn StreamDecoder(comptime Sample: type) type {
         /// Persistent failure cause, or null until the decoder fails.
         failure: ?Error = null,
 
-        /// Adopts unchanged stable disjoint backing without allocation or an allocator borrow.
-        /// Geometry-dependent shortages are checked after IHDR, before the first output row write.
+        /// Borrows the buffers without allocating. Checks the history and initial byte and work
+        /// limits. Row capacities are checked after IHDR. Palette capacities are checked when the
+        /// corresponding chunks arrive.
         pub fn init(storage: Storage, options: Options) Error!Self {
             const encoded_bytes = options.total_bytes orelse png_format.signature.len;
             if (encoded_bytes < png_format.signature.len) return error.InvalidPng;
@@ -267,10 +295,12 @@ pub fn StreamDecoder(comptime Sample: type) type {
             };
         }
 
-        /// Accepts retired fragments and one latched physical end. Final fragments can contain
-        /// bytes; resubmit each unconsumed suffix after a row pause, then drain empty input through
-        /// complete. The final flag need not be repeated. No fragment pointer is retained. Current
-        /// failure preserves the complete output row and reports exactly the accepted input prefix.
+        /// Offers one fragment and returns at most one row. Advance by `consumed` even on a row
+        /// event. The decoder keeps no pointer to the input. Resubmit any unused suffix.
+        ///
+        /// Set `final` on the last fragment, which may be empty. The decoder remembers its end
+        /// across row pauses. Once all bytes are consumed, pass empty input until completion or
+        /// failure. An error leaves the output row unchanged for this call.
         pub fn step(self: *Self, input: Input) Progress {
             if (self.phase == .done or self.phase == .failed or self.phase == .canceled)
                 return toProgress(
@@ -308,9 +338,8 @@ pub fn StreamDecoder(comptime Sample: type) type {
             } };
         }
 
-        /// Accepts fragments that may retire after this call; no fragment pointer is retained. Rows
-        /// remain provisional until done; every current failure preserves the entire output row.
-        /// Keep calling after each row with unused input. IEND awaits actual finish/EOF.
+        /// IEND ends the chunk sequence. Wait for physical end of input as well so that bytes
+        /// arriving in a later fragment cannot escape the trailing-data check.
         fn process(self: *Self, input: []const u8) InternalStep {
             if (self.eof and input.len != 0 and self.phase != .done and self.phase != .failed and
                 self.phase != .canceled) return self.fail(
@@ -474,9 +503,9 @@ pub fn StreamDecoder(comptime Sample: type) type {
                         self.phase = .done;
                         continue;
                     }
-                    const first = self.produced_rows;
+                    const y = selected.rectangle.y + self.produced_rows;
                     const count = selected.requirements.row_samples;
-                    const offset = @as(usize, first) * count;
+                    const offset = @as(usize, self.produced_rows) * count;
                     @memcpy(
                         self.storage.output_row[0..count],
                         self.storage.reconstruction[offset..][0..count],
@@ -485,25 +514,26 @@ pub fn StreamDecoder(comptime Sample: type) type {
                     return .{
                         .consumed = consumed,
                         .status = .row,
-                        .image = self.rowEvent(first, true),
+                        .image = self.rowEvent(y, true),
                     };
                 },
             };
         }
 
-        /// Copies checked declarations observed so far; only done establishes completeness.
+        /// Returns null before the header is available. Later copies include the metadata flags
+        /// seen so far. Use the copy after completion for the final set of flags.
         pub fn header(self: *const Self) ?Header {
             return self.validator.header;
         }
 
-        /// Copies admitted geometry and backing requirements without source/decoder borrows. Null
-        /// before admission; use workUnits for current data-dependent inflation charges.
+        /// Returns a copy of the plan once the header and row storage checks succeed. Before that
+        /// it returns null. For unknown input length, `selected.encoded_bytes` stays zero.
         pub fn requirements(self: *const Self) ?Requirements {
             return self.cached_requirements;
         }
 
-        /// Fixed geometry, reserved complete framing and actual generic inflation charges.
-        /// Unknown-length framing reserves complete declared chunks before processing payloads.
+        /// Counts fixed row work, reserved file bytes and decompression work so far. Without a
+        /// known file length, each chunk counts in full as soon as its length is known.
         pub fn workUnits(self: *const Self) usize {
             return self.fixed_raster_work + self.framingWork() + (if (self.decoder) |decoder|
                 decoder.inflationWork()
@@ -516,7 +546,8 @@ pub fn StreamDecoder(comptime Sample: type) type {
             self.phase = .canceled;
         }
 
-        /// Restarts identical options/storage without allocating or clearing reserved backing.
+        /// Restarts at the PNG signature with the same options and buffers. Clears progress and
+        /// failure state without clearing the buffers or allocating memory.
         pub fn reset(self: *Self) void {
             const storage = self.storage;
             const options = self.options;
@@ -656,20 +687,20 @@ pub fn StreamDecoder(comptime Sample: type) type {
             const rectangle = selected.rectangle;
             if (source_row.y < rectangle.y or source_row.y - rectangle.y >= rectangle.height)
                 return null;
-            const first = source_row.y - rectangle.y;
             const begin = @as(usize, rectangle.x) * 4;
             @memcpy(
                 self.storage.output_row[0..selected.requirements.row_samples],
                 source_row.texels[begin..][0..selected.requirements.row_samples],
             );
             self.produced_rows += 1;
-            return self.rowEvent(first, false);
+            return self.rowEvent(source_row.y, false);
         }
 
-        fn rowEvent(self: *Self, first: u32, metadata_presence_complete: bool) Row {
+        fn rowEvent(self: *Self, y: u32, metadata_presence_complete: bool) Row {
             const selected = self.region_plan.?;
             return .{
-                .row_index = first,
+                .x = selected.rectangle.x,
+                .y = y,
                 .image = .{
                     .width = selected.rectangle.width,
                     .height = 1,
@@ -814,7 +845,8 @@ test "PNG suspended input retires fragments and delivers complete byte word crop
                             if (progress.event == .row) {
                                 const row = progress.event.row;
                                 try std.testing.expect(!picture.interlaced);
-                                try std.testing.expectEqual(produced, row.row_index);
+                                try std.testing.expectEqual(1, row.x);
+                                try std.testing.expectEqual(produced + 1, row.y);
                                 try std.testing.expect(!row.metadata_presence_complete);
                                 try std.testing.expect(
                                     !row.image.source_header.metadata_presence.text,
@@ -844,7 +876,8 @@ test "PNG suspended input retires fragments and delivers complete byte word crop
                         if (progress.event == .row) {
                             const row = progress.event.row;
                             try std.testing.expect(picture.interlaced);
-                            try std.testing.expectEqual(produced, row.row_index);
+                            try std.testing.expectEqual(1, row.x);
+                            try std.testing.expectEqual(produced + 1, row.y);
                             try std.testing.expect(row.metadata_presence_complete);
                             try std.testing.expect(row.image.source_header.metadata_presence.text);
                             const begin = ((produced + 1) * 3 + 1) * 4;
@@ -1206,7 +1239,8 @@ test "PNG palette recovery survives retired fragments and native byte word strea
                         if (progress.event == .failed) return progress.event.failed;
                         if (progress.event == .row) {
                             const row = progress.event.row;
-                            try std.testing.expectEqual(rows, row.row_index);
+                            try std.testing.expectEqual(0, row.x);
+                            try std.testing.expectEqual(rows, row.y);
                             try std.testing.expectEqualSlices(
                                 Sample,
                                 expected[rows * 68 ..][0..68],
@@ -1229,7 +1263,8 @@ test "PNG palette recovery survives retired fragments and native byte word strea
                     if (progress.event == .failed) return progress.event.failed;
                     if (progress.event == .row) {
                         const row = progress.event.row;
-                        try std.testing.expectEqual(rows, row.row_index);
+                        try std.testing.expectEqual(0, row.x);
+                        try std.testing.expectEqual(rows, row.y);
                         try std.testing.expectEqualSlices(
                             Sample,
                             expected[rows * 68 ..][0..68],
@@ -1266,7 +1301,7 @@ test StreamDecoder {
             defer allocator.free(encoded);
             const header = (try png.Source.open(encoded, .{})).header();
             const required = try png.decode.StreamDecoder(Sample).plan(header, .{});
-            var workspace = try png.decode.Workspace(Sample).initCapacity(allocator, header);
+            var workspace = try png.decode.Workspace(Sample).initAlloc(allocator, header);
             defer workspace.deinit(allocator);
             const reconstruction = try allocator.alloc(
                 Sample,
@@ -1294,7 +1329,8 @@ test StreamDecoder {
                 consumed += progress.consumed;
                 switch (progress.event) {
                     .row => |row| {
-                        try std.testing.expectEqual(produced, row.row_index);
+                        try std.testing.expectEqual(0, row.x);
+                        try std.testing.expectEqual(produced, row.y);
                         try std.testing.expectEqual(
                             interlace == .adam7,
                             row.metadata_presence_complete,

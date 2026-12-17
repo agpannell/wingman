@@ -1,6 +1,9 @@
-//! Borrowed image description supplied to the PNG encoder. Keep rows, palette and transparency live
-//! and unchanged throughout encoding. Samples are stored channel codes; no color conversion is
-//! implied.
+//! Pixels to save as a PNG. Start with [rgba8](#wingman.png.ImageInput.rgba8) or
+//! [rgba16](#wingman.png.ImageInput.rgba16) for tightly packed red, green, blue and alpha values.
+//! Set the fields yourself for other layouts or padding between rows.
+//!
+//! Keep the samples, palette and transparency data alive and unchanged until encoding finishes.
+//! Supply color values before multiplication by alpha. The encoder preserves these values.
 
 const std = @import("std");
 const format = @import("format.zig");
@@ -16,19 +19,20 @@ pub const Error = error{ InvalidImageExtent, SizeOverflow, InvalidTexelCount };
 width: u32,
 /// Nonzero PNG height, at most 2^31-1.
 height: u32,
-/// Stored channel layout.
+/// Channels in one pixel, in the order given by [ColorType](#wingman.png.ColorType).
 color_type: ColorType,
-/// PNG-defined sample depth for this layout; word input requires sixteen.
+/// Bits per channel or palette index. A four-channel RGBA8 pixel has bit depth 8.
 bit_depth: u8,
-/// Borrowed packed bytes or native words with an explicit optional row stride.
+/// Rows from top to bottom. [Samples](#wingman.png.Samples) defines the stride units.
 samples: Samples,
 /// Required indexed RGB table; optional suggested palette for RGB/RGBA only.
 palette: []const [3]u8 = &.{},
 /// Explicit transparent source codes or palette alpha, never inferred from samples.
 transparency: Transparency = .none,
 
-/// Borrows exactly width * height * 4 tightly packed RGBA8 bytes. Alpha is unassociated. Invalid
-/// dimensions, count overflow or a mismatched sample count are rejected.
+/// Borrows exactly `width * height * 4` bytes. Each pixel starts with red and ends with alpha,
+/// where 0 means transparent and 255 means opaque. Use [alloc](#wingman.png.encode.alloc) to write
+/// the picture.
 pub fn rgba8(texels: []const u8, width: u32, height: u32) Error!ImageInput {
     try validateRgbaCount(texels.len, width, height);
     return .{
@@ -46,9 +50,8 @@ test rgba8 {
     try std.testing.expectError(error.InvalidTexelCount, rgba8(&.{}, 1, 1));
 }
 
-/// Borrows exactly width * height * 4 tightly packed native RGBA words. Alpha is unassociated.
-/// Returns InvalidImageExtent for zero or oversized axes, SizeOverflow if the required count does
-/// not fit usize, and InvalidTexelCount if the slice length differs.
+/// Borrows exactly `width * height * 4` native `u16` values in RGBA order. Alpha ranges from 0
+/// (transparent) to 65535 (opaque). The encoder arranges the bytes for PNG.
 pub fn rgba16(texels: []const u16, width: u32, height: u32) Error!ImageInput {
     try validateRgbaCount(texels.len, width, height);
     return .{

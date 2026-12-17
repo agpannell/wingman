@@ -1,4 +1,5 @@
-//! APNG controls and native frame encoding through shared PNG writers.
+//! Write one APNG. Each frame and optional poster has an independent compressed stream. Frame
+//! controls and frame data chunks share a single sequence number counter.
 
 const MetadataInput = @import("metadata.zig").Metadata.Input;
 const ImageInput = @import("ImageInput.zig");
@@ -21,10 +22,10 @@ const Transparency = format.Transparency;
 pub const Filter = @import("scanline_filters.zig").Filter;
 pub const Interlace = format.Interlace;
 
-/// Filtering, compression, animation framing, metadata and resource policy.
+/// Settings for the entire animation, including any separate poster.
 pub const Options = struct {
-    /// One fixed byte predictor or minimum signed-byte adaptive selection for every raster;
-    /// defaults to adaptive.
+    /// The default tries all five [filters](#wingman.png.encode.Filter) on each row. Select a fixed
+    /// predictor to skip this search.
     filter: Filter = .adaptive,
     /// Shared compression options for each raster and selected compressed metadata; defaults to
     /// level 6 with automatic lookahead. A newly assigned Compression defaults to full lookahead.
@@ -32,12 +33,13 @@ pub const Options = struct {
     /// Traversal shared by all rasters; defaults to sequential. Each raster and Adam7 pass starts
     /// fresh filter history.
     interlace: Interlace = .none,
-    /// Typed file-wide declarations emitted before PLTE and all image data.
+    /// Optional [metadata](#wingman.png.Metadata.Input) shared by all frames. The encoder writes
+    /// these records before the palette and image data.
     metadata: MetadataInput = .{},
     /// Maximum frame count independently of structural chunk count; defaults to 4096.
     maximum_frames: u32 = 4096,
-    /// Maximum compressed bytes per IDAT/fdAT chunk, excluding the fdAT sequence word. Positive and
-    /// at most 2^31-5; default 64 KiB. Each final partial chunk is shortened.
+    /// Compressed bytes per image data chunk, from 1 through 2147483643. Each fdAT chunk also
+    /// carries a four-byte sequence number. Smaller chunks cost more records and bytes.
     data_chunk_bytes: usize = 64 * 1024,
     /// Pixels count all local frames plus an excluded poster once. Work budgets up to two raster
     /// serialization/filter passes, one palette-index scan and metadata's own work. Records include
@@ -48,7 +50,8 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// Source shape, format, metadata, resource, allocation and bounded emission failures.
+/// Failures while checking the animation, reserving storage or writing the file. Includes
+/// still-image layout, compression, metadata and resource errors.
 pub const Error = raster_encoding.Error || encoding_metadata.Error || Limits.Error || error{
     InvalidFrameCount,
     FrameLimitExceeded,
@@ -126,13 +129,15 @@ const Sizing = struct {
     }
 };
 
-/// Conservative complete APNG output capacity and exact shared encoder backing requirements.
+/// Storage to reserve for [into](#wingman.png.encode.animation.into). The destination must fit the
+/// entire file. All frames reuse one [Workspace](#wingman.png.encode.Workspace).
 pub const Requirements = struct {
     /// Conservative complete output capacity, including controls, metadata and data chunks.
     output_bytes: usize,
-    /// Required state/alignment and three largest full-width row slots.
+    /// Total backing size in bytes, including alignment, compression state and row storage.
     workspace_bytes: usize,
-    /// Row bytes supplied to encode.Workspace.initBuffer or initCapacity.
+    /// Pass this value to `Workspace.initBuffer` or `Workspace.initAlloc`. It covers three
+    /// canvas-width rows and is already included in `workspace_bytes`.
     workspace_extra_bytes: usize,
     /// Exact filtered bytes across the optional poster and every local frame.
     filtered_bytes: usize,
@@ -145,8 +150,9 @@ const PreparedAnimation = struct {
     requirements: Requirements,
 };
 
-/// Reports checked capacities without allocating or compressing. Validates all source rasters,
-/// controls and metadata. Capacity bounds do not replace actual output/record/metadata admission.
+/// Checks the poster, frames and metadata without allocating or compressing. Use the same inputs
+/// and options when writing. The final file size and number of chunks depend on compression, so
+/// writing can still exceed a limit after a successful query.
 pub fn requirements(image: AnimationInput, options: Options) Error!Requirements {
     return (try prepareAnimation(image, options)).requirements;
 }
@@ -234,10 +240,13 @@ fn addRasterBound(
     filtered_bytes.* = try add(filtered_bytes.*, filtered.filtered_bytes);
 }
 
-/// Encodes complete local frames once into reserved output using one reused workspace. Source,
-/// workspace and output stay disjoint; no allocation or retained borrow occurs. Capacity and
-/// workspace shortages precede writes. Later errors may leave an unpublished prefix. Success
-/// preserves unused output. Actual encoded bytes, sequences and metadata enforce resource limits.
+/// Compresses each picture once without allocating. Reserve both capacities reported by
+/// [requirements](#wingman.png.encode.animation.requirements). Keep inputs, destination and
+/// workspace separate. A short destination or workspace fails before writing. Later errors can
+/// leave partial output.
+///
+/// Save only the returned prefix of `destination`. Success leaves the unused tail unchanged. The
+/// workspace can be reused immediately.
 pub fn into(
     image: AnimationInput,
     destination: []u8,
@@ -306,8 +315,9 @@ pub fn into(
     return output[0..offset];
 }
 
-/// Returns an exact-size owned APNG using one authority for output and call-local scratch. The
-/// caller frees returned bytes with allocator; no source or allocator is retained.
+/// Returns a complete animated PNG. Free the returned bytes with `allocator.free(bytes)`. The same
+/// allocator supplies temporary storage. Use
+/// [allocWithScratch](#wingman.png.encode.animation.allocWithScratch) to separate these roles.
 pub fn alloc(allocator: std.mem.Allocator, image: AnimationInput, options: Options) Error![]u8 {
     return allocWithScratch(allocator, allocator, image, options);
 }
@@ -344,7 +354,7 @@ test alloc {
 
     var decoded = try animation.alloc(u8, allocator, encoded, .{});
     defer decoded.deinit(allocator);
-    var player = try animation.Animation(u8).Player.initCapacity(allocator, &decoded, .{});
+    var player = try animation.Animation(u8).Player.initAlloc(allocator, &decoded, .{});
     defer player.deinit(allocator);
     const first = player.next().?;
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, first.pixels);
@@ -355,9 +365,10 @@ test alloc {
     try std.testing.expectEqual(null, player.next());
 }
 
-/// Encodes complete native frame rasters and exact controls into one owned APNG. All source
-/// admission precedes compression; exact chunk/output admission follows counting. No
-/// source/allocator is retained, and failed output remains unpublished and fully released.
+/// Compresses each picture to measure it, then compresses again into an exact-size allocation.
+/// Temporary storage is released before return. The result is independent of all inputs. Free it
+/// with `output_allocator`. To avoid the second pass, reserve space for
+/// [into](#wingman.png.encode.animation.into).
 pub fn allocWithScratch(
     output_allocator: std.mem.Allocator,
     scratch_allocator: std.mem.Allocator,
@@ -609,7 +620,7 @@ test "APNG encoding preserves every native packed profile and included or exclud
     const facts = png_encoding_vectors;
     var maximum_extra: usize = 0;
     for (facts.controls) |control| maximum_extra = @max(maximum_extra, (control.stride + 1) * 3);
-    var workspace = try EncoderWorkspace.initCapacity(allocator, maximum_extra);
+    var workspace = try EncoderWorkspace.initAlloc(allocator, maximum_extra);
     defer workspace.deinit(allocator);
     const filters = [_]Filter{
         .{ .fixed = .none },
@@ -778,7 +789,7 @@ test "prepared APNG bounds exact-slab poster IDAT and fdAT rasters" {
             .data_chunk_bytes = 65535,
         };
         const required = try requirements(image, options);
-        var workspace = try EncoderWorkspace.initCapacity(
+        var workspace = try EncoderWorkspace.initAlloc(
             allocator,
             required.workspace_extra_bytes,
         );
@@ -878,7 +889,7 @@ test "APNG encoding preserves native-word rectangles and exact rational playback
             try std.testing.expectEqual(source.blend, actual.control.blend);
             try std.testing.expectEqualSlices(u16, source.samples.words.values, actual.pixels);
         }
-        var player = try animation.Animation(u16).Player.initCapacity(allocator, &decoded, .{});
+        var player = try animation.Animation(u16).Player.initAlloc(allocator, &decoded, .{});
         defer player.deinit(allocator);
         try std.testing.expectEqualSlices(
             u16,
@@ -1299,7 +1310,7 @@ test "APNG prepared metadata counts actual sequence words and both raw and encod
         const required = try requirements(image, options);
         const buffer = try allocator.alloc(u8, required.output_bytes);
         defer allocator.free(buffer);
-        var workspace = try EncoderWorkspace.initCapacity(
+        var workspace = try EncoderWorkspace.initAlloc(
             allocator,
             required.workspace_extra_bytes,
         );
@@ -1345,7 +1356,7 @@ test "default APNG compression composes with level and strategy mutation" {
             defer allocator.free(encoded);
             var decoded = try animation.alloc(u16, allocator, encoded, .{});
             defer decoded.deinit(allocator);
-            var player = try animation.Animation(u16).Player.initCapacity(allocator, &decoded, .{});
+            var player = try animation.Animation(u16).Player.initAlloc(allocator, &decoded, .{});
             defer player.deinit(allocator);
             try std.testing.expectEqualSlices(u16, &pixel, player.next().?.pixels);
             try std.testing.expectEqual(null, player.next());

@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
     // Player borrows the animation at this address; defer order releases the player first.
     var animation = try png.decode.animation.alloc(u8, allocator, encoded, .{});
     defer animation.deinit(allocator);
-    var player = try png.Animation(u8).Player.initCapacity(allocator, &animation, .{});
+    var player = try png.Animation(u8).Player.initAlloc(allocator, &animation, .{});
     defer player.deinit(allocator);
     const first = player.next() orelse return error.UnexpectedAnimation;
     if (!std.mem.eql(u8, first.pixels, &first_pixels)) return error.UnexpectedAnimation;

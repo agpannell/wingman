@@ -1,6 +1,9 @@
-//! Copied PNG source geometry and sample layout, independent of encoded bytes and palettes.
-//! Construct with fromIhdr or copy Source.header; keep admitted fields unchanged when planning and
-//! decoding.
+//! A copy of the stored dimensions and sample layout. [Source.header](#wingman.png.Source.header)
+//! also includes the metadata flags seen in the file. Use [fromIhdr](#wingman.png.Header.fromIhdr)
+//! when you have only the header payload. Neither path keeps a reference to the encoded bytes.
+//!
+//! Keep these fields unchanged when planning storage. The packed row size describes the original
+//! samples before expansion to red, green, blue and alpha.
 
 const std = @import("std");
 const format = @import("format.zig");
@@ -10,19 +13,20 @@ const ImageRegion = @import("../common/ImageRegion.zig");
 const metadata = @import("metadata.zig");
 
 const Header = @This();
+/// Format and resource errors shared with `Source`.
 pub const Error = format.Error;
 
 /// Nonzero stored width within PNG's 31-bit bound and the selected source limit.
 width: u32,
 /// Nonzero stored height within PNG's 31-bit bound and the selected source limit.
 height: u32,
-/// Admitted per-channel depth; indexed samples instead name palette entries.
+/// Bits per channel, or bits per palette index for indexed color.
 bit_depth: u8,
-/// Admitted PNG color type: 0, 2, 3, 4 or 6.
+/// Stored color type. Grayscale is 0, RGB 2, indexed 3, grayscale with alpha 4 and RGBA 6.
 color_type: u8,
 /// Stored samples per pixel: 1 for grayscale/indexed, 2 for gray-alpha, 3 for RGB, 4 for RGBA.
 channel_count: usize,
-/// Zero is sequential; one is Adam7 with separate pass-local filter histories.
+/// Zero stores rows in order. One uses Adam7, which filters each pass independently.
 interlace_method: u8,
 /// Packed bits across all stored channels of one pixel.
 bits_per_pixel: usize,
@@ -33,17 +37,18 @@ filtered_byte_count: usize,
 /// Copied declarations observed by the container owner; IHDR alone leaves these empty.
 metadata_presence: metadata.Metadata.Presence = .{},
 
-/// Source-byte context and independent output/work admission for copied-geometry planning.
+/// Inputs for planning a crop when only the header is available.
 pub const RegionOptions = struct {
     /// Complete framing bytes, or zero for an owner charging suspended input separately.
     encoded_bytes: usize,
-    /// Selected output and traversal-work budgets; source admission checks structural limits.
+    /// Limits on selected pixels and output bytes. Check the work estimates separately.
     limits: Limits = .{},
 };
 
-/// Reports selected output/backing and fixed/minimum work from admitted copied geometry. This reads
-/// no encoded source, validates no pixels and allocates nothing. Structural record and metadata
-/// limits require source admission; copied geometry does not retain those counts.
+/// Computes storage and work estimates for a rectangle without reading the file. This checks the
+/// rectangle and output limits. Use
+/// [Source.regionRequirements](#wingman.png.Source.regionRequirements) to check the full source
+/// dimensions, file size, chunk count and metadata against new limits.
 pub fn regionRequirements(
     self: Header,
     comptime Sample: type,
@@ -59,8 +64,10 @@ pub fn regionRequirements(
     );
 }
 
-/// Checks one IHDR payload without retaining bytes or implying chunk/CRC admission. Unsupported
-/// layout/methods remain distinct from malformed/oversized dimensions.
+/// Reads exactly 13 payload bytes without the chunk length, name or checksum. Both axes must fit
+/// `maximum_source_extent` and PNG's 31-bit bound. Invalid dimensions give `InvalidPng`.
+/// Unsupported sample layouts, compression, filter or interlace methods give `UnsupportedPng`. This
+/// call cannot check chunk order, checksums or the compressed image.
 pub fn fromIhdr(data: []const u8, maximum_source_extent: u32) Error!Header {
     if (data.len != 13) return error.InvalidPng;
     const width = readU32Big(data, 0);

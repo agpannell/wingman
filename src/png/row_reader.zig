@@ -1,4 +1,5 @@
-//! Complete-source selected-row decoding; input stays borrowed through the session.
+//! Read a rectangle from a complete PNG in top-to-bottom order. The reader borrows the source bytes
+//! for the entire traversal, including rows outside the selection.
 
 const std = @import("std");
 const deflate = @import("../deflate.zig");
@@ -50,28 +51,40 @@ pub fn fromSource(
     };
 }
 
-/// Movable row reader over a complete source. Keep source and palettes unchanged and all backing
-/// live and disjoint until the reader is retired. Capacity failures are retryable; raster/policy
-/// failures persist until reset. Under `.reject`, absent indices outside the selection still fail.
-/// Adam7 retains only the selected reconstruction backing reported by requirements, not a full
-/// source image.
+/// Reads one selected RGBA row per call from a complete file. Choose `u8` or `u16` per channel. Use
+/// `init` with file bytes or [Source.rowReader](#wingman.png.Source.rowReader) with an open source.
+/// Keep the input unchanged and the workspace and reconstruction buffers separate and stable
+/// throughout use.
+///
+/// Pass at least `requirements.row_samples` elements to `read`. Each row reports the source
+/// coordinates of its first pixel and an `image` borrowing that call's destination. Keep reading
+/// until null. A sequential image can still fail after the last selected row. Adam7 reconstructs
+/// the selection before returning the first row.
+///
+/// Retry `DestinationTooSmall` with a larger slice. Other read errors persist until `reset`. Use
+/// `cancel` to stop early and `reset` to restart with the same source, buffers and options.
 pub fn RowReader(comptime Sample: type) type {
     return struct {
         const Self = @This();
 
+        /// File, selection, buffer and resource errors, plus `RowReaderCanceled` after
+        /// cancellation.
         pub const Error = regions.Error;
 
-        /// One complete selected row in ascending crop-relative order.
+        /// One selected row, delivered from top to bottom. For an APNG frame, measure from the
+        /// frame origin. Add the frame control offsets to place the row on the canvas.
         pub const Row = struct {
-            /// Crop-relative top-left coordinate of this one-row image.
-            row_index: u32,
+            /// First column in the source, counted from zero at the left edge.
+            x: u32,
+            /// Row in the source, counted from zero at the top. Subtract the crop's y to index it.
+            y: u32,
             /// Borrows only the read call's destination; copy before reusing its backing.
             image: regions.View(Sample),
         };
 
-        /// Copied selected/session cost admitted at construction; do not modify during use.
+        /// Storage needs and work estimates for this selection. Leave them unchanged.
         requirements: Requirements,
-        /// Complete crop rows delivered so far; inspect but do not modify.
+        /// Number of selected rows delivered since initialization or reset. Read only.
         produced_rows: u32 = 0,
         /// Internal selected geometry; do not modify while reading.
         region_plan: regions.Plan(Sample),
@@ -86,8 +99,10 @@ pub fn RowReader(comptime Sample: type) type {
         /// Persistent failure cause, or null until the reader fails.
         failure: ?Error = null,
 
-        /// Admits complete PNG structure, selected output and backing before row traversal.
-        /// Sequential input requires no reconstruction backing; Adam7 uses the exact crop prefix.
+        /// Checks the complete PNG structure, selection and buffers before reading rows. Use
+        /// `decode.RegionOptions` for limits and palette policy. Sequential input needs no
+        /// reconstruction buffer. Adam7 needs `reconstruction_samples` from the region
+        /// requirements.
         pub fn init(
             source: []const u8,
             rectangle: ImageRegion,
@@ -99,9 +114,13 @@ pub fn RowReader(comptime Sample: type) type {
             return fromSource(Sample, image, rectangle, storage, reconstruction, options);
         }
 
-        /// Publishes at most one complete row, preserving current destination on failure. Call
-        /// through null even after the last selected row so unselected trailing rows, checksum and
-        /// complete filtered length are accepted. Capacity shortage advances nothing.
+        /// Copies up to one complete row. The destination must be separate from the input and
+        /// working buffers. A short destination returns `DestinationTooSmall` without advancing. An
+        /// error leaves this call's destination unchanged.
+        ///
+        /// Keep supplying a full row of space until null. This checks trailing rows, the expanded
+        /// length and checksum. With `.reject`, even a missing palette entry outside the selection
+        /// can cause a later call to fail.
         pub fn read(self: *Self, destination: []Sample) Error!?Row {
             switch (self.phase) {
                 .done => return null,
@@ -122,49 +141,36 @@ pub fn RowReader(comptime Sample: type) type {
                     self.phase = .done;
                     return null;
                 }
-                const first = self.produced_rows;
-                const begin = @as(usize, first) * self.requirements.row_samples;
-                @memcpy(
-                    destination[0..self.requirements.row_samples],
-                    self.reconstruction[begin..][0..self.requirements.row_samples],
+                const begin = @as(usize, self.produced_rows) * self.requirements.row_samples;
+                return self.copyRow(
+                    destination,
+                    self.reconstruction[begin..],
+                    rectangle.y + self.produced_rows,
                 );
-                self.produced_rows += 1;
-                return .{
-                    .row_index = first,
-                    .image = regions.view(
-                        Sample,
-                        self.region_plan.header,
-                        rectangle.width,
-                        1,
-                        destination[0..self.requirements.row_samples],
-                    ),
-                };
             }
             while (self.raster_reader.next() catch |err| return self.fail(err)) |row| {
                 if (row.y < rectangle.y or row.y - rectangle.y >= rectangle.height) continue;
-                const first = row.y - rectangle.y;
                 const begin = @as(usize, rectangle.x) * 4;
-                @memcpy(
-                    destination[0..self.requirements.row_samples],
-                    row.texels[begin..][0..self.requirements.row_samples],
-                );
-                self.produced_rows += 1;
-                return .{
-                    .row_index = first,
-                    .image = regions.view(
-                        Sample,
-                        self.region_plan.header,
-                        rectangle.width,
-                        1,
-                        destination[0..self.requirements.row_samples],
-                    ),
-                };
+                return self.copyRow(destination, row.texels[begin..], row.y);
             }
             self.phase = .done;
             return null;
         }
 
-        /// Full fixed admission plus generic charges so far; at done this is total session work.
+        fn copyRow(self: *Self, destination: []Sample, source: []const Sample, y: u32) Row {
+            const rectangle = self.region_plan.rectangle;
+            const output = destination[0..self.requirements.row_samples];
+            @memcpy(output, source[0..output.len]);
+            self.produced_rows += 1;
+            return .{
+                .x = rectangle.x,
+                .y = y,
+                .image = regions.view(Sample, self.region_plan.header, rectangle.width, 1, output),
+            };
+        }
+
+        /// Returns the fixed cost of the selection plus decompression work so far. After `read`
+        /// returns null this is the total for the traversal.
         pub fn workUnits(self: Self) usize {
             return self.requirements.row_fixed_work_units + self.raster_reader.decoder
                 .inflationWork();
@@ -175,7 +181,8 @@ pub fn RowReader(comptime Sample: type) type {
             self.phase = .canceled;
         }
 
-        /// Restarts unchanged source/selection/backing/policy without clearing reserved bytes.
+        /// Returns to the start of the same file and selection. Clears the failure and row count
+        /// but leaves the contents of caller buffers unchanged.
         pub fn reset(self: *Self) void {
             self.raster_reader.reset();
             self.produced_rows = 0;
@@ -258,7 +265,8 @@ test "PNG row reader matches independent all-filter and Adam7 byte word crops" {
                     try std.testing.expectEqual(0, rows.produced_rows);
                     var next_row: usize = 0;
                     while (try rows.read(&band)) |row| {
-                        try std.testing.expectEqual(next_row, row.row_index);
+                        try std.testing.expectEqual(x, row.x);
+                        try std.testing.expectEqual(y + next_row, row.y);
                         try std.testing.expectEqualSlices(
                             Sample,
                             picture.expected[((y + next_row) * 3 + x) * 4 ..][0..plan.row_samples],
@@ -288,7 +296,9 @@ test "PNG row reader matches independent all-filter and Adam7 byte word crops" {
                     try std.testing.expectError(error.RowReaderCanceled, rows.read(&band));
                     rows.reset();
                     try std.testing.expectEqual(0, rows.produced_rows);
-                    try std.testing.expectEqual(0, (try rows.read(&band)).?.row_index);
+                    const restarted = (try rows.read(&band)).?;
+                    try std.testing.expectEqual(x, restarted.x);
+                    try std.testing.expectEqual(y, restarted.y);
                 };
             };
         }
@@ -335,7 +345,7 @@ test "PNG row reader preserves destination on unselected palette failure" {
         try std.testing.expectError(error.InvalidPng, rows.read(&destination));
         for (destination) |value| try std.testing.expectEqual(guard, value);
         rows.reset();
-        try std.testing.expectEqual(0, (try rows.read(&destination)).?.row_index);
+        try std.testing.expectEqual(0, (try rows.read(&destination)).?.y);
     }
 }
 
@@ -383,9 +393,12 @@ test "PNG row palette recovery survives byte word row reset" {
                 for (output[5..]) |value| try std.testing.expectEqual(guard, value);
                 rows.reset();
             }
-            for (packed_rows[36..]) |value| try std.testing.expectEqual(0xa5, value);
-            for (conversion[68..]) |value| try std.testing.expectEqual(guard, value);
-            for (reconstruction[4..]) |value| try std.testing.expectEqual(guard, value);
+            for (packed_rows[36..]) |value|
+                try std.testing.expectEqual(0xa5, value);
+            for (conversion[68..]) |value|
+                try std.testing.expectEqual(guard, value);
+            for (reconstruction[4..]) |value|
+                try std.testing.expectEqual(guard, value);
         }
     }
 }

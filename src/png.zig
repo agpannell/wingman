@@ -1,30 +1,29 @@
-//! PNG stores lossless images as filtered, zlib-compressed samples in checksummed chunks. APNG adds
-//! animation frames, delays and composition rules. This library reads and writes both formats and
-//! decodes pixels as RGBA8 or RGBA16 without applying color or orientation transforms.
+//! Read and write PNG pictures and animated PNG (APNG) frames. A PNG stores a compressed stream of
+//! pixel rows in one or more IDAT chunks. Each chunk has a checksum. APNG adds frame data, timing
+//! and instructions for combining frames.
 //!
-//! Source.open admits the complete PNG structure without allocating and borrows its encoded bytes.
-//! Source.metadata returns a Metadata.Reader for selected declarations and text. Source.chunks
-//! exposes raw records, including unknown chunks. Keep input unchanged while using borrowed views.
+//! Use [Source.open](#wingman.png.Source.open) to inspect a complete file without allocating. Keep
+//! the encoded bytes unchanged while using the source, its metadata or its chunks. To keep just the
+//! dimensions and sample layout, copy the [header](#wingman.png.Source.header).
 //!
-//! decode.rgbaAlloc returns a DecodedImage; release it through deinit with its output allocator.
-//! decode.Workspace prepares backing for caller-owned output. decode.rgbaInto preserves output on
-//! failure by default; IntoOptions.Publication makes partial publication explicit. Region and
-//! RowReader operations support selected rectangles. decode.StreamDecoder accepts fragmented input;
-//! its sequential rows remain provisional until successful completion.
+//! For pixels, pass the encoded bytes directly to [rgbaAlloc](#wingman.png.decode.rgbaAlloc).
+//! Choose `u8` or `u16` per channel. Release the result with `image.deinit(allocator)`. Decoding
+//! preserves separate alpha and leaves color and orientation transforms to the caller.
+//! [Limits](#wingman.png.Limits) bounds storage and work independently of the image dimensions.
 //!
-//! AnimationSource inspects borrowed APNG controls. decode.animation.alloc owns every local frame.
-//! Animation(Sample).Player borrows that animation and composes a retained canvas without
-//! allocating during playback. The caller schedules next using each returned FrameControl.Delay.
+//! Use `decode.Workspace` and `decode.rgbaInto` to reuse storage. Errors preserve the destination
+//! unless you explicitly allow partial output. Region and row readers select a rectangle.
+//! `decode.StreamDecoder` accepts fragments. Its sequential rows remain provisional until
+//! completion.
 //!
-//! ImageInput describes packed bytes or native words, palettes and transparency. encode.alloc
-//! returns owned PNG bytes; encode.into uses caller-owned output and workspace. encode.animation
-//! accepts an AnimationInput. Both encoders accept Metadata.Input, filters and Adam7 interlacing;
-//! scratch and retention variants control temporary storage and compression replay.
+//! `AnimationSource` inspects APNG controls. `decode.animation.alloc` owns each local frame.
+//! `Animation(Sample).Player` borrows the animation and composes frames on a retained canvas
+//! without allocating during playback. Schedule the next frame using `FrameControl.Delay`.
 //!
-//! Limits bound charged resources, rather than elapsed time. Chunk.Iterator and Chunk.writeInto
-//! support raw record inspection and writing independently of pixel decoding. The PNG guide
-//! describes these workflows and the ordering rules for editing. Format:
-//! https://www.w3.org/TR/2025/REC-png-3-20250624/
+//! Use `ImageInput` for one picture and `AnimationInput` for a sequence. `encode.alloc` returns
+//! owned PNG bytes. `encode.into` uses caller storage. Both static and animated encoders support
+//! metadata, filtering and Adam7 interlacing. For individual records, use `Chunk.Iterator` and
+//! `Chunk.writeInto`. See the [PNG specification](https://www.w3.org/TR/2025/REC-png-3-20250624/).
 
 const std = @import("std");
 const image_decoding = @import("png/image_decode.zig");
@@ -90,21 +89,28 @@ pub const decode = struct {
     pub const regionInto = region_decoding.into;
     pub const regionRequirements = region_decoding.requirements;
 
-    /// Transactionally reconstruct every local APNG frame into an owned Animation.
+    /// Decode all frame rectangles. Use [alloc](#wingman.png.decode.animation.alloc) to own the
+    /// pixels and [Animation](#wingman.png.Animation)'s Player to see each complete picture.
     pub const animation = struct {
         pub const Options = animation_decoding.Options;
+        /// Includes `NotAnimatedPng` for a still picture, `InvalidApng` for broken frame controls
+        /// and `FrameLimitExceeded` for too many frames, along with PNG and allocation errors.
         pub const Error = animation_decoding.Error || std.mem.Allocator.Error;
         pub const alloc = animation_decoding.alloc;
         pub const allocWithScratch = animation_decoding.allocWithScratch;
     };
 };
 
-/// Write PNG samples and typed metadata. The default operations encode one ImageInput; animation
-/// operations encode the canvas and frame controls in AnimationInput.
+/// Save an [ImageInput](#wingman.png.ImageInput) as a PNG. Use [alloc](#wingman.png.encode.alloc)
+/// for an owned file or [into](#wingman.png.encode.into) for reusable storage. The animation
+/// operations take an [AnimationInput](#wingman.png.AnimationInput) with frame controls.
 pub const encode = struct {
     pub const Options = image_encoding.Options;
     pub const Requirements = image_encoding.Requirements;
     pub const Workspace = encode_backing.Workspace;
+    /// Errors from writing a still picture or animation. Check the pixel layout, metadata and
+    /// [limits](#wingman.png.Limits). A short destination gives `OutputTooSmall` and a short
+    /// workspace gives `WorkspaceTooSmall`. Only use the returned bytes after success.
     pub const Error = image_encoding.Error || animation_encoding.Error;
     pub const Compression = zlib.encode.Compression;
     pub const Filter = filters.Filter;
@@ -114,6 +120,9 @@ pub const encode = struct {
     pub const into = image_encoding.into;
     pub const requirements = image_encoding.requirements;
 
+    /// Write an animated PNG from an [AnimationInput](#wingman.png.AnimationInput). Choose
+    /// [alloc](#wingman.png.encode.animation.alloc) for an owned file or
+    /// [into](#wingman.png.encode.animation.into) for a reusable destination.
     pub const animation = struct {
         pub const Options = animation_encoding.Options;
         pub const Requirements = animation_encoding.Requirements;

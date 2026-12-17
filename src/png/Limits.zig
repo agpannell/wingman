@@ -1,6 +1,9 @@
-//! Resource budgets for PNG image operations. Each field limits one category independently; zero
-//! permits no resources in that category. Dimensions and encoded-input size have separate options.
-//! Work units count the operations described by each codec entry point, not elapsed time.
+//! Independent ceilings for a PNG operation. Zero permits nothing in that category. Set dimension
+//! and encoded input limits separately on the operation's options.
+//!
+//! For [rgbaAlloc](#wingman.png.decode.rgbaAlloc), count four output bytes per pixel for `u8` or
+//! eight for `u16`. Work units equal the encoded length plus four times the filtered byte count.
+//! Other operations use their own work estimates. These counts do not measure elapsed time.
 
 /// Maximum pixels for the selected output: a crop, decoded frame set or playback canvas. An
 /// excluded animation poster is also checked independently from the decoded frame set.

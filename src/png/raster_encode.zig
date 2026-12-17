@@ -285,14 +285,14 @@ pub fn compressRows(
         if (try shortRunRows(output, image, layout, options, row_capacity)) return;
     }
     if (options.compression.strategy == .four_byte_runs) {
-        var storage = try encoding_workspace.FourByteRunWorkspace.initCapacity(
+        var storage = try encoding_workspace.FourByteRunWorkspace.initAlloc(
             scratch_allocator,
             try mul(row_capacity, 3),
         );
         defer storage.deinit(scratch_allocator);
         return compressRowsWithStorage(output, image, layout, options, storage);
     }
-    var storage = try EncodingStorage.initCapacity(scratch_allocator, try mul(row_capacity, 3));
+    var storage = try EncodingStorage.initAlloc(scratch_allocator, try mul(row_capacity, 3));
     defer storage.deinit(scratch_allocator);
     return compressRowsWithStorage(output, image, layout, options, storage);
 }
@@ -723,7 +723,7 @@ test "short stored PNG rows match prepared streams without scratch allocation" {
                     .compression = .{ .level = level, .strategy = .four_byte_runs },
                 };
                 const layout = try describe(image, options);
-                var storage = try EncodingStorage.initCapacity(
+                var storage = try EncodingStorage.initAlloc(
                     allocator,
                     3 * (layout.row_bytes + 1),
                 );
@@ -766,7 +766,7 @@ test "short run PNG rows match prepared streams without scratch allocation" {
                 .compression = .{ .level = level, .strategy = .four_byte_runs },
             };
             const layout = try describe(image, options);
-            var storage = try EncodingStorage.initCapacity(allocator, 3 * (layout.row_bytes + 1));
+            var storage = try EncodingStorage.initAlloc(allocator, 3 * (layout.row_bytes + 1));
             defer storage.deinit(allocator);
             var direct_bytes: [300]u8 = undefined;
             var streamed_bytes: [300]u8 = undefined;

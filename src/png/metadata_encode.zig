@@ -426,7 +426,7 @@ fn compress(
 ) Error!void {
     switch (mode) {
         .allocator => |allocator| {
-            var storage = try EncodingStorage.initCapacity(allocator, 0);
+            var storage = try EncodingStorage.initAlloc(allocator, 0);
             defer storage.deinit(allocator);
             try encoding_workspace.beginStream(storage, compression);
             try encoding_workspace.writeStream(storage, output, source);
@@ -504,7 +504,7 @@ test "PNG metadata writes retained streams once and replays drained streams" {
             .reservations = 2,
         },
     };
-    var workspace = try EncodingStorage.initCapacity(std.testing.allocator, 0);
+    var workspace = try EncodingStorage.initAlloc(std.testing.allocator, 0);
     defer workspace.deinit(std.testing.allocator);
     inline for (controls) |control| {
         const prepared = try prepare(
@@ -570,7 +570,7 @@ test "prepared compressed text bounds a stream ending at a complete slab" {
     const buffer = try allocator.alloc(u8, capacity + 2);
     defer allocator.free(buffer);
     @memset(buffer, 0xa5);
-    var workspace = try EncodingStorage.initCapacity(allocator, 0);
+    var workspace = try EncodingStorage.initAlloc(allocator, 0);
     defer workspace.deinit(allocator);
     const used = try prepared.writeInto(buffer[1..][0..capacity], workspace, .{ .level = 0 });
     try std.testing.expect(used <= capacity);
@@ -601,7 +601,7 @@ test "prepared compressed text bounds a stream ending at a complete slab" {
         .metadata = metadata_value,
     };
     const requirements = try test_encoding.requirements(image, options);
-    var image_workspace = try EncodingStorage.initCapacity(
+    var image_workspace = try EncodingStorage.initAlloc(
         allocator,
         requirements.workspace_extra_bytes,
     );
@@ -630,7 +630,7 @@ test "prepared compressed text bounds a stream ending at a complete slab" {
         .metadata = metadata_value,
     };
     const animation_requirements = try apng.requirements(animation_image, animation_options);
-    var animation_workspace = try EncodingStorage.initCapacity(
+    var animation_workspace = try EncodingStorage.initAlloc(
         allocator,
         animation_requirements.workspace_extra_bytes,
     );
@@ -959,7 +959,7 @@ test "prepared metadata rejects invalid compression before allocation or writes"
         .{ .keyword = "Comment", .data = "text", .compress = true },
     };
     const values = [_]MetadataInput{ .{}, .{ .gamma = 45455 }, .{ .texts = &texts } };
-    var workspace = try EncodingStorage.initCapacity(allocator, 16);
+    var workspace = try EncodingStorage.initAlloc(allocator, 16);
     defer workspace.deinit(allocator);
     var output: [512]u8 = undefined;
     for (values) |value| {

@@ -1,4 +1,5 @@
-//! Caller-owned scattered raster backing and contiguous decoder reservations.
+//! Temporary storage for PNG decoding. A workspace divides one buffer into the four parts of
+//! `Storage`. Callers that already have those parts can supply them separately.
 
 const std = @import("std");
 const Header = @import("Header.zig");
@@ -8,14 +9,18 @@ const png = @import("../png.zig");
 const Source = @import("Source.zig");
 const png_raster_vectors = @import("testdata/raster.zig");
 
-/// Caller-owned, mutually disjoint stable raster backing. No field supplies allocation authority.
-/// Keep the workspace and history at their addresses while decoding. Packed and conversion rows are
-/// scratch: used prefixes may change on failure, while unused capacity remains unchanged.
+/// Temporary buffers for decoding `u8` or `u16` samples. Use `workspace.storage` or supply all four
+/// fields separately. Size them with [requirements](#wingman.png.decode.requirements) using the
+/// full source header, even for a crop.
+///
+/// Keep each part at a stable address, separate from the others, the encoded bytes and the output.
+/// Use one operation at a time. Errors can change the working rows even when the destination is
+/// preserved. Unused row capacity stays unchanged.
 pub fn Storage(comptime Sample: type) type {
     return struct {
         /// Existing DEFLATE workspace constructed at its final address.
         workspace: *deflate.decode.Workspace,
-        /// At least the generic dependency's 32 KiB history requirement.
+        /// At least 32 KiB for copying previously decompressed bytes.
         history: []u8,
         /// Two packed full-width filter rows, as reported by requirements.
         packed_rows: []u8,
@@ -24,9 +29,16 @@ pub fn Storage(comptime Sample: type) type {
     };
 }
 
-/// One contiguous reservation for complete-source decoding, regions or rows. It supplies native
-/// DEFLATE state, history, two packed rows and a converted RGBA row. Output and any selected Adam7
-/// row reconstruction remain separate. Copies borrow the same backing; serialize its use.
+/// Reusable temporary storage for a complete image, a crop or a row reader. Choose `u8` or `u16` to
+/// match the output samples. The destination and any Adam7 row reconstruction buffer are separate.
+///
+/// Use `byteCount(header)` and `initBuffer(backing, header)` to borrow a buffer. Release that
+/// buffer yourself. Alternatively, `initAlloc(allocator, header)` allocates the buffer for you.
+/// Only this second form needs `deinit(allocator)`.
+///
+/// Pass `storage` to the decoder. Copies share the same `allocation`. Keep it at a stable address
+/// and finish one operation before reusing it. A different image must fit each individual part,
+/// including both full-width packed rows and the converted row.
 pub fn Workspace(comptime Sample: type) type {
     if (Sample != u8 and Sample != u16) @compileError("PNG output samples must be u8 or u16");
     return struct {
@@ -43,8 +55,8 @@ pub fn Workspace(comptime Sample: type) type {
             WorkspaceTooSmall,
         };
 
-        /// Checked byte-aligned capacity, including worst-case native-state and sample padding. The
-        /// header must retain admitted geometry from Source.header or Header.fromIhdr.
+        /// Returns the required byte count including worst-case alignment padding. Use the complete
+        /// header from `Source.header` or `Header.fromIhdr`, even when decoding a rectangle.
         pub fn byteCount(header: Header) Error!usize {
             const required = try raster.requirements(Sample, header);
             var bytes: usize = @sizeOf(
@@ -61,10 +73,10 @@ pub fn Workspace(comptime Sample: type) type {
             return bytes;
         }
 
-        /// Binds caller capacity without allocating or writing it. Backing stays at its final
-        /// address and disjoint from encoded input, output and optional reconstruction storage. The
-        /// full byteCount capacity is required. Release borrowed backing yourself; deinit applies
-        /// only to initCapacity. A descriptor can be reused for any image its storage fits.
+        /// Divides a caller buffer without allocating or writing to it. Pass at least `byteCount`
+        /// bytes at their final address. Keep them separate from the input, output and
+        /// reconstruction buffer. Release the original buffer yourself. Do not call `deinit` on
+        /// this workspace.
         pub fn initBuffer(backing: []u8, header: Header) Error!Self {
             const bytes = try byteCount(header);
             if (backing.len < bytes) return error.WorkspaceTooSmall;
@@ -100,18 +112,19 @@ pub fn Workspace(comptime Sample: type) type {
 
         /// Allocates one complete reservation without retaining the allocator or initializing
         /// unused scratch. No partial owner escapes failure. Release through deinit.
-        pub fn initCapacity(allocator: std.mem.Allocator, header: Header) Error!Self {
+        pub fn initAlloc(allocator: std.mem.Allocator, header: Header) Error!Self {
             const allocation = try allocator.alloc(u8, try byteCount(header));
             return initBuffer(allocation, header) catch unreachable;
         }
 
-        /// Releases the full reservation created with this allocator after every borrow ends.
+        /// Frees the buffer obtained from `initAlloc`. Call once with the same allocator after
+        /// all uses of the storage have ended. This invalidates all copies of the workspace.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.allocation);
             self.* = undefined;
         }
 
-        test initCapacity {
+        test initAlloc {
             const allocator = std.testing.allocator;
             const bytes = try png.encode.alloc(
                 allocator,
@@ -120,7 +133,7 @@ pub fn Workspace(comptime Sample: type) type {
             );
             defer allocator.free(bytes);
             const image = try png.Source.open(bytes, .{});
-            var workspace = try initCapacity(allocator, image.header());
+            var workspace = try initAlloc(allocator, image.header());
             defer workspace.deinit(allocator);
             var output: [4]Sample = undefined;
             const result = try image.decodeRgbaInto(
@@ -172,7 +185,7 @@ pub fn Workspace(comptime Sample: type) type {
             }
             try std.testing.expectError(
                 error.OutOfMemory,
-                initCapacity(std.testing.failing_allocator, header),
+                initAlloc(std.testing.failing_allocator, header),
             );
         }
     };

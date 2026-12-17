@@ -1,4 +1,8 @@
-//! CRC-admitted APNG structure and frame-local compressed sources.
+//! Inspect an animated PNG before decoding any pixels. Call
+//! [open](#wingman.png.AnimationSource.open) and walk the rectangles with
+//! [frames](#wingman.png.AnimationSource.frames). A still viewer sees `default_image`. Check
+//! `default_is_frame` to tell whether playback starts with that picture. Keep the complete PNG
+//! alive and unchanged while using this view, its iterators or frame images.
 
 const std = @import("std");
 const png_animation_vectors = @import("testdata/animation.zig");
@@ -10,7 +14,8 @@ const Limits = @import("Limits.zig");
 const FrameControl = @import("FrameControl.zig");
 const animation = @import("animation.zig");
 
-/// PNG structure, APNG control and configured resource failures during source admission.
+/// A still PNG gives `NotAnimatedPng`. Inconsistent animation controls give `InvalidApng`.
+/// `FrameLimitExceeded` means the declared frame count exceeds the configured limit.
 pub const Error = format.Error || error{
     OutputTooSmall,
     NotAnimatedPng,
@@ -19,9 +24,10 @@ pub const Error = format.Error || error{
 };
 const AnimationSource = @This();
 
-/// Admitted canvas geometry, color layout, metadata presence and default IDAT stream.
+/// Full canvas with the default image data. A separate poster never supplies a background for the
+/// animation.
 default_image: SourceImage,
-/// Exactly this many fcTL records and framed compressed streams occur.
+/// Number of frames in one play, excluding a separate poster.
 frame_count: u32,
 /// Zero loops indefinitely; a finite count leaves the last displayed frame in place.
 play_count: u32,
@@ -36,10 +42,11 @@ filtered_bytes: usize,
 /// Sum of compressed frame payload bytes, excluding fdAT sequence words.
 compressed_bytes: usize,
 
-/// Checks the complete PNG and animation framing before publishing a borrowed view. Sequence words
-/// start at zero and increase across fcTL/fdAT. Sequence numbers, dimensions, offsets and declared
-/// counts use PNG's 31-bit bound. Split or empty frame-data fields and intervening ancillary chunks
-/// remain admissible. Optional metadata is exposed without applying profiles or aspect.
+/// Checks the PNG structure, checksums, frame counts and rectangles without allocating. Frame
+/// controls (fcTL) and frame data (fdAT) share one sequence starting at zero. The frame count, play
+/// count, sequence numbers, dimensions and offsets use PNG's 31-bit range. A frame can span several
+/// data chunks, including empty payloads and intervening ancillary records. Use
+/// [alloc](#wingman.png.decode.animation.alloc) to check the compressed pixels.
 pub fn open(source: []const u8, options: Options) Error!AnimationSource {
     try format.admitWork(options.limits, source.len);
     const default_image = try SourceImage.open(
@@ -150,7 +157,8 @@ pub fn open(source: []const u8, options: Options) Error!AnimationSource {
     };
 }
 
-/// Replays frames in source order without allocating or concatenating compressed data.
+/// Returns a fresh iterator for one play. Each frame borrows its compressed data directly from the
+/// file. A separate poster is skipped.
 pub fn frames(self: AnimationSource) Iterator {
     return .{
         .chunks = .{ .source = self.default_image.image_data.source },
@@ -181,7 +189,7 @@ fn frameImage(
     return frame;
 }
 
-/// Small replay cursor over an immutable admitted animation; no inflater or pixels are retained.
+/// Walks the frames in file order. Let `next` manage the cursor and pending frame data.
 pub const Iterator = struct {
     /// Checked source cursor; mutate it only through `next`.
     chunks: ChunkIterator,
@@ -194,8 +202,8 @@ pub const Iterator = struct {
     /// Borrowed payload spans of the pending control.
     data: ?ImageData = null,
 
-    /// Borrows the next frame, or null after the declared frames. AnimationSource admission has
-    /// proved control/geometry/range invariants; no new syntax or pixel promise is made.
+    /// Returns the next rectangle or null after the last frame. Earlier frames still refer to the
+    /// same unchanged PNG. Iteration never decodes pixels.
     pub fn next(self: *Iterator) ?Frame {
         while (self.chunks.next()) |chunk| {
             if (std.mem.eql(u8, chunk.kind, "fcTL")) {
@@ -251,7 +259,8 @@ pub const Iterator = struct {
     }
 };
 
-/// Bounded structural policy, without pixel allocation or entropy validity claims.
+/// Limits on the file, canvas and frame count during inspection. Pixel decoding has its own
+/// [options](#wingman.png.decode.animation.Options).
 pub const Options = struct {
     /// Maximum complete source bytes, including excluded poster data and ancillary records. The
     /// default permits any source length representable by usize.
@@ -264,7 +273,8 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// Checked frame control and a borrowed stream for its independently compressed local raster.
+/// One frame in the file. Decode `image` for just this rectangle. To display it in context, use the
+/// player on a decoded [Animation](#wingman.png.Animation).
 pub const Frame = struct {
     /// Zero-based frame ordinal.
     index: u32,

@@ -164,7 +164,7 @@ even when the profile has no useful color data.
 
 ## Expand a profile from PNG
 
-A PNG picture stores a profile name and compressed
+A [PNG picture](png-metadata.md#embedded-profiles-and-camera-settings) stores a profile name and compressed
 bytes in an iCCP chunk. Read `details.icc_profile` to get the optional record.
 Its `name` identifies the profile and its `data` holds a zlib stream. Use
 `expandInto` to get the uncompressed bytes.

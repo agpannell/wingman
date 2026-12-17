@@ -1,4 +1,6 @@
-//! Owned PNG byte/word output, checked inflation and bounded transfer/replay storage.
+//! Decode the default PNG picture to red, green, blue and alpha samples. Owned results can reuse
+//! validated temporary storage. A separate scratch allocator keeps that storage temporary by
+//! replaying the rows into the output allocation.
 
 const metadata_info = @import("metadata.zig");
 const TestImage = @import("testdata/TestImage.zig");
@@ -38,16 +40,16 @@ pub const Options = struct {
     /// Largest accepted stored width or height. Zero rejects every image. PNG's 31-bit dimension
     /// bound applies independently of this caller limit.
     maximum_source_extent: u32 = default_maximum_source_extent,
-    /// Independent output, scratch, structural metadata and work admission.
+    /// Limits on output, temporary storage, chunks, metadata bytes and work.
     limits: Limits = .{},
-    /// Missing palette entries become opaque black; select `.reject` for strict ingestion.
+    /// An out-of-range index produces opaque black by default. Choose `.reject` to fail instead.
     palette_index_policy: png_format.PaletteIndexPolicy = .opaque_black,
 };
 
-/// Owned RGBA samples with no allocator, source or scratch borrow. Sample is u8 or u16. Byte output
-/// keeps high bytes of sixteen-bit source channels; native word output preserves or expands source
-/// precision. Both retain the original bit-depth and color-type declarations. Copies share one
-/// owner; release once with the producing allocator.
+/// Owned RGBA pixels in top-to-bottom row order. Use `u8` for byte samples or `u16` for native
+/// words. Byte output keeps the high byte of each 16-bit channel. Word output preserves 16-bit
+/// values and scales narrower channels to the full range. Copies share one allocation. The image
+/// retains no allocator or reference to the input or scratch storage.
 ///
 /// Both representations expose these fields:
 ///
@@ -107,8 +109,8 @@ pub fn DecodedImage(comptime Sample: type) type {
             /// Copied ancillary presence flags, without applying metadata transforms.
             metadata_presence: metadata_info.Metadata.Presence,
 
-            /// Releases words through the output allocator passed to decode.rgbaAlloc(u16, ...) and
-            /// invalidates borrows.
+            /// Releases the complete allocation with the original output allocator. All copies and
+            /// slices into the pixels become invalid.
             pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
                 allocator.free(self.allocation);
                 self.* = undefined;
@@ -118,12 +120,16 @@ pub fn DecodedImage(comptime Sample: type) type {
     };
 }
 
-/// Restores one supported PNG into owned tightly packed RGBA samples without applying color or
-/// orientation transforms. Alpha remains unassociated. Source framing, all filters, palette policy,
-/// complete filtered length and Adler checksum must validate before publication. Shared allocation
-/// authority can transfer validated byte/word storage rather than replaying rows, with its
-/// documented temporary-capacity tradeoff. Every failure releases partial owners. Source bytes
-/// remain immutable during the call.
+/// Decodes a complete PNG or the default picture of an APNG. Pass the encoded bytes directly. Keep
+/// them unchanged during the call. The returned image is independent of the input. Release it once
+/// with `image.deinit(allocator)`.
+///
+/// Choose `u8` for byte channels or `u16` to preserve 16-bit samples. Alpha stays separate from the
+/// color channels. No color profile or orientation transform is applied. The decoder checks row
+/// filters, palette policy, expanded length and the zlib checksum before returning pixels.
+///
+/// The allocator supplies temporary storage and output. When the scratch limit allows, the decoder
+/// can reuse validated storage for output to avoid another pass. Errors release partial results.
 pub fn rgbaAlloc(
     comptime Sample: type,
     allocator: std.mem.Allocator,
@@ -135,9 +141,9 @@ pub fn rgbaAlloc(
     @compileError("PNG output samples must be u8 or u16");
 }
 
-/// Uses separate output and bounded scratch allocator parameters. Explicit scratch selects row
-/// replay and disables temporary-storage transfer even when allocator handles alias. The returned
-/// image is released with output_allocator; no allocator or source borrow is retained.
+/// Decodes the same picture as `rgbaAlloc` with separate output and temporary storage. Rows are
+/// replayed into the output even if both arguments name the same allocator. All temporary storage
+/// is released before return. Release the image once with `image.deinit(output_allocator)`.
 pub fn rgbaAllocWithScratch(
     comptime Sample: type,
     output_allocator: std.mem.Allocator,
@@ -150,11 +156,12 @@ pub fn rgbaAllocWithScratch(
     @compileError("PNG output samples must be u8 or u16");
 }
 
-/// Policy for decoding into caller-owned storage. No field grants allocation authority.
+/// Controls decoding into caller storage. The default validates the entire image before writing any
+/// pixels. Use `.partial` only if you can discard the output on failure.
 pub const IntoOptions = struct {
-    /// Publication into caller output: partial can expose provisional pixels before a later
-    /// failure; transactional validates completely before replay and preserves all destination
-    /// capacity on error.
+    /// When pixels can reach the destination. The `.transactional` default validates and replays.
+    /// The `.partial` path writes in one pass, so an error can leave some pixels changed. With
+    /// Adam7 those pixels can be scattered across the image.
     pub const Publication = enum { partial, transactional };
 
     /// Maximum complete encoded source length in bytes, including unused IDAT tails.
@@ -165,16 +172,17 @@ pub const IntoOptions = struct {
     limits: Limits = .{},
     /// Missing palette indices recover as opaque black by default; `.reject` fails instead.
     palette_index_policy: png_format.PaletteIndexPolicy = .opaque_black,
-    /// Validate before writing, or explicitly permit a provisional prefix.
+    /// Validate before writing, or allow pixels to change before the final checks.
     publication: Publication = .transactional,
 };
 
-/// Restores a complete PNG to the used tightly packed RGBA prefix without allocating. Sample is u8
-/// or u16. Source and prepared backing stay live, immutable where borrowed and mutually disjoint.
-/// Transactional publication is the default and preserves the entire destination on any reported
-/// error. Explicit partial publication keeps the single-pass path and may expose provisional
-/// pixels. Success preserves spare destination capacity. No color or orientation transform is
-/// applied.
+/// Decodes the default picture into caller storage without allocating. Supply four `u8` or `u16`
+/// samples per pixel. The returned view borrows the used prefix. Spare capacity stays unchanged.
+/// Keep the input unchanged and all buffers separate until the call returns.
+///
+/// The default preserves the entire destination on error. With `.publication = .partial`, discard
+/// the output on error. Temporary storage can change in either mode. Use
+/// [Source.decodeRgbaInto](#wingman.png.Source.decodeRgbaInto) to reuse an opened source.
 pub fn rgbaInto(
     comptime Sample: type,
     source: []const u8,
@@ -4567,7 +4575,7 @@ test rgbaInto {
     const encoded = try png.encode.alloc(allocator, try png.ImageInput.rgba16(&pixels, 1, 1), .{});
     defer allocator.free(encoded);
     const image = try png.Source.open(encoded, .{});
-    var workspace = try png.decode.Workspace(u16).initCapacity(allocator, image.header());
+    var workspace = try png.decode.Workspace(u16).initAlloc(allocator, image.header());
     defer workspace.deinit(allocator);
     var output: [4]u16 = undefined;
     const result = try rgbaInto(
@@ -4601,7 +4609,7 @@ test "PNG caller output defaults to a transaction while partial publication stay
             required.samples,
             (try source.regionRequirements(Sample, rectangle, .{})).samples,
         );
-        var workspace = try png.decode.Workspace(Sample).initCapacity(allocator, source.header());
+        var workspace = try png.decode.Workspace(Sample).initAlloc(allocator, source.header());
         defer workspace.deinit(allocator);
         const destination = try allocator.alloc(Sample, required.samples + 3);
         defer allocator.free(destination);

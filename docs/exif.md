@@ -14,7 +14,7 @@ All offsets in this guide count bytes from the start of that header.
 | What you have | Where to start |
 | --- | --- |
 | An opened JPEG source | `try source.exif(.{})` returns an optional `exif.Metadata`. A second Exif segment is an error. |
-| An opened PNG source | Read `const details = try source.metadata().read(.{});`. If `details.exif_payload` is present, pass those bytes to `Metadata.open`. |
+| An opened [PNG](png-metadata.md#embedded-profiles-and-camera-settings) source | Read `const details = try source.metadata().read(.{});`. If `details.exif_payload` is present, pass those bytes to `Metadata.open`. |
 | A JPEG APP1 payload | Check for the six-byte `"Exif\x00\x00"` signature and pass the bytes after it. Exclude the JPEG marker and length. |
 | A complete classic TIFF payload | Call `try exif.Metadata.open(bytes, .{})`. No alignment or padding is required. |
 

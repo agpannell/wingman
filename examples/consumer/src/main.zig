@@ -560,7 +560,7 @@ test "APNG public frames inspect and compose into a borrowed canvas" {
 
     var animation = try png.decode.animation.alloc(u8, allocator, encoded, .{});
     defer animation.deinit(allocator);
-    var player = try png.Animation(u8).Player.initCapacity(allocator, &animation, .{});
+    var player = try png.Animation(u8).Player.initAlloc(allocator, &animation, .{});
     defer player.deinit(allocator);
     const first = player.next().?;
     const copy = first.pixels[0..8].*;

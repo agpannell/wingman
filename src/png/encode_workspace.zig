@@ -6,8 +6,12 @@ const zlib = @import("../zlib.zig");
 /// Backing allocation failure, size overflow or insufficient caller storage.
 pub const WorkspaceError = std.mem.Allocator.Error || error{ SizeOverflow, WorkspaceTooSmall };
 
-/// Native encoder reservation backed by caller storage or an allocation. Copies share the same
-/// state and must not be used concurrently. Release an allocated reservation with its allocator.
+/// Temporary storage for filtering and compression. Pass `workspace_extra_bytes` from
+/// [requirements](#wingman.png.encode.requirements) to `initBuffer(backing, extra_bytes)` to borrow
+/// a stable buffer of `workspace_bytes` bytes, or to `initAlloc(allocator, extra_bytes)` to
+/// allocate one. Only the allocated buffer needs `deinit(allocator)`. The total from
+/// `byteCount(extra_bytes)` includes `minimum_bytes` for state and alignment. Copies share the same
+/// memory. Use one at a time and keep the buffer separate from input and output.
 pub const Workspace = WorkspaceImpl(zlib.encode.StreamEncoder, zlib.encode.Workspace);
 pub const FourByteRunWorkspace = WorkspaceImpl(
     zlib.encode.four_byte_runs.StreamEncoder,
@@ -19,7 +23,7 @@ fn WorkspaceImpl(comptime EncoderType: type, comptime WorkspaceType: type) type 
         const Self = @This();
         const State = struct { encoder: EncoderType, workspace: WorkspaceType, output: [4096]u8 };
 
-        /// Complete backing span, borrowed or allocated by initCapacity. Release only an allocated
+        /// Complete backing span, borrowed or allocated by initAlloc. Release only an allocated
         /// reservation through deinit.
         allocation: []u8,
         /// Opaque native state at its final address, shared by copies; do not replace or modify it.
@@ -28,19 +32,18 @@ fn WorkspaceImpl(comptime EncoderType: type, comptime WorkspaceType: type) type 
         /// view unchanged while passing the workspace to an encoder.
         extra: []u8,
 
-        /// Byte-aligned request for the native state and its worst-case alignment padding.
+        /// Bytes for compression state and alignment before adding row storage.
         pub const minimum_bytes = @sizeOf(State) + @alignOf(State) - 1;
         pub const Error = WorkspaceError;
 
-        /// Complete single-span request for encoding and extra scratch, without allocation.
+        /// Adds `extra_bytes` to `minimum_bytes`. The result is the full backing size.
         pub fn byteCount(extra_bytes: usize) error{SizeOverflow}!usize {
             return std.math.add(usize, minimum_bytes, extra_bytes) catch error.SizeOverflow;
         }
 
-        /// Adopts caller storage without allocating or changing its contents. Keep backing at its
-        /// final address and disjoint from source/output through every use. The reported byteCount
-        /// capacity is required, including worst-case alignment. Release borrowed backing yourself;
-        /// deinit is only for reservations obtained from initCapacity.
+        /// Borrows the first `byteCount(extra_bytes)` bytes without changing their contents. Keep
+        /// the buffer at a stable address, separate from input and output. Release it yourself
+        /// after the last use. Only `initAlloc` workspaces need `deinit`.
         pub fn initBuffer(backing: []u8, extra_bytes: usize) Error!Self {
             const required = try byteCount(extra_bytes);
             if (backing.len < required) return error.WorkspaceTooSmall;
@@ -55,12 +58,12 @@ fn WorkspaceImpl(comptime EncoderType: type, comptime WorkspaceType: type) type 
 
         /// Allocates one complete final-address reservation. No allocator is retained; release it
         /// with this allocator after the last use.
-        pub fn initCapacity(allocator: std.mem.Allocator, extra_bytes: usize) Error!Self {
+        pub fn initAlloc(allocator: std.mem.Allocator, extra_bytes: usize) Error!Self {
             const allocation = try allocator.alloc(u8, try byteCount(extra_bytes));
             return initBuffer(allocation, extra_bytes) catch unreachable;
         }
 
-        /// Releases an initCapacity reservation with its creating allocator after all uses end.
+        /// Releases an initAlloc reservation with its creating allocator after all uses end.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.allocation);
             self.* = undefined;
@@ -82,7 +85,7 @@ fn WorkspaceImpl(comptime EncoderType: type, comptime WorkspaceType: type) type 
                     const prefix = 16 + residue;
                     @memset(try fixed.allocator().alloc(u8, prefix), 0x3c);
                     var tracked = std.testing.FailingAllocator.init(fixed.allocator(), .{});
-                    var storage = try initCapacity(tracked.allocator(), extra_bytes);
+                    var storage = try initAlloc(tracked.allocator(), extra_bytes);
                     try std.testing.expectEqual(1, tracked.alloc_index);
                     try std.testing.expectEqual(0, @intFromPtr(storage.state) % alignment);
                     try std.testing.expectEqual(extra_bytes, storage.extra.len);
@@ -109,11 +112,11 @@ fn WorkspaceImpl(comptime EncoderType: type, comptime WorkspaceType: type) type 
         test "PNG encoding storage refuses overflow and exhaustion before publication" {
             try std.testing.expectError(
                 error.SizeOverflow,
-                initCapacity(std.testing.failing_allocator, std.math.maxInt(usize)),
+                initAlloc(std.testing.failing_allocator, std.math.maxInt(usize)),
             );
             try std.testing.expectError(
                 error.OutOfMemory,
-                initCapacity(std.testing.failing_allocator, 0),
+                initAlloc(std.testing.failing_allocator, 0),
             );
         }
 
@@ -313,9 +316,9 @@ test "row staging drains disjoint output and matches streaming zlib" {
 
 fn testRowStaging(comptime Storage: type) !void {
     const allocator = std.testing.allocator;
-    var staged = try Storage.initCapacity(allocator, 3 * 129);
+    var staged = try Storage.initAlloc(allocator, 3 * 129);
     defer staged.deinit(allocator);
-    var reference = try Workspace.initCapacity(allocator, 3 * 129);
+    var reference = try Workspace.initAlloc(allocator, 3 * 129);
     defer reference.deinit(allocator);
     var source: [4128]u8 = undefined;
     for (&source, 0..) |*byte, index| byte.* = @truncate(index * 73 + index / 17);
@@ -368,9 +371,9 @@ test "wide row staging repeatedly drains a full deflate block" {
 
 fn testWideRowDrain(comptime Storage: type) !void {
     const allocator = std.testing.allocator;
-    var staged = try Storage.initCapacity(allocator, 3 * 129);
+    var staged = try Storage.initAlloc(allocator, 3 * 129);
     defer staged.deinit(allocator);
-    var reference = try Workspace.initCapacity(allocator, 3 * 129);
+    var reference = try Workspace.initAlloc(allocator, 3 * 129);
     defer reference.deinit(allocator);
     const batch = wideRowBatchBuffer(staged) orelse return error.SkipZigTest;
     const prefix = try allocator.alloc(u8, 65500);
@@ -406,7 +409,7 @@ fn testWideRowDrain(comptime Storage: type) !void {
 
 test "compact stream validates general compression before translating its mode" {
     const allocator = std.testing.allocator;
-    var compact = try FourByteRunWorkspace.initCapacity(allocator, 0);
+    var compact = try FourByteRunWorkspace.initAlloc(allocator, 0);
     defer compact.deinit(allocator);
     const invalid = [_]zlib.encode.Compression{
         .{ .level = 10, .strategy = .four_byte_runs },
@@ -421,7 +424,7 @@ test "compact stream validates general compression before translating its mode" 
         try std.testing.expect(std.mem.allEqual(u8, compact.allocation, 0xa5));
     }
 
-    var full = try Workspace.initCapacity(allocator, 0);
+    var full = try Workspace.initAlloc(allocator, 0);
     defer full.deinit(allocator);
     var source: [512]u8 = undefined;
     for (&source, 0..) |*byte, i| byte.* = @truncate(i % 4);

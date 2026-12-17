@@ -8,7 +8,9 @@ const expandRgb8InPlace = RgbaConverter.expandRgb8InPlace;
 
 pub const Error = png_format.Error;
 
-/// Scanline filter choice, independent of DEFLATE compression.
+/// A reversible step before compression. Predicting a byte from its neighbors can turn a smooth
+/// gradient into a run of small differences. Missing neighbors count as zero. For packed pixels
+/// below eight bits, the left neighbor is the preceding byte.
 pub const Filter = union(enum) {
     /// One PNG byte predictor; its integer is the emitted scanline selector.
     pub const Type = enum(u8) {
@@ -20,7 +22,8 @@ pub const Filter = union(enum) {
         up = 2,
         /// Subtract the floor average of left and up.
         average = 3,
-        /// Subtract PNG's nearest left/up/upper-left predictor with specified tie order.
+        /// Predict left + up − upper left. Subtract whichever of those three neighbors is closest
+        /// to that prediction, preferring left, then up, then upper left on ties.
         paeth = 4,
     };
 

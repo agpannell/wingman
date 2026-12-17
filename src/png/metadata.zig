@@ -1,4 +1,6 @@
-//! Borrowed PNG metadata declarations and explicit bounded payload expansion.
+//! Read picture attributes and text from a PNG. The file reader records which chunks it saw. The
+//! metadata reader checks their fields. Callers supply separate space to expand compressed text and
+//! color profiles, so inspecting a file never requires allocating their decoded size.
 
 const SourceImage = @import("Source.zig");
 const owned_decode = @import("image_decode.zig");
@@ -10,8 +12,14 @@ const png = @import("../png.zig");
 const deflate = @import("../deflate.zig");
 const zlib = @import("../zlib.zig");
 
-/// Checked selected metadata records. Absent records are null; optional payload slices borrow the
-/// original source, which must remain live and unchanged while those slices are used.
+/// Optional picture attributes such as pixel density, color information and camera data. Start with
+/// [Source.metadata](#wingman.png.Source.metadata). Use [read](#wingman.png.Metadata.Reader.read)
+/// for these fields and [texts](#wingman.png.Metadata.Reader.texts) for captions and other text
+/// records.
+///
+/// Absent attributes are null. Numbers and fixed arrays are copies. Slices borrow the original PNG
+/// bytes, which must stay alive and unchanged until the last use. Reading these attributes leaves
+/// the pixels unchanged. For writing, use [Input](#wingman.png.Metadata.Input).
 pub const Metadata = struct {
     /// Raw image gamma multiplied by 100000; nonzero when present.
     gamma: ?u32 = null,
@@ -36,8 +44,9 @@ pub const Metadata = struct {
     /// Animation control declaration; no frames have been decoded or composed.
     animation: ?AnimationInfo = null,
 
-    /// Reports declared precedence cICP > iCCP > sRGB > cHRM/gAMA. A consumer that cannot interpret
-    /// a declaration chooses its own supported fallback.
+    /// Returns the first available declaration in this order, cICP, ICC profile, sRGB, then
+    /// chromaticities or gamma. Returns `.unspecified` if all are absent. The caller decides which
+    /// declarations it can interpret and whether to convert the pixels.
     pub fn colorSource(self: Metadata) ColorSource {
         if (self.cicp != null) return .cicp;
         if (self.icc_profile != null) return .icc;
@@ -46,18 +55,20 @@ pub const Metadata = struct {
         return .unspecified;
     }
 
-    /// Selected metadata, bounded expansion and compressed-stream failures.
+    /// Invalid records, unsupported compression methods, exhausted traversal limits or expansion
+    /// failures. A short destination gives `OutputTooSmall`.
     pub const Error = deflate.decode.Error || error{
         InvalidPngMetadata,
         UnsupportedPngMetadata,
         MetadataLimitExceeded,
     };
 
-    /// Copied ancillary presence flags, without claiming that the advertised payload is valid.
+    /// Flags copied from the chunk names seen so far. A true flag does not guarantee a valid
+    /// payload. Use `Reader.read` for values and `Reader.texts` for individual text records.
     pub const Presence = struct {
         /// Embedded compressed ICC profile.
         icc_profile: bool = false,
-        /// Standard RGB rendering-intent declaration.
+        /// An sRGB rendering intent is present.
         srgb_intent: bool = false,
         /// Image gamma declaration.
         gamma: bool = false,
@@ -81,7 +92,8 @@ pub const Metadata = struct {
         animation: bool = false,
     };
 
-    /// Independent metadata traversal/borrow limits; expanded bytes are bounded by destinations.
+    /// Limits for one `read` or one text iterator. Count all visited chunks but only the payload
+    /// bytes selected by that operation. Destination capacity separately bounds expansion.
     pub const Limits = struct {
         /// Maximum visited PNG chunks, including image-data chunks; defaults to 4096.
         maximum_records: usize = 4096,
@@ -89,7 +101,8 @@ pub const Metadata = struct {
         maximum_bytes: usize = 16 * 1024 * 1024,
     };
 
-    /// Raw cICP declarations; unknown primary/transfer codes stay visible without interpretation.
+    /// Color space and sample range codes from cICP. Unknown primary and transfer codes are
+    /// preserved. The application decides how to display those samples.
     pub const Cicp = struct {
         /// ITU-T H.273 primary chromaticity code point.
         primaries: u8,
@@ -101,7 +114,9 @@ pub const Metadata = struct {
         full_range: bool,
     };
 
-    /// Raw mastering-display values; chromaticities use 1/50000 and luminance 1/10000 cd/m².
+    /// Color coordinates and brightness limits of the display used to prepare the picture. Divide
+    /// coordinates by 50000 and luminance by 10000 to get xy values and cd/m² respectively. This
+    /// declaration requires `cicp`.
     pub const MasteringDisplay = struct {
         /// Three xy pairs in encoded order: largest x, largest y, remaining primary (RGB normally).
         primaries: [3][2]u16,
@@ -113,7 +128,8 @@ pub const Metadata = struct {
         minimum_luminance: u32,
     };
 
-    /// Raw content-light values in 1/10000 cd/m²; zero means unknown/not calculable.
+    /// Peak brightness of a pixel and of a whole frame averaged across its pixels. Divide by 10000
+    /// for cd/m². Zero denotes an unknown or unavailable value.
     pub const ContentLight = struct {
         /// Maximum content light level across the complete image/animation.
         maximum_content: u32,
@@ -121,7 +137,8 @@ pub const Metadata = struct {
         maximum_frame_average: u32,
     };
 
-    /// Pixel density or aspect declaration; zero values are retained without deriving a ratio.
+    /// Pixel density when the unit is a metre, otherwise relative densities for the pixel aspect
+    /// ratio. Zero values are preserved. Check them before computing a ratio.
     pub const Physical = struct {
         /// Pixels per declared unit along X.
         x: u32,
@@ -131,7 +148,8 @@ pub const Metadata = struct {
         metres: bool,
     };
 
-    /// APNG control declaration; frame structure and entropy validity need animation admission.
+    /// Frame and play counts from acTL. Use [AnimationSource](#wingman.png.AnimationSource) to
+    /// check the frame sequence before playback.
     pub const AnimationInfo = struct {
         /// Number of frames in the animation, excluding an outside default image.
         frame_count: u32,
@@ -143,20 +161,24 @@ pub const Metadata = struct {
     /// applying a transform; the consumer interprets support and chooses any needed fallback.
     pub const ColorSource = enum { unspecified, gamma_chromaticities, srgb, icc, cicp };
 
-    /// Borrowed metadata reader produced by `Source.metadata()` after mandatory admission.
+    /// Created by [Source.metadata](#wingman.png.Source.metadata). The reader and returned slices
+    /// borrow the same PNG bytes. Keep them unchanged. Each query starts a fresh traversal and
+    /// needs no allocator or cleanup.
     pub const Reader = struct {
-        /// Complete admitted PNG source, retained unchanged through every payload borrow.
+        /// Complete PNG bytes borrowed from the source, including the signature.
         source: []const u8,
-        /// Admitted IHDR bit depth used to validate significant-bit records.
+        /// Stored bit depth used to check significant bit counts.
         bit_depth: u8,
-        /// Admitted IHDR color type used to validate significant-bit channel counts.
+        /// Stored color type used to check the number of channels in sBIT.
         color_type: u8,
 
-        /// Checks supported ancillary records without allocating pixels or expanding compressed
-        /// data. Color/HDR records precede PLTE/IDAT; pHYs/Exif/acTL may follow PLTE but precede
-        /// IDAT. Duplicate singleton records and malformed text framing fail only this selected
-        /// operation. iCCP and sRGB may coexist: the specification recommends against it but does
-        /// not forbid it. Uncompressed iTXt ignores its unused compression-method byte.
+        /// Checks supported attributes and text framing without decoding pixels or expanding
+        /// compressed records. Text values are available through `texts`. A failed query does not
+        /// invalidate the source or other readers.
+        ///
+        /// Each supported attribute can appear once before image data. Only density, Exif and
+        /// animation control may follow the palette. The reader accepts both iCCP and sRGB in one
+        /// file and ignores the unused compression method in uncompressed iTXt.
         pub fn read(self: Reader, limits: Limits) Error!Metadata {
             var iterator = ChunkIterator{ .source = self.source, .limits = limits };
             var result: Metadata = .{};
@@ -278,22 +300,35 @@ pub const Metadata = struct {
             return result;
         }
 
-        /// Starts an independent traversal with its own chunk and selected-payload budgets.
-        /// Returned text borrows the source. Duplicate keywords are retained because PNG permits
-        /// them.
+        test read {
+            const allocator = std.testing.allocator;
+            const input = try png.ImageInput.rgba8(&.{ 0, 0, 0, 255 }, 1, 1);
+            const bytes = try png.encode.alloc(allocator, input, .{
+                .metadata = .{ .gamma = 45455, .srgb_intent = 0 },
+            });
+            defer allocator.free(bytes);
+
+            const source = try png.Source.open(bytes, .{});
+            const details = try source.metadata().read(.{});
+            try std.testing.expectEqual(45455, details.gamma.?);
+            try std.testing.expectEqual(Metadata.ColorSource.srgb, details.colorSource());
+        }
+
+        /// Returns a fresh iterator over text records in file order. Repeated keywords are kept.
+        /// Only text payloads count against the byte limit. Other attributes are skipped.
         pub fn texts(self: Reader, limits: Limits) TextIterator {
             return .{ .chunks = .{ .source = self.source, .limits = limits } };
         }
 
-        /// Text iterator; it retains a source borrow, no allocator or expanded storage.
+        /// Walks text records without expanding them. Each result borrows the original file
+        /// independently of this iterator.
         pub const TextIterator = struct {
             /// Private bounded chunk traversal, initialized by `Reader.texts`.
             chunks: ChunkIterator,
 
-            /// Selects the next text record, or null at the end; malformed selected records fail
-            /// here. Selected-byte refusals repeat without traversal. A fresh `Reader.texts`
-            /// iterator selects another budget; previously returned text views keep their original
-            /// source lifetime.
+            /// Returns one text record or null at the end. A malformed record fails this call. A
+            /// limit error persists. Start a fresh iterator with `Reader.texts` to try another
+            /// budget. Earlier results remain valid while the PNG bytes stay unchanged.
             pub fn next(self: *TextIterator) Error!?Text {
                 while (try self.chunks.next()) |chunk| {
                     if (!isText(&chunk.name)) continue;
@@ -326,16 +361,17 @@ pub const Metadata = struct {
         };
     };
 
-    /// Borrowed iCCP name and zlib stream; the profile is not expanded or validated implicitly.
+    /// The profile name and compressed bytes from iCCP. Call `expandInto` before passing the result
+    /// to [Profile.open](#wingman.icc.Profile.open) to inspect its ICC header and tags.
     pub const CompressedProfile = struct {
         /// Checked Latin-1 PNG keyword identifying the profile.
         name: []const u8,
-        /// Borrowed complete zlib stream; keep its source live and unchanged through expansion.
+        /// Borrowed zlib bytes. Expansion checks the stream and its checksum.
         data: []const u8,
 
-        /// Expands into bounded disjoint storage with caller-reserved DEFLATE workspace. Requires
-        /// exactly one complete stream; a successful slice borrows `destination`. An error may
-        /// leave bytes in the destination modified.
+        /// Expands one complete zlib stream and returns the used prefix of `destination`. Keep the
+        /// PNG, destination and workspace separate. On error the destination may have changed. A
+        /// successful expansion leaves ICC validation to the profile reader.
         pub fn expandInto(
             self: CompressedProfile,
             destination: []u8,
@@ -345,7 +381,8 @@ pub const Metadata = struct {
         }
     };
 
-    /// One checked text record; compressed payload validation waits for explicit expansion.
+    /// One text record. If `compressed` is false, `data` already contains the checked text.
+    /// Otherwise use `expandInto`. Both paths preserve the original character encoding.
     pub const Text = struct {
         /// Checked Latin-1 PNG keyword, 1–79 bytes.
         keyword: []const u8,
@@ -357,11 +394,13 @@ pub const Metadata = struct {
         language: []const u8,
         /// Borrowed checked UTF-8 translated keyword; empty for Latin-1 records.
         translated_keyword: []const u8,
-        /// Borrowed text bytes or complete zlib stream; no terminating NUL belongs to the text.
+        /// Borrowed plain text or compressed bytes. Plain text has no terminating zero byte.
         data: []const u8,
 
-        /// Copies or expands into bounded disjoint storage, then checks NUL/UTF-8 rules. The
-        /// successful slice borrows `destination`; failure may change its contents.
+        /// Copies plain text or expands one complete zlib stream. Checks for embedded zero bytes
+        /// and validates UTF-8 when `utf8` is true. Latin-1 stays Latin-1. Keep the PNG,
+        /// destination and workspace separate. Use only the returned prefix on success. An error
+        /// can change the destination.
         pub fn expandInto(
             self: Text,
             destination: []u8,
@@ -381,7 +420,9 @@ pub const Metadata = struct {
         }
     };
 
-    /// Caller-selected ancillary records; all borrowed input stays live through encoding.
+    /// File-wide attributes for PNG and APNG encoding. Set the encoder's `metadata` option to this
+    /// value. Omit fields you do not want to write. Supply uncompressed text and ICC bytes. Keep
+    /// all borrowed inputs unchanged until encoding finishes.
     pub const Input = struct {
         /// Encoded image gamma multiplied by 100000, nonzero and at most 2^31-1.
         gamma: ?u32 = null,
@@ -407,7 +448,8 @@ pub const Metadata = struct {
         /// Ordered text records, emitted before image data; all borrowed bytes stay unchanged.
         texts: []const Input.Text = &.{},
 
-        /// One immutable Latin-1 or UTF-8 text record; identical keywords may occur more than once.
+        /// One record to write. Supply the original text bytes even when requesting compression.
+        /// The encoder keeps the order of the records and permits repeated keywords.
         pub const Text = struct {
             /// PNG Latin-1 keyword, 1–79 printable bytes with checked spacing.
             keyword: []const u8,
@@ -415,8 +457,7 @@ pub const Metadata = struct {
             data: []const u8,
             /// UTF-8 emits iTXt; Latin-1 emits tEXt or zTXt.
             encoding: enum { utf8, latin1 } = .utf8,
-            /// Compress this record using the caller-selected shared method; defaults to
-            /// uncompressed.
+            /// Use the encoder’s compression settings for this record. Defaults to plain text.
             compress: bool = false,
             /// RFC 5646 language-tag syntax for UTF-8 only; empty means unspecified. Case stays
             /// verbatim; registry membership and semantic validity remain caller concerns.

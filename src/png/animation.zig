@@ -1,4 +1,5 @@
-//! Owned APNG frame reconstruction and retained byte/word playback.
+//! Decode each APNG rectangle once, then draw the rectangles on a reusable canvas. A frame stores
+//! just its own pixels. The player supplies the whole picture at each step.
 
 const AnimationSource = @import("AnimationSource.zig");
 const FrameControl = @import("FrameControl.zig");
@@ -18,7 +19,7 @@ const decoder = @import("image_decode.zig");
 const Limits = @import("Limits.zig");
 const storage_module = @import("../common/allocation.zig");
 
-/// PNG structure/pixels, malformed animation framing and caller resource failures.
+/// Failures while checking the PNG, decoding its frames or reserving playback storage.
 pub const Error = decoder.ImageDecodeError || error{
     /// A static PNG has no acTL animation declaration.
     NotAnimatedPng,
@@ -28,7 +29,7 @@ pub const Error = decoder.ImageDecodeError || error{
     FrameLimitExceeded,
 };
 
-/// Source, frame, pixel and resource policy for complete animation decoding.
+/// Limits and palette handling for decoding all frames. The player's canvas has separate limits.
 pub const Options = struct {
     /// Complete encoded file size, independent of selected frames and decoded samples.
     maximum_encoded_bytes: usize = std.math.maxInt(usize),
@@ -45,9 +46,10 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// Decodes and validates every local frame using one allocation authority for output and scratch.
-/// Sample is u8 or u16. No source, scratch or allocator borrow survives success; release the
-/// returned animation through deinit with allocator. An excluded poster is validated separately.
+/// Decodes every frame rectangle as RGBA with `u8` or `u16` channels. A separate poster is checked
+/// and then discarded. The result owns its pixels and no longer needs the PNG bytes. Call
+/// `animation.deinit(allocator)` after releasing any players. To inspect frame controls without
+/// decoding pixels, use [AnimationSource.open](#wingman.png.AnimationSource.open).
 pub fn alloc(
     comptime Sample: type,
     allocator: std.mem.Allocator,
@@ -57,10 +59,9 @@ pub fn alloc(
     return allocWithScratch(Sample, allocator, allocator, source, options);
 }
 
-/// Prepares complete local rasters transactionally with independent call-local scratch authority.
-/// Encoded source stays immutable through admission and reconstruction. Every failure retires
-/// partial controls, samples and scratch. Output and scratch handles may alias without merging
-/// ownership.
+/// Like [alloc](#wingman.png.decode.animation.alloc), with a separate allocator for temporary
+/// decoding storage. Both allocators may be the same. Keep the PNG unchanged during the call.
+/// Failure releases partial results. On success, call `animation.deinit(output_allocator)`.
 pub fn allocWithScratch(
     comptime Sample: type,
     output_allocator: std.mem.Allocator,
@@ -71,10 +72,11 @@ pub fn allocWithScratch(
     return Animation(Sample).initialize(output_allocator, scratch_allocator, source, options);
 }
 
-/// Owns every decoded local frame, without source/scratch/allocator borrows. Preparation is
-/// transactional; no partially accepted animation is returned. Copies share the two allocations and
-/// must release them once. A Player borrows this owner at its final address until that player's
-/// last use.
+/// Owns the frame rectangles returned by [alloc](#wingman.png.decode.animation.alloc). For a full
+/// picture, call `Animation(Sample).Player.initAlloc(allocator, &animation, .{})` and advance
+/// with `player.next()`. Each result borrows the same canvas. Copy its pixels before advancing if
+/// you need to keep them. Keep the animation at a stable address and release the player before the
+/// animation. Copies of either owner share storage. Free each allocation once.
 pub fn Animation(comptime Sample: type) type {
     checkSample(Sample);
     return struct {
@@ -88,7 +90,8 @@ pub fn Animation(comptime Sample: type) type {
             pixels: []const Sample,
         };
 
-        /// Composes frames into a retained caller-visible canvas.
+        /// Draws one frame per `next` call. Schedule the next call using the returned delay. The
+        /// player neither waits nor skips frames. Leave its canvas and counters unchanged.
         pub const Player = struct {
             const PlayerType = @This();
 
@@ -111,7 +114,8 @@ pub fn Animation(comptime Sample: type) type {
             /// Most recently displayed frame, pending its selected disposal.
             previous: ?usize = null,
 
-            /// Borrows the current canvas and copies the selected display facts.
+            /// The complete picture after drawing this frame. Timing and indices are copies. Use or
+            /// copy the pixels before advancing, resetting or releasing the player.
             pub const VisibleFrame = struct {
                 /// Borrowed full-canvas row-major RGBA samples.
                 pixels: []const Sample,
@@ -123,11 +127,11 @@ pub fn Animation(comptime Sample: type) type {
                 delay: Delay,
             };
 
-            /// Reserves one canvas and the largest previous-disposal rectangle used within a play.
-            /// `animation` was produced by alloc and stays live and unchanged. Work/output refusal
-            /// and allocation failure leave the borrowed animation unchanged. The initialized
-            /// canvas is fully transparent black; its backing never grows.
-            pub fn initCapacity(
+            /// Starts with transparent black, even when the PNG includes a separate poster.
+            /// Allocates one canvas and space for the largest rectangle that must be restored. Keep
+            /// `animation` alive, unchanged and at the same address until `deinit`. A failed
+            /// reservation leaves the animation intact.
+            pub fn initAlloc(
                 allocator: std.mem.Allocator,
                 animation: *const Animation(Sample),
                 options: PlayerOptions,
@@ -171,9 +175,9 @@ pub fn Animation(comptime Sample: type) type {
                 };
             }
 
-            /// Advances one frame without allocation. Applies previous disposal, saves a required
-            /// rectangle and composes the current frame. A new play clears the canvas. Finite
-            /// completion returns null and leaves the last displayed canvas intact.
+            /// Draws the next rectangle without allocating. The previous frame's disposal runs
+            /// first within a play. Each new play starts with a clear canvas. After the last finite
+            /// play, returns null and leaves the final picture visible.
             pub fn next(self: *PlayerType) ?VisibleFrame {
                 if (self.next_frame == self.animation.frames.len) {
                     if (self.animation.play_count != 0 and self.play_index + 1 >= self.animation
@@ -235,7 +239,8 @@ pub fn Animation(comptime Sample: type) type {
                 self.previous = null;
             }
 
-            /// Releases the sole composition allocation; the borrowed animation remains owned.
+            /// Frees the canvas and backup using the allocator passed to `initAlloc`. The
+            /// animation can still be used to start another player.
             pub fn deinit(self: *PlayerType, allocator: std.mem.Allocator) void {
                 allocator.free(self.allocation);
                 self.* = undefined;
@@ -422,8 +427,7 @@ pub fn Animation(comptime Sample: type) type {
             };
         }
 
-        /// Releases both owners through their initialization allocator, invalidating all frames and
-        /// any Player borrow. Retire those players before this call.
+        /// Frees the frames and pixels using the output allocator. Release all players first.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.pixels_allocation);
             allocator.free(self.frames_allocation);
@@ -432,11 +436,10 @@ pub fn Animation(comptime Sample: type) type {
     };
 }
 
-/// Initialization policy for retained composition; ordinary advancement allocates nothing.
+/// Limits for the player's own storage and work. Advancing needs no more allocations.
 const PlayerOptions = struct {
-    /// Canvas plus largest previous-disposal backup are admitted as owned output. Work units are
-    /// four canvas-component visits plus 32 per largest frame pixel. This bounds clear, rectangle
-    /// restore/save and composition visits, not elapsed time.
+    /// Output includes the canvas and the largest rectangle saved for restoration. Work units equal
+    /// four times the canvas pixel count plus 32 times the largest frame pixel count.
     limits: Limits = .{},
 };
 
@@ -568,7 +571,7 @@ fn expectPlayback(
         frames,
     ) |actual, expected| try std.testing.expectEqualSlices(Sample, expected, actual.pixels);
     var authority = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    var player = try Animation(Sample).Player.initCapacity(authority.allocator(), &animation, .{});
+    var player = try Animation(Sample).Player.initAlloc(authority.allocator(), &animation, .{});
     defer player.deinit(authority.allocator());
     const address = player.canvas.ptr;
     const allocation_count = authority.alloc_index;
@@ -759,7 +762,7 @@ test "APNG Pillow producer matches independently composed opaque canvases" {
     try std.testing.expectEqual(Disposal.previous, animation.frames[1].control.dispose);
     try std.testing.expectEqual(Disposal.background, animation.frames[2].control.dispose);
     try std.testing.expectEqual(Blend.over, animation.frames[1].control.blend);
-    var player = try Animation(u8).Player.initCapacity(std.testing.allocator, &animation, .{});
+    var player = try Animation(u8).Player.initAlloc(std.testing.allocator, &animation, .{});
     defer player.deinit(std.testing.allocator);
     for (
         png_animation_vectors.pillow_writer_canvases,
@@ -790,7 +793,7 @@ test "APNG one frame accepts the integer play boundary and leaves final disposal
         .{ .maximum_frames = 1 },
     );
     defer animation.deinit(std.testing.allocator);
-    var player = try Animation(u8).Player.initCapacity(std.testing.allocator, &animation, .{});
+    var player = try Animation(u8).Player.initAlloc(std.testing.allocator, &animation, .{});
     defer player.deinit(std.testing.allocator);
     try std.testing.expectEqual(0, player.backup.len);
     try std.testing.expectEqualSlices(
@@ -887,7 +890,7 @@ test "APNG count metadata work output and scratch policies admit exact boundarie
         error.WorkBudgetExceeded,
         Animation(
             u8,
-        ).Player.initCapacity(
+        ).Player.initAlloc(
             denied,
             &animation,
             .{ .limits = .{ .maximum_work_units = player_work - 1 } },
@@ -897,11 +900,11 @@ test "APNG count metadata work output and scratch policies admit exact boundarie
         error.OutputBudgetExceeded,
         Animation(
             u8,
-        ).Player.initCapacity(denied, &animation, .{ .limits = .{ .maximum_output_bytes = 19 } }),
+        ).Player.initAlloc(denied, &animation, .{ .limits = .{ .maximum_output_bytes = 19 } }),
     );
     var player = try Animation(
         u8,
-    ).Player.initCapacity(
+    ).Player.initAlloc(
         std.testing.allocator,
         &animation,
         .{
@@ -995,7 +998,7 @@ test "APNG retained owners restore bounded backing after playback and exhaustion
                         );
                         if (Animation(
                             Sample,
-                        ).Player.initCapacity(failing.allocator(), &animation, .{})) |prepared| {
+                        ).Player.initAlloc(failing.allocator(), &animation, .{})) |prepared| {
                             var player = prepared;
                             const live = fixed.end_index;
                             const requests = failing.alloc_index;
@@ -1084,7 +1087,7 @@ test "APNG final previous disposal needs only canvas storage across plays and co
         var tracked: std.testing.FailingAllocator = .init(fixed.allocator(), .{});
         var player = try Animation(
             Sample,
-        ).Player.initCapacity(
+        ).Player.initAlloc(
             tracked.allocator(),
             &animation,
             .{ .limits = .{ .maximum_output_bytes = canvas_bytes, .maximum_work_units = 72 } },
@@ -1129,7 +1132,7 @@ test "APNG final previous disposal needs only canvas storage across plays and co
             error.OutputBudgetExceeded,
             Animation(
                 Sample,
-            ).Player.initCapacity(
+            ).Player.initAlloc(
                 denied.allocator(),
                 &animation,
                 .{ .limits = .{ .maximum_output_bytes = canvas_bytes - 1 } },
@@ -1145,7 +1148,7 @@ test "APNG word playback restores exact padded backing and rejects one byte less
     defer allocator.free(source);
     var animation = try allocWithScratch(u16, allocator, allocator, source, .{});
     defer animation.deinit(allocator);
-    var reference = try Animation(u16).Player.initCapacity(allocator, &animation, .{});
+    var reference = try Animation(u16).Player.initAlloc(allocator, &animation, .{});
     defer reference.deinit(allocator);
     // Independent fixture geometry: 2x2 RGBA canvas and one 1x1 interior PREVIOUS rectangle.
     try std.testing.expectEqual(16, reference.canvas.len);
@@ -1171,7 +1174,7 @@ test "APNG word playback restores exact padded backing and rejects one byte less
             var succeeded = false;
             if (Animation(
                 u16,
-            ).Player.initCapacity(
+            ).Player.initAlloc(
                 failing.allocator(),
                 &animation,
                 .{ .limits = .{ .maximum_output_bytes = logical } },
@@ -1209,7 +1212,7 @@ test "APNG word playback restores exact padded backing and rejects one byte less
             error.OutOfMemory,
             Animation(
                 u16,
-            ).Player.initCapacity(
+            ).Player.initAlloc(
                 failing.allocator(),
                 &animation,
                 .{ .limits = .{ .maximum_output_bytes = logical } },
@@ -1224,7 +1227,7 @@ fn testInitialize(comptime Sample: type) fn (std.mem.Allocator, []const u8) anye
         fn run(allocator: std.mem.Allocator, source: []const u8) !void {
             var animation = try allocWithScratch(Sample, allocator, allocator, source, .{});
             defer animation.deinit(allocator);
-            var player = try Animation(Sample).Player.initCapacity(allocator, &animation, .{});
+            var player = try Animation(Sample).Player.initAlloc(allocator, &animation, .{});
             defer player.deinit(allocator);
             _ = player.next();
         }
@@ -1437,7 +1440,7 @@ test "APNG endless playback clears every new play and copied output outlives sou
     );
     std.testing.allocator.free(source);
     defer animation.deinit(std.testing.allocator);
-    var player = try Animation(u16).Player.initCapacity(std.testing.allocator, &animation, .{});
+    var player = try Animation(u16).Player.initAlloc(std.testing.allocator, &animation, .{});
     defer player.deinit(std.testing.allocator);
     for (0..4) |play| {
         for (png_animation_vectors.outside16_canvases) |expected| {
@@ -1518,7 +1521,7 @@ test "PNG palette recovery covers APNG local frames excluded posters and opaque 
             for (
                 animation.frames[1..],
             ) |frame| try std.testing.expectEqualSlices(Sample, black, frame.pixels);
-            var player = try Animation(Sample).Player.initCapacity(allocator, &animation, .{});
+            var player = try Animation(Sample).Player.initAlloc(allocator, &animation, .{});
             defer player.deinit(allocator);
             for (0..2) |_| {
                 for (0..4) |ordinal| {
@@ -1544,7 +1547,7 @@ test "PNG palette recovery covers APNG local frames excluded posters and opaque 
                     .{ .palette_index_policy = .opaque_black },
                 );
                 defer animation.deinit(backing);
-                var player = try Animation(Sample).Player.initCapacity(backing, &animation, .{});
+                var player = try Animation(Sample).Player.initAlloc(backing, &animation, .{});
                 defer player.deinit(backing);
                 while (player.next()) |_| {}
             }

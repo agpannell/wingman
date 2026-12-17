@@ -1,8 +1,14 @@
-//! PNG records pair a four-byte type name with payload bytes and a CRC checksum. Iterator reads
-//! these records from a complete encoded PNG; writeInto writes one record into caller storage.
-//! Chunk copies its name and borrows its payload. Keep borrowed bytes alive and unchanged during
-//! use. Iterator and writeInto check framing. Validator checks ordering, supported image layouts
-//! and structural limits across a PNG chunk sequence; its caller checks CRCs and byte bounds.
+//! A PNG chunk is a named record. Its length and checksum surround a four-letter name and the data
+//! it carries. A `Chunk` copies the name and borrows the data. Keep the original bytes alive and
+//! unchanged while using any copy of the data slice.
+//!
+//! Use [Source.chunks](#wingman.png.Source.chunks) on an open image or start an
+//! [Iterator](#wingman.png.Chunk.Iterator) directly to inspect individual records.
+//! [writeInto](#wingman.png.Chunk.writeInto) writes one record with its checksum.
+//!
+//! For a custom reader, [Validator](#wingman.png.Chunk.Validator) checks the sequence and image
+//! layout. The caller checks byte boundaries and checksums. Use
+//! [Source.open](#wingman.png.Source.open) to do both checks on a complete file.
 
 const std = @import("std");
 const chunks = @import("ChunkWriter.zig");
@@ -13,11 +19,10 @@ const format = @import("format.zig");
 const Crc32 = @import("../crc.zig").Crc32IsoHdlc;
 const Chunk = @This();
 
-/// Four case-sensitive alphabetic type bytes, copied from input or supplied by the caller. Writers
-/// require an uppercase third byte; iterators retain that byte as found.
+/// Four case-sensitive ASCII letters. Readers preserve the spelling. Writers require an uppercase
+/// third letter.
 name: [4]u8,
-/// Borrowed payload without length, type or CRC fields. Empty payloads are valid. The length must
-/// fit PNG's 31-bit bound when writing.
+/// Borrowed payload excluding the length, name and checksum. Some chunks such as IEND have no data.
 data: []const u8,
 
 /// True for an ancillary chunk, which a decoder may ignore when it does not recognize the type.
@@ -36,16 +41,17 @@ pub fn isSafeToCopy(self: Chunk) bool {
     return self.isAncillary() and std.ascii.isLower(self.name[3]);
 }
 
-/// Encoded length including the length, type and CRC fields. The PNG length limit and host-size
-/// overflow are checked; the chunk name is checked separately by writeInto.
+/// Returns the payload length plus 12 bytes for length, name and checksum. Returns `ChunkTooLarge`
+/// if the payload exceeds PNG's 31-bit limit or the total cannot fit in `usize`. Only `writeInto`
+/// checks the name.
 pub fn byteCount(self: Chunk) error{ChunkTooLarge}!usize {
     return chunks.byteCount(self.data.len);
 }
 
-/// Writes one complete chunk and returns the used destination prefix. Source payload and
-/// destination must be disjoint and live throughout the call. Type, length and capacity failures
-/// precede all writes; unused destination capacity is preserved. The PNG reserved bit must be clear
-/// when writing.
+/// Writes one chunk, including its length and checksum, and returns the used destination prefix.
+/// Keep the payload and destination separate. The four letters must be ASCII and the third must be
+/// uppercase. On error the entire destination stays unchanged. Success leaves any spare bytes
+/// unchanged. The caller supplies the PNG signature and arranges the records in order.
 pub fn writeInto(
     self: Chunk,
     destination: []u8,
@@ -55,17 +61,25 @@ pub fn writeInto(
     return destination[0..offset];
 }
 
-/// Iterates a complete immutable PNG byte slice without allocation. Each returned payload borrows
-/// source through its use; the iterator itself may move. Initialization checks only the signature.
-/// Each next validates one record's length, alphabetic type, bounds and CRC. IEND terminates the
-/// sequence and must end the source. No PNG chunk-order, image, metadata or unknown-critical
-/// semantics are admitted. The reader accepts a set reserved bit, as does Source.open.
+test writeInto {
+    const note: Chunk = .{ .name = "vpAg".*, .data = "abc" };
+    var buffer: [16]u8 = @splat(0);
+    const record = try note.writeInto(&buffer);
+    try std.testing.expectEqual(try note.byteCount(), record.len);
+    try std.testing.expectEqualStrings("vpAg", record[4..8]);
+    try std.testing.expectEqualStrings("abc", record[8..11]);
+    try std.testing.expectEqual(0, buffer[15]);
+}
+
+/// Walks the records of a complete PNG without allocating. [init](#wingman.png.Chunk.Iterator.init)
+/// checks the signature. Each [next](#wingman.png.Chunk.Iterator.next) checks one record's length,
+/// name, bounds and checksum. It can return unknown critical chunks and names with a lowercase
+/// third letter. Use `Source.open` for ordering and layout checks.
 ///
-/// A framing failure persists on subsequent calls; create a new iterator to retry. Null indicates
-/// IEND was accepted and remains null on subsequent calls. Earlier returned payloads remain
-/// borrowed from the unchanged source even if a later record fails.
+/// Keep the bytes unchanged through the last use of any returned payload. A later failure leaves
+/// earlier payloads available. Create a fresh iterator to retry after a failure.
 pub const Iterator = struct {
-    /// Complete encoded input borrowed by init; keep it alive and unchanged through payload use.
+    /// Complete file borrowed by `init`. Keep it alive and unchanged while using any payload.
     source: []const u8,
     /// Internal byte offset of the next record, including the eight-byte PNG signature. Only init
     /// and next may update this cursor.
@@ -82,8 +96,9 @@ pub const Iterator = struct {
         return .{ .source = source };
     }
 
-    /// Returns the next checked record, including IEND, then null. A failure publishes no record
-    /// from that call and permanently fails this iterator.
+    /// Returns one checked record. IEND must end the file and is returned like any other record.
+    /// Later calls return null. A framing or checksum error gives `InvalidPng` on this and every
+    /// subsequent call. This method does not check the contents or order of the chunks.
     pub fn next(self: *Iterator) Error!?Chunk {
         switch (self.state) {
             .done => return null,
@@ -120,24 +135,28 @@ pub const Iterator = struct {
     }
 };
 
-/// Validates PNG chunk ordering, supported layouts and structural budgets while copying header and
-/// sample-affecting declarations. Call start, optionally validateChunkHeader, then complete only
-/// after the caller accepts the chunk CRC. Validation borrows no input and allocates nothing. A
-/// failed mutating operation ends this validation; initialize a new validator before continuing.
-/// Change state only through its methods. Copied header facts remain independent of this owner.
+/// Checks chunk order, sample layout and structural limits. The caller checks the PNG signature,
+/// file size, record boundaries, checksums and end of input. No input slices are retained.
+///
+/// For each record call [start](#wingman.png.Chunk.Validator.start), optionally
+/// [validateChunkHeader](#wingman.png.Chunk.Validator.validateChunkHeader), then
+/// [complete](#wingman.png.Chunk.Validator.complete) after verifying the checksum. Call
+/// [finish](#wingman.png.Chunk.Validator.finish) after IEND for a copy of the header. If a mutating
+/// call fails, discard this validator. Leave its fields unchanged.
 pub const Validator = struct {
+    /// Malformed structure, unsupported features or exhausted record and metadata limits.
     pub const Error = format.Error;
 
-    /// Required/sample-affecting payload handling, or another chunk name. `other` includes
-    /// ancillary records and unknown critical names; payload admission rejects the latter. This
-    /// discriminator alone does not establish chunk properties.
+    /// The role selected by `start`. Only `.ihdr` and `.trns` require the full payload at
+    /// `complete`. The `.other` case includes unknown critical chunks, which fail the order and
+    /// layout checks, as well as ancillary chunks.
     pub const Kind = enum { ihdr, plte, trns, idat, iend, other };
 
     /// Complete copied geometry, present only after a checked IHDR completes.
     header: ?Header = null,
-    /// Indexed/suggested palette entries admitted by the latest completed PLTE.
+    /// Number of RGB entries in the completed PLTE, including a suggested truecolor palette.
     palette_entries: usize = 0,
-    /// Indexed alpha entries admitted by the completed tRNS, with omitted entries opaque.
+    /// Number of indexed opacity values in tRNS. Omitted entries are opaque.
     alpha_entries: usize = 0,
     /// Stored-depth grayscale transparency code; upper unused bits are ignored.
     transparent_gray: ?u16 = null,
@@ -145,7 +164,7 @@ pub const Validator = struct {
     transparent_rgb: ?[3]u16 = null,
     /// Chunks started so far, including the current unfinished record.
     record_count: usize = 0,
-    /// Ancillary payload admission, counting only up to four bytes per fdAT.
+    /// Ancillary payload bytes counted by `start`, including at most four bytes per fdAT.
     metadata_bytes: usize = 0,
     /// Copied declarations observed after each complete checked chunk.
     metadata_presence: metadata.Metadata.Presence = .{},
@@ -178,7 +197,7 @@ pub const Validator = struct {
 
     /// Structural limits enforced while validating a PNG chunk sequence.
     pub const Options = struct {
-        /// Largest admitted stored width or height; PNG's 31-bit format bound also applies.
+        /// Maximum width or height in pixels. Defaults to 4096 within the PNG 31-bit bound.
         maximum_source_extent: u32 = format.default_maximum_source_extent,
         /// Maximum visited chunks, including image-data chunks.
         maximum_records: usize = 1024 * 1024,
@@ -191,8 +210,9 @@ pub const Validator = struct {
         return .{ .options = options };
     }
 
-    /// Checks length/name and structural policy before a caller traverses payload/CRC. The returned
-    /// kind alone does not imply ordering or sample-layout admission.
+    /// Starts a record with its four-letter name and payload length in bytes. Checks name syntax
+    /// and length, counts the record and applies the metadata limit before reading the payload. The
+    /// returned kind alone does not establish that the record belongs here.
     pub fn start(self: *Validator, name: *const [4]u8, length: usize) Error!Kind {
         if (self.pending or self.ended or length > 0x7fff_ffff) return error.InvalidPng;
         for (name) |byte| if (!std.ascii.isAlphabetic(byte)) return error.InvalidPng;
@@ -229,9 +249,9 @@ pub const Validator = struct {
         return self.kind;
     }
 
-    /// Checks chunk order, declared length and layout readiness before optional provisional IDAT
-    /// reconstruction. A whole-source caller instead lets complete perform this after the chunk CRC
-    /// accepts. No metadata observations or source/table pointers are published here.
+    /// Checks the pending chunk's position, length and compatibility with the image layout. Call
+    /// this before processing a payload incrementally, for example before decompressing IDAT.
+    /// Repeated calls for the same pending chunk reuse the check. If omitted, `complete` runs it.
     pub fn validateChunkHeader(self: *Validator) Error!void {
         if (!self.pending) return error.InvalidPng;
         if (self.chunk_header_validated) return;
@@ -275,9 +295,9 @@ pub const Validator = struct {
         self.chunk_header_validated = true;
     }
 
-    /// Completes one CRC-admitted chunk, copying facts without retaining payloads. IHDR/tRNS
-    /// require their exact complete payload; other kinds need no capture here. PLTE contents stay
-    /// with the caller. Optional ancillary semantic queries stay separate.
+    /// Finishes the pending chunk after the caller verifies its checksum. Supply the entire IHDR or
+    /// tRNS payload. For every other kind an empty slice is enough. Keep any needed palette entries
+    /// yourself. This method records their count and copies header and transparency facts.
     pub fn complete(self: *Validator, captured: []const u8) Error!void {
         try self.validateChunkHeader();
         switch (self.kind) {
@@ -318,9 +338,9 @@ pub const Validator = struct {
         self.pending = false;
     }
 
-    /// Copies the accepted header after completed IEND without changing this validator's state.
-    /// Incomplete validation returns InvalidPng; this query does not end active validation. The
-    /// caller separately establishes real EOF/no trailing bytes, CRCs and pixel validity.
+    /// Returns a copy of the header after IEND. Calling too early gives `InvalidPng` without
+    /// changing the validator, so you can continue. Check for trailing bytes separately. Decoding
+    /// is still needed to verify compressed data and pixels.
     pub fn finish(self: Validator) Error!Header {
         if (self.pending or !self.ended) return error.InvalidPng;
         return self.header.?;

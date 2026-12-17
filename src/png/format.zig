@@ -258,9 +258,11 @@ pub const ColorType = enum(u8) {
     }
 };
 
-/// Caller-owned immutable row storage; the final row need not retain trailing padding.
+/// Rows of pixels in memory. Stride measures the distance between the starts of adjacent rows. Zero
+/// packs rows together. The final row needs only the pixels, even with a larger stride.
 pub const Samples = union(enum) {
-    /// Packed PNG samples: high bits first below eight, big endian at sixteen.
+    /// Rows start on byte boundaries. Put the first pixel in the high bits for depths below eight.
+    /// At depth sixteen put the high byte of each channel first.
     packed_bytes: struct {
         /// At least `(height - 1) * effective_stride + row_bytes` bytes; trailing bytes are
         /// ignored.
@@ -280,7 +282,9 @@ pub const Samples = union(enum) {
     },
 };
 
-/// Explicit tRNS choice; alpha-bearing layouts instead preserve their supplied alpha.
+/// Optional transparency for pictures without an alpha channel. A matching grayscale or RGB pixel
+/// becomes fully transparent. An indexed picture can specify partial opacity per color. Choose
+/// `.none` for layouts that already store alpha.
 pub const Transparency = union(enum) {
     /// Omit tRNS.
     none,
@@ -293,7 +297,8 @@ pub const Transparency = union(enum) {
     palette: []const u8,
 };
 
-/// Encoded traversal; both use one zlib stream with independent per-pass filter history.
+/// Choose `.none` to write rows in order or `.adam7` to build up detail in seven passes. Supply
+/// ordinary rows in either case. Each pass starts with fresh filter history.
 pub const Interlace = enum(u8) { none = 0, adam7 = 1 };
 
 /// Interpretation of indices outside an admitted, nonempty indexed palette. PNG Third Edition 13.1

@@ -1,4 +1,5 @@
-//! Suspended native zlib inflation and shared PNG pass/row reconstruction.
+//! Reconstruct PNG rows as compressed bytes arrive. Each Adam7 pass has its own row sequence and
+//! filter history. The same decoder also handles sequential images in one pass.
 
 const png_format = @import("format.zig");
 const ImageData = @import("ImageData.zig");
@@ -15,13 +16,19 @@ const ImageRegion = @import("../common/ImageRegion.zig");
 /// Independent LZ history required by the streaming zlib decoder.
 pub const history_bytes = 32768;
 
-/// Raster/framing failure, explicit backing shortage or bounded inflation policy exhaustion.
+/// Format, rectangle, resource and buffer errors shared by PNG planning and decoding.
 pub const Error = png_format.Error || ImageRegion.Error || error{
+    /// The decompression history needs at least 32768 bytes.
     HistoryTooSmall,
+    /// The two packed rows must each fit the full source width and a filter byte.
     RowsTooSmall,
+    /// The conversion row needs four samples per source pixel across the full width.
     ConversionRowTooSmall,
+    /// The encoded input exceeds the caller's byte limit.
     EncodedBudgetExceeded,
+    /// The destination lacks room for all requested RGBA samples.
     DestinationTooSmall,
+    /// An Adam7 row reader needs enough storage to reconstruct the entire selection.
     ReconstructionTooSmall,
 };
 
@@ -37,11 +44,13 @@ pub const Options = struct {
     maximum_inflate_work_units: usize = std.math.maxInt(usize),
 };
 
-/// Required caller backing for pass-local raster reconstruction, independent of selected output.
+/// Temporary storage and reconstruction work for the full source. The row sizes apply even when
+/// only a few columns are selected. For one contiguous buffer including alignment padding, use
+/// `decode.Workspace(Sample).byteCount(header)`.
 pub const Requirements = struct {
-    /// Separate generic history backing in bytes.
+    /// Bytes of decompression history, always 32768.
     history_bytes: usize,
-    /// Existing final-address generic DEFLATE workspace bytes.
+    /// Size in bytes of a DEFLATE workspace, excluding any padding needed to align it.
     workspace_bytes: usize,
     /// Two full-width packed slots, each including its filter-byte position.
     packed_rows_bytes: usize,
@@ -58,7 +67,8 @@ pub const Requirements = struct {
     reconstruction_work_units: usize,
 };
 
-/// Computes checked backing and format work from copied, immutable admitted geometry.
+/// Computes the sizes for `decode.Storage(Sample)` from a complete image or frame header. Choose
+/// `u8` or `u16` to match the output. This reads no pixels and reserves no storage.
 pub fn requirements(comptime Sample: type, header: Header) Error!Requirements {
     if (Sample != u8 and Sample != u16) @compileError("PNG output samples must be u8 or u16");
     const row_stride = std.math.add(

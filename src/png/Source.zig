@@ -1,7 +1,11 @@
-//! Read-only PNG geometry, palette and metadata declarations with borrowed encoded data. Create a
-//! complete-image view with open; APNG frame inspection also returns views with local dimensions.
-//! Keep all fields unchanged and the encoded bytes alive and unchanged while any derived view is in
-//! use. Opening checks structure and sample layout; decoding checks compressed data and pixels.
+//! A read-only view of a PNG. Use [open](#wingman.png.Source.open) to check the file structure,
+//! [header](#wingman.png.Source.header) to copy the layout and
+//! [metadata](#wingman.png.Source.metadata) to read optional attributes. Decoding checks the
+//! compressed pixels separately.
+//!
+//! Keep the fields unchanged. Every copy borrows the same encoded bytes. Keep those bytes alive and
+//! unchanged until the last use of any derived view. An APNG frame can have smaller dimensions than
+//! the canvas that contains it.
 
 const std = @import("std");
 const Limits = @import("Limits.zig");
@@ -22,6 +26,7 @@ const Header = @import("Header.zig");
 
 const Crc32 = @import("../crc.zig").Crc32IsoHdlc;
 
+/// Format and resource failures. An axis beyond the configured limit gives `InvalidPng`.
 pub const Error = format.Error;
 
 const Source = @This();
@@ -59,8 +64,8 @@ bits_per_pixel: usize,
 packed_row_bytes: usize,
 /// Exact inflated byte count across all nonempty passes, including filter bytes.
 filtered_byte_count: usize,
-/// Internal compressed-range cache; do not construct or modify it. Use chunks() for supported
-/// inspection of encoded records.
+/// Locations of compressed data managed by Wingman. Leave this field unchanged. Use `chunks()` to
+/// inspect the encoded records.
 image_data: ImageData,
 /// Chunk count for the complete containing PNG, including IEND; unchanged in frame-local views.
 record_count: usize,
@@ -70,18 +75,18 @@ metadata_bytes: usize,
 /// Copied ancillary presence flags; payload interpretation remains an explicit metadata query.
 metadata_presence: metadata_reader.Metadata.Presence = .{},
 
-/// Traverses every chunk in the complete borrowed PNG, including unknown ancillary chunks and IEND.
-/// Frame-local sources still inspect their complete containing PNG. Each iterator rechecks framing
-/// and CRCs; no pixel or optional metadata interpretation is performed. Keep encoded bytes
-/// unchanged until all returned payload borrows end.
+/// Starts a fresh [iterator](#wingman.png.Chunk.Iterator) at the first chunk of the complete file,
+/// even for a local APNG frame. Each call to `next` rechecks one record and its checksum. Unknown
+/// ancillary chunks and IEND are included. Keep the encoded bytes unchanged until the last use of
+/// the iterator and all returned payloads.
 pub fn chunks(self: Source) Chunk.Iterator {
     return Chunk.Iterator.init(self.image_data.source) catch unreachable;
 }
 
-/// Returns a reader over this image's borrowed encoded bytes without expanding compressed records.
-/// Keep those bytes unchanged while the reader or its returned records are used; the Source value
-/// itself may move or go out of scope. Reading metadata neither validates pixels nor applies a
-/// color or orientation transform.
+/// Returns a [reader](#wingman.png.Metadata.Reader) over the complete PNG. Use `read` for picture
+/// attributes and `texts` for a sequence of text records. Both borrow the encoded bytes
+/// independently of this source value. Keep the bytes unchanged through the last use of a result.
+/// Compressed text and profiles remain compressed until you request expansion.
 pub fn metadata(self: Source) metadata_reader.Metadata.Reader {
     return .{
         .source = self.image_data.source,
@@ -90,8 +95,8 @@ pub fn metadata(self: Source) metadata_reader.Metadata.Reader {
     };
 }
 
-/// Copies admitted layout/declarations without retaining encoded data or palette pointers.
-/// Structural admission remains separate from filtered bytes, zlib and sample validity.
+/// Copies the image layout and metadata flags. The result remains valid after the source bytes are
+/// released. It contains neither the palette nor metadata payloads.
 pub fn header(self: Source) Header {
     return .{
         .width = self.width,
@@ -107,8 +112,8 @@ pub fn header(self: Source) Header {
     };
 }
 
-/// Restores this admitted static/default or frame-local source into disjoint caller samples.
-/// Transactional publication is the default; partial publication must be selected explicitly.
+/// Decodes the default picture or a local frame into separate caller storage. Errors leave the
+/// destination unchanged unless you explicitly allow partial output.
 pub fn decodeRgbaInto(
     self: Source,
     comptime Sample: type,
@@ -119,8 +124,8 @@ pub fn decodeRgbaInto(
     return decoding.admittedRgbaInto(Sample, self, destination, storage, options);
 }
 
-/// Reports full-source traversal, selected output/backing and fixed/minimum work without decoding
-/// pixels. Source/metadata bytes remain borrowed and unchanged.
+/// Checks the rectangle and current source limits, then reports output size, full-width workspace
+/// needs and work estimates. The query leaves pixel validation to the decoder.
 pub fn regionRequirements(
     self: Source,
     comptime Sample: type,
@@ -130,8 +135,9 @@ pub fn regionRequirements(
     return regions.admittedRequirements(Sample, self, rectangle, options);
 }
 
-/// Publishes a complete selected crop transactionally using prepared disjoint storage. Every error
-/// preserves the destination; complete source work remains chargeable.
+/// Checks the whole image before writing the crop. An error leaves the destination unchanged. The
+/// returned pixels borrow the destination. Keep the original bytes unchanged and separate from the
+/// destination and workspace throughout both passes.
 pub fn decodeRegionInto(
     self: Source,
     comptime Sample: type,
@@ -143,9 +149,14 @@ pub fn decodeRegionInto(
     return regions.admittedInto(Sample, self, rectangle, destination, storage, options);
 }
 
-/// Starts row-by-row decoding of a selected rectangle from complete input. The row iterator borrows
-/// encoded bytes and prepared storage; each returned row borrows the destination passed to that
-/// read. Continue until null to validate the remaining input, even after the desired rows.
+/// Reads a rectangle one row at a time from this picture or local APNG frame. Size the destination
+/// and Adam7 reconstruction buffer with
+/// [regionRequirements](#wingman.png.Source.regionRequirements). Sequential images can use an empty
+/// reconstruction slice.
+///
+/// Keep the source unchanged and the buffers separate while using the reader. Each returned row
+/// borrows the destination passed to `read`. Continue until `read` returns null to check the rest
+/// of the image, even after receiving the last row of interest.
 pub fn rowReader(
     self: Source,
     comptime Sample: type,
@@ -157,8 +168,10 @@ pub fn rowReader(
     return rows.fromSource(Sample, self, rectangle, storage, reconstruction, options);
 }
 
-/// Validates complete chunk framing, CRCs, ordering and supported sample layouts. Borrows unchanged
-/// input through IEND. Zlib, filters and pixel values need decoding.
+/// Checks the signature, chunk boundaries, checksums, ordering and supported sample layout without
+/// allocating. Pass the complete PNG through IEND, with no trailing bytes. Use `.{}` for the
+/// default limits. Success leaves the compressed stream, row filters and pixel values for decoding
+/// to check.
 pub fn open(source: []const u8, options: Options) Error!Source {
     if (source.len > options.maximum_encoded_bytes) return error.EncodedBudgetExceeded;
     if (!std.mem.startsWith(u8, source, format.signature)) return error.InvalidPng;
@@ -361,7 +374,7 @@ test "admitted PNG operations enforce stricter structural limits before output" 
     const source = try png.Source.open(source_bytes, .{});
     const rectangle: ImageRegion = .{ .x = 0, .y = 0, .width = 2, .height = 2 };
     const allocator = std.testing.allocator;
-    var workspace = try png.decode.Workspace(u8).initCapacity(allocator, source.header());
+    var workspace = try png.decode.Workspace(u8).initAlloc(allocator, source.header());
     defer workspace.deinit(allocator);
     var output: [16]u8 = @splat(0xa5);
     const policies = [_]Limits{
@@ -458,4 +471,28 @@ test "admitted PNG operations enforce stricter structural limits before output" 
             .{ .publication = .partial, .maximum_source_extent = 1 },
         ),
     );
+}
+
+test "APNG row coordinates start at the frame origin before cropping" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ png_animation_vectors.rgba8, png_animation_vectors.rgba8_adam7 }) |bytes| {
+        const animation = try png.AnimationSource.open(bytes, .{});
+        var frames = animation.frames();
+        var frame = frames.next().?;
+        while (frames.next()) |next| frame = next;
+
+        // The final frame spans the bottom of the canvas. Select its right pixel.
+        try std.testing.expectEqual(1, frame.control.y);
+        const crop: ImageRegion = .{ .x = 1, .y = 0, .width = 1, .height = 1 };
+        var workspace = try png.decode.Workspace(u8).initAlloc(allocator, frame.image.header());
+        defer workspace.deinit(allocator);
+        var reconstruction: [4]u8 = undefined;
+        var reader = try frame.image.rowReader(u8, crop, workspace.storage, &reconstruction, .{});
+        var output: [4]u8 = undefined;
+        const row = (try reader.read(&output)).?;
+        try std.testing.expectEqual(1, row.x);
+        try std.testing.expectEqual(0, row.y);
+        try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 255 }, row.image.texels);
+        try std.testing.expect((try reader.read(&output)) == null);
+    }
 }

@@ -1,4 +1,5 @@
-//! PNG sample admission, static framing and native lossless encoding.
+//! Write one still PNG. The encoder checks the layout and metadata before it filters and compresses
+//! the rows. It can allocate the finished file or write into caller storage.
 
 const MetadataInput = @import("metadata.zig").Metadata.Input;
 const encoding_workspace = @import("encode_workspace.zig");
@@ -25,7 +26,8 @@ const Interlace = format.Interlace;
 
 /// Filtering, compression, traversal, metadata and resource policy for PNG writing.
 pub const Options = struct {
-    /// Scanline predictor; the default selects the lowest signed-byte score of all five filters.
+    /// A [filter](#wingman.png.encode.Filter) represents each row as differences from predicted
+    /// values. The default tries all five choices for each row.
     filter: Filter = .adaptive,
     /// Level 6 with automatic lookahead by default. A newly assigned Compression uses its own
     /// full-lookahead default unless automatic or reduced is requested.
@@ -52,15 +54,15 @@ const Layout = raster_encoding.Layout;
 const scratchByteCount = raster_encoding.scratchByteCount;
 const validateExtent = raster_encoding.validateExtent;
 
-/// Capacity requirements for one image. Output is a conservative complete PNG bound; workspace
-/// includes the padding required for any backing address. Neither is the actual compressed size or
-/// peak allocation.
+/// Storage to reserve before calling [into](#wingman.png.encode.into). The output bound can exceed
+/// the finished file size. Workspace includes enough padding for any starting address.
 pub const Requirements = struct {
     /// Required destination capacity in bytes, including metadata and selected IDAT framing.
     output_bytes: usize,
     /// Required workspace backing bytes, including state, alignment and three full-width rows.
     workspace_bytes: usize,
-    /// Extra row bytes passed to encode.Workspace.initBuffer or initCapacity.
+    /// Pass this value to `Workspace.initBuffer` or `Workspace.initAlloc`. It is already
+    /// included in `workspace_bytes`.
     workspace_extra_bytes: usize,
     /// Uncompressed zlib input bytes, including every filter selector and nonempty Adam7 row.
     filtered_bytes: usize,
@@ -73,9 +75,9 @@ const PreparedImage = struct {
     requirements: Requirements,
 };
 
-/// Computes checked output/workspace capacity without allocating or compressing. Source shape,
-/// palette indices and typed metadata are validated under options. The output bound can exceed the
-/// actual output policy; into admits the actual used byte and record counts.
+/// Checks the input, including palette indices and metadata, without allocating or compressing.
+/// Reserve the reported capacities for this image and these options. The finished PNG must fit the
+/// output and record limits even when this query succeeds.
 pub fn requirements(image: ImageInput, options: Options) Error!Requirements {
     return (try prepareImage(image, options)).requirements;
 }
@@ -89,7 +91,7 @@ fn prepareImage(image: ImageInput, options: Options) Error!PreparedImage {
     };
     const layout = try admitImage(image, policy, options.limits);
 
-    // Raster admission has already charged its share of the shared limits.
+    // Leave metadata only the budget remaining after the image rows and required chunks.
     var metadata_limits = options.limits;
     metadata_limits.maximum_records -= layout.minimum_records;
     metadata_limits.maximum_metadata_bytes -= layout.base_metadata_bytes;
@@ -141,12 +143,12 @@ fn prepareWithAdmission(
     };
 }
 
-/// Encodes once into prepared caller capacity, returning only the complete used PNG prefix. Reserve
-/// requirements capacities and keep image/metadata, workspace and output disjoint. The returned
-/// slice borrows destination; no input or workspace borrow survives the call. No allocation occurs.
-/// Capacity/backing refusals precede writes; later errors may leave an unpublished prefix. Success
-/// preserves unused output and backing. Actual encoded size and record counts, rather than
-/// conservative bounds, enforce options.limits.
+/// Writes a PNG without allocating. Use [requirements](#wingman.png.encode.requirements) to size
+/// both buffers. Keep the input, metadata, workspace and destination separate. A short destination
+/// or workspace fails before any writes. Later errors can leave partial output.
+///
+/// On success, save only the returned prefix of `destination`. The remaining bytes are unchanged.
+/// The workspace can be reused immediately.
 pub fn into(
     image: ImageInput,
     destination: []u8,
@@ -186,20 +188,23 @@ pub fn into(
     return output[0..offset];
 }
 
-/// Encodes an owned PNG, borrowing one allocator for output and scratch. May reserve bounded output
-/// before its exact size is known, then shrink or encode again into exact capacity. The temporary
-/// reservation counts against scratch limits; actual output is admitted before return. No allocator
-/// is retained. Release the returned complete PNG with the same allocator.
+/// Returns a complete PNG. Free it with `allocator.free(bytes)`. The same allocator supplies
+/// temporary storage. Use [allocWithScratch](#wingman.png.encode.allocWithScratch) to separate
+/// these allocations.
+///
+/// The encoder can reserve an upper bound within the scratch budget and shrink it to the actual
+/// length. If shrinking fails, it releases that reservation and encodes again.
 pub fn alloc(allocator: std.mem.Allocator, image: ImageInput, options: Options) Error![]u8 {
     var retained: [4096]u8 = undefined;
     return encodeAllocRetained(allocator, allocator, image, options, &retained, true);
 }
 
-/// Encodes source samples into an owned PNG using separate output and scratch allocators. Palette
-/// and transparency precede IDAT; no color or orientation metadata is inferred. Shape and resource
-/// checks precede scratch allocation; exact output size is admitted before output allocation. The
-/// result borrows neither source nor scratch. Free it with output_allocator; neither allocator is
-/// retained.
+/// Measures the file before allocating the result with `output_allocator`. The encoder keeps up to
+/// 4 KiB of compressed pixel data to avoid repeating compression on small pictures.
+/// [allocWithRetention](#wingman.png.encode.allocWithRetention) lets you choose that capacity.
+///
+/// Release the result with `output_allocator`. Temporary allocations from `scratch_allocator` are
+/// released before return. The PNG is independent of the input and temporary storage.
 pub fn allocWithScratch(
     output_allocator: std.mem.Allocator,
     scratch_allocator: std.mem.Allocator,
@@ -262,14 +267,14 @@ fn emitProvisional(
     scratch_allocator: std.mem.Allocator,
 ) Error!usize {
     if (options.compression.strategy == .four_byte_runs) {
-        var workspace = try encoding_workspace.FourByteRunWorkspace.initCapacity(
+        var workspace = try encoding_workspace.FourByteRunWorkspace.initAlloc(
             scratch_allocator,
             prepared.requirements.workspace_extra_bytes,
         );
         defer workspace.deinit(scratch_allocator);
         return emitProvisionalWithStorage(output, image, options, prepared, workspace);
     }
-    var workspace = try EncoderWorkspace.initCapacity(
+    var workspace = try EncoderWorkspace.initAlloc(
         scratch_allocator,
         prepared.requirements.workspace_extra_bytes,
     );
@@ -1580,7 +1585,7 @@ test into {
         .samples = .{ .packed_bytes = .{ .bytes = &pixels } },
     };
     const required = try requirements(image, .{});
-    var workspace = try EncoderWorkspace.initCapacity(allocator, required.workspace_extra_bytes);
+    var workspace = try EncoderWorkspace.initAlloc(allocator, required.workspace_extra_bytes);
     defer workspace.deinit(allocator);
     const output = try allocator.alloc(u8, required.output_bytes);
     defer allocator.free(output);
@@ -1766,7 +1771,7 @@ test "PNG streamed bound covers split Up rows and final blocks after exact slabs
                 const owned = try alloc(allocator, image, options);
                 defer allocator.free(owned);
                 try std.testing.expect(owned.len <= required.output_bytes);
-                var workspace = try EncoderWorkspace.initCapacity(
+                var workspace = try EncoderWorkspace.initAlloc(
                     allocator,
                     required.workspace_extra_bytes,
                 );

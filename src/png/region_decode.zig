@@ -1,4 +1,5 @@
-//! Selected PNG geometry, backing/work requirements and transactional crop decoding.
+//! A crop selects which pixels to keep. The decoder still reconstructs every source row so that
+//! filters, palette indices and the compressed stream are checked outside the crop too.
 
 const std = @import("std");
 const png_format = @import("format.zig");
@@ -13,10 +14,13 @@ const deflate = @import("../deflate.zig");
 const png_palette_vectors = @import("testdata/palette.zig");
 const png_raster_vectors = @import("testdata/raster.zig");
 
+/// Format, budget, rectangle and buffer errors for decoding into caller storage. Only a row reader
+/// can report `RowReaderCanceled`.
 pub const Error = raster.Error || error{RowReaderCanceled};
 const Storage = decode_backing.Storage;
 
-/// Independent complete source admission and selected output/work policy.
+/// Limits for a crop or row reader. The source limits apply to the whole file and canvas. The pixel
+/// and output byte limits apply to the selected rectangle.
 pub const Options = struct {
     /// Missing palette entries recover as opaque black by default, including outside the crop.
     palette_index_policy: png_format.PaletteIndexPolicy = .opaque_black,
@@ -28,12 +32,14 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// Copied selected output/backing facts and explicitly partial work estimates. Actual generic
-/// inflation additionally charges accepted zlib input and restored output bytes. Its data-dependent
-/// work cannot be established by structural inspection alone; no upper bound is implied by these
-/// fixed/minimum fields. Region replay charges the same actual work twice.
+/// Sizes and work estimates for a rectangle. Use `samples` for a complete crop destination or
+/// `row_samples` for one output row. The `raster` buffers always span the source width.
+///
+/// Minimum work includes the decompressed bytes but excludes the compressed bytes consumed. A crop
+/// validates the image and then decodes it again, so it counts both passes. A successful size query
+/// does not guarantee that the work limit will allow the decode.
 pub const Requirements = struct {
-    /// Complete source size; zero denotes an outer suspended owner charging input incrementally.
+    /// Encoded byte count. A fragmented decoder can count input as it arrives and use zero here.
     encoded_bytes: usize,
     /// Complete source geometry and row/history backing requirements.
     raster: raster.Requirements,
@@ -49,11 +55,11 @@ pub const Requirements = struct {
     reconstruction_samples: usize,
     /// Selected Adam7 reconstruction bytes; complete-region replay needs no such backing.
     reconstruction_bytes: usize,
-    /// Framing, two raster reconstructions and selected publication; null means native overflow.
+    /// Framing, two reconstructions and copying the crop. Null means the total exceeds `usize`.
     region_fixed_work_units: ?usize,
     /// Framing, one raster reconstruction, selected scatter and row delivery.
     row_fixed_work_units: usize,
-    /// Fixed region work plus two exact filtered lengths; excludes compressed input work.
+    /// Fixed crop work plus twice the filtered length. Null means the total exceeds `usize`.
     minimum_region_work_units: ?usize,
     /// Fixed row work plus exact filtered length; excludes compressed input work.
     minimum_row_work_units: usize,
@@ -190,8 +196,10 @@ pub fn Plan(comptime Sample: type) type {
     };
 }
 
-/// Tight RGBA crop borrowing the caller's destination, with copied source facts. Its texels stay
-/// valid until that destination is reused or released; no cleanup is required.
+/// RGBA pixels in the caller's destination, with no padding between rows. `width` and `height`
+/// describe the result. `source_header` describes the image before selection. `texels` stays valid
+/// until the destination is reused or released, independently of the workspace and source. No
+/// cleanup is required.
 pub fn View(comptime Sample: type) type {
     return struct {
         /// Selected logical width in source-grid pixels.
@@ -205,8 +213,8 @@ pub fn View(comptime Sample: type) type {
     };
 }
 
-/// Reports source traversal, selected output, required backing and fixed/minimum work. Structural
-/// admission checks all chunk CRCs; pixel/inflation validity remains separate.
+/// Checks the file structure and the rectangle before computing output and workspace sizes. Use
+/// `Source.regionRequirements` if you already opened the file. Neither path decodes pixels.
 pub fn requirements(
     comptime Sample: type,
     source: []const u8,
@@ -233,9 +241,10 @@ pub fn admittedRequirements(
     )).requirements;
 }
 
-/// Publishes a complete selected byte/word crop transactionally, with no heap allocation. Source,
-/// storage and destination stay disjoint/live and source immutable through both passes. All
-/// reported errors preserve destination including unused capacity. Private backing may change.
+/// Checks the complete file and decodes the rectangle into the start of `destination` without
+/// allocating. The source must remain unchanged through validation and replay. Keep it separate
+/// from the destination and temporary storage, which must also be disjoint. On error the whole
+/// destination stays unchanged. Temporary storage can change.
 pub fn into(
     comptime Sample: type,
     source: []const u8,
