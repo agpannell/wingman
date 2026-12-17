@@ -1,24 +1,22 @@
-//! Compress image tiles for ETC1/EAC GPU textures, or reconstruct stored blocks for CPU image
-//! inspection. A texel is one texture pixel. Each eight-byte block describes a 4x4 tile using base
-//! values and an intensity table to form a small palette of reconstructed values. Each texel's
-//! selector chooses a palette entry. ETC1 stores RGB and reconstructs opaque RGBA8; EAC alpha8
-//! stores alpha bytes, while unsigned R11 retains all eleven reconstructed bits in `u16` samples.
+//! Convert one 4×4 tile of texture pixels (texels) at a time. Each compressed block occupies eight
+//! bytes. Choose the operation from the texture's format. The block carries no format tag.
 //!
-//! `decodeBlock`, `decodeAlphaBlock` and `decodeR11Block` write caller-owned tiles without
-//! allocation. Every error preserves output; spare capacity is untouched. Blocks use big-endian
-//! wire fields and row-major output. Clip edge tiles to the image dimensions after decoding. No
-//! transfer conversion, normalization, channel assembly or GPU upload is inferred.
+//! [decodeBlock](#wingman.etc.decodeBlock) reconstructs ETC1 color as opaque RGBA bytes.
+//! [decodeAlphaBlock](#wingman.etc.decodeAlphaBlock) returns one opacity byte per texel.
+//! [decodeR11Block](#wingman.etc.decodeR11Block) returns unsigned values from 0 through 2047. All
+//! three write across each row before moving to the next. Clip edge tiles to the image. For
+//! example, a five-texel row needs two blocks across. Keep all four columns of the first tile and
+//! only the first column of the second. Both calls need room for a full tile.
 //!
-//! `encodeBlock`, `encodeAlphaBlock` and `encodeR11Block` fit complete caller-owned tiles without
-//! allocation. Three bounded efforts retain earlier candidates. RGB uses squared stored-byte error;
-//! R11 maps normalized input bytes to nearest eleven-bit values and measures error at that
-//! precision. Per-call work admission occurs before publication. These encoders introduce
-//! additional loss. Alpha8 encoders emit nonzero multipliers; alpha8 decoding also handles stored
-//! zero multipliers.
+//! To compress a tile, supply all sixteen texels, including padding at image edges. Encoding can
+//! lose detail. [EncodeOptions](#wingman.etc.EncodeOptions) controls how many alternatives the
+//! encoder can try. Each call uses caller storage, allocates nothing and leaves spare capacity
+//! untouched. Errors preserve the entire destination.
 //!
-//! An ETC2 RGBA block stores an alpha8 block followed by a color block. Its ETC1-compatible color
-//! modes can use `decodeBlock`; ETC2 T/H/planar color modes and signed EAC are unsupported here.
-//! EAC RG11 stores a red R11 block followed by a green R11 block; decode each separately.
+//! ETC2 RGBA stores alpha8 before color. Only ETC1-compatible color blocks can use decodeBlock.
+//! ETC2 T, H and planar modes and signed EAC are unsupported. For unsigned RG11, decode the red and
+//! green R11 blocks separately, in that order. The caller combines channels, converts color and
+//! handles GPU upload.
 //!
 //! https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf (appendix C)
 
@@ -27,36 +25,55 @@ const memory = @import("common/byte_ranges.zig");
 const etc1 = @import("etc/etc1.zig");
 const eac = @import("etc/eac.zig");
 
-/// EAC component decoding can refuse short source/output or overlapping used spans. Every encoded
-/// unsigned EAC header/selector combination has a reconstruction; there is no InvalidBlock case.
-pub const EacDecodeError = error{ TruncatedBlock, DestinationTooSmall, OverlappingStorage };
+/// Both unsigned EAC decoders accept all eight-byte patterns.
+pub const EacDecodeError = error{
+    /// The source contains fewer than eight bytes.
+    TruncatedBlock,
+    /// The destination cannot hold all sixteen samples.
+    DestinationTooSmall,
+    /// The eight input bytes overlap the part of the destination used for this tile.
+    OverlappingStorage,
+};
 
-/// Shared decode failures. ETC1 additionally refuses differential endpoints outside 0..31, for
-/// which the format leaves reconstruction undefined. EAC decoders use EacDecodeError.
-pub const DecodeError = EacDecodeError || error{InvalidBlock};
+/// ETC1 checks the same buffer requirements as EAC and also validates differential color.
+pub const DecodeError = EacDecodeError || error{
+    /// A signed difference would put the second base color outside the five-bit range.
+    InvalidBlock,
+};
 
-/// Bounded fitting search. Wider efforts retain earlier complete-block candidates, so squared
-/// component error cannot increase. This does not promise perceptual quality or a particular cost.
+/// How thoroughly to search for an eight-byte approximation. Each wider search keeps earlier
+/// candidates, so the sum of squared component errors can only stay the same or decrease. This
+/// score measures numerical differences. Perceived quality can vary.
 pub const Effort = enum {
-    /// ETC1 starts from quantized half-block means; EAC considers four modifier tables.
+    /// Start ETC1 colors at the average of each half, rounded to a stored color. Try four EAC
+    /// tables.
     fast,
-    /// ETC1 also refits bases after selector choice; EAC considers all sixteen modifier tables.
+    /// Recalculate ETC1 base colors after selecting adjustments. Try all sixteen EAC tables.
     balanced,
-    /// ETC1 also searches adjacent channel codes; EAC searches adjacent base/multiplier pairs.
+    /// Also try nearby ETC1 channel values or nearby EAC base and multiplier pairs.
     refined,
 };
 
-/// Per-call search and admission. All sixteen samples participate, including any stored padding.
+/// Search settings for one block. A budget below the selected cost rejects the call before writing.
+/// The encoder never reduces effort to fit the budget.
 pub const EncodeOptions = struct {
-    /// Wider searches retain earlier candidates; complete-tile squared component error cannot rise.
+    /// Search depth. All sixteen texels participate, including padding at image edges.
     effort: Effort = .fast,
-    /// Maximum `colorWorkUnits(effort)` or `scalarWorkUnits(effort)` for this block. Units are
-    /// conservative admission policy rather than elapsed time. Refusal precedes any output write.
+    /// Inclusive work limit for this call. Use [colorWorkUnits](#wingman.etc.colorWorkUnits) for
+    /// ETC1 or [scalarWorkUnits](#wingman.etc.scalarWorkUnits) for either EAC format. The default
+    /// admits every effort.
     maximum_work_units: u64 = 1024 * 1024,
 };
 
-/// Insufficient output, overlapping used storage or a refused fitting reservation.
-pub const EncodeError = error{ DestinationTooSmall, OverlappingStorage, WorkBudgetExceeded };
+/// Failures shared by all three encoders. The destination stays unchanged.
+pub const EncodeError = error{
+    /// The destination contains fewer than eight bytes.
+    DestinationTooSmall,
+    /// The first eight destination bytes overlap the input samples.
+    OverlappingStorage,
+    /// The selected effort costs more than maximum_work_units.
+    WorkBudgetExceeded,
+};
 
 pub const decodeBlock = etc1.decodeBlock;
 pub const decodeAlphaBlock = eac.decodeAlphaBlock;
@@ -64,10 +81,10 @@ pub const decodeR11Block = eac.decodeR11Block;
 pub const colorWorkUnits = etc1.colorWorkUnits;
 pub const scalarWorkUnits = eac.scalarWorkUnits;
 
-/// Fits sixteen row-major RGBA8 samples into an eight-byte ETC1 RGB block. Alpha is ignored; the
-/// reconstructed block is opaque. Both individual and differential color modes participate. Writes
-/// only the used output prefix; every error preserves the entire destination. Source and used
-/// output must be disjoint. No allocation, transfer conversion or perceptual metric occurs.
+/// Fits one ETC1 color block from sixteen RGBA texels in row order. The encoder ignores alpha.
+/// Decoding always returns 255 for alpha. Both individual and differential modes compete on squared
+/// RGB byte error. The first eight destination bytes must be separate from the input. Only those
+/// bytes change on success. Every failure preserves the whole destination.
 pub fn encodeBlock(
     texels: *const [16][4]u8,
     destination: []u8,
@@ -91,10 +108,10 @@ test encodeBlock {
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, rgba[0..4]);
 }
 
-/// Fits sixteen row-major alpha bytes into one eight-byte EAC alpha8 block. ETC2 RGBA stores this
-/// block before its color block. Constants reconstruct exactly. The encoder always emits a nonzero
-/// multiplier, as required by the format; the decoder also handles stored zero multipliers.
-/// Allocates nothing; storage, spare capacity and failure guarantees match `encodeBlock`.
+/// Fits sixteen opacity bytes in row order into the first eight destination bytes. Keep these bytes
+/// separate from the input. A uniform tile decodes exactly. The encoder always writes a nonzero
+/// multiplier, although the decoder accepts zero. In ETC2 RGBA, place this block before the color
+/// block.
 pub fn encodeAlphaBlock(
     samples: *const [16]u8,
     destination: []u8,
@@ -113,11 +130,10 @@ test encodeAlphaBlock {
     try std.testing.expectEqualSlices(u8, &samples, &alpha);
 }
 
-/// Fits sixteen normalized unsigned bytes into an eight-byte EAC R11 block. Each input maps to
-/// nearest `value * 2047 / 255`; error is measured against all eleven reconstructed bits. Constant
-/// bytes reconstruct that nearest value exactly. This is not the alpha8 representation. RG11 stores
-/// two R11 blocks in component order. Allocates nothing; storage and failure guarantees match
-/// `encodeBlock`. No transfer conversion, signed mapping or channel selection is inferred.
+/// Fits sixteen unsigned bytes in row order into the first eight destination bytes. Keep these
+/// bytes separate from the input. Each input byte represents a fraction of 255. The encoder rounds
+/// that fraction times 2047 to the nearest integer before measuring error. A uniform tile decodes
+/// to that value exactly. For unsigned RG11, encode red first and green second.
 pub fn encodeR11Block(
     samples: *const [16]u8,
     destination: []u8,

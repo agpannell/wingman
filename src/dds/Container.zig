@@ -1,4 +1,9 @@
-//! An admitted DDS file whose stored texture data remains in the caller's bytes.
+//! Reads a complete DDS file without copying its texture data. Use openSlice for a single plane or
+//! open for repeated selections and file-order traversal. A plane is one 2D image at a particular
+//! resolution, such as one face of a cube or one slice through a volume.
+//!
+//! Views and iterators can outlive the Container itself. Keep the original file bytes alive and
+//! unchanged while using them. Copying a view shares the same bytes.
 
 const std = @import("std");
 const dds = @import("../dds.zig");
@@ -10,10 +15,11 @@ const Container = @This();
 
 /// Complete immutable file. It must outlive this view and all slices taken from it.
 data: []const u8,
-/// Copied geometry and checked byte offsets. Preserve the fields of the admitted view.
+/// Copied dimensions, format declarations and file ranges. Leave these fields unchanged.
 layout: Layout,
 
-/// An admitted mip span and its borrowed encoded bytes, including stored row padding.
+/// One plane or a whole volume mip. The span uses file offsets. The data slice starts at the first
+/// byte of the selection and includes any stored row padding.
 pub const MipView = struct {
     /// Geometry and byte range relative to the original file.
     span: Layout.MipSpan,
@@ -53,8 +59,9 @@ pub const MipIterator = struct {
     }
 };
 
-/// Checks exact legacy or DX10 framing without allocation. It rejects incomplete data and trailing
-/// bytes after the admitted layout. The result admits stored spans without interpreting samples.
+/// Checks a complete legacy or DX10 file without allocating. Pass exactly the file bytes. Missing
+/// or extra payload bytes fail validation. The caller interprets texels or decodes compressed
+/// blocks.
 pub fn open(data: []const u8, options: dds.OpenOptions) dds.Error!Container {
     // The same byte count bounds the header and gives the exact file size.
     const layout = @call(
@@ -68,22 +75,9 @@ pub fn open(data: []const u8, options: dds.OpenOptions) dds.Error!Container {
     return .{ .data = data, .layout = layout };
 }
 
-/// Checks a complete DDS file and borrows one stored depth plane. An absent coordinate returns null
-/// after validation. Keep the file bytes alive and immutable while using the view.
-///
-/// ```zig
-/// const dds = @import("wingman").dds;
-///
-/// fn secondMip(
-///     bytes: []const u8,
-/// ) !?dds.Container.MipView {
-///     return dds.Container.openSlice(
-///         bytes,
-///         .{ .mip = 1 },
-///         .{},
-///     );
-/// }
-/// ```
+/// Checks the entire file before selecting one plane. An invalid file returns an error even if the
+/// requested coordinates are absent. A valid file with no such plane returns null. The result
+/// borrows the original bytes just like a call to slice after open.
 pub inline fn openSlice(
     data: []const u8,
     selection: Layout.SliceSelection,
@@ -95,6 +89,18 @@ pub inline fn openSlice(
         options,
         .{ .span = borrowSpan, .layout = borrowFromLayout },
     );
+}
+
+test openSlice {
+    const input: dds.TextureInput = .{
+        .texture = .{ .width = 2, .mip_count = 2, .format = .l8 },
+        .source = .{ .payload = &.{ 20, 60, 40 } },
+    };
+    var storage: [160]u8 = undefined;
+    const file = try input.encodeInto(&storage, .{});
+    const small = try Container.openSlice(file, .{ .mip = 1 }, .{});
+    try std.testing.expectEqualSlices(u8, &.{40}, small.?.data);
+    try std.testing.expectEqual(null, try Container.openSlice(file, .{ .mip = 2 }, .{}));
 }
 
 test "DDS one-shot selection matches a container borrow and validates exact size" {
@@ -328,7 +334,10 @@ test "DDS open borrows the complete file and its first mip" {
     try std.testing.expect(bytes[128..].ptr == base.data.ptr);
 }
 
-/// Borrows one stored depth plane. Null means that a mip, element, face or plane is absent.
+/// Borrows one plane from an open file. The default selection picks the first plane of the largest
+/// stored mip. Returns null for an absent mip, layer, face or depth plane. To gather a resolution
+/// across an array, keep the mip fixed and select each layer in turn. The file stores each layer's
+/// smaller mips before the next layer starts.
 pub fn slice(self: Container, selection: Layout.SliceSelection) ?MipView {
     const first: Layout.SliceSelection = .{};
     // Null selects the first stored chain. Explicit faces are valid only on a cube.
@@ -376,8 +385,9 @@ pub fn volumeMip(self: Container, mip: u32) ?MipView {
     return borrowSpan(self.data, span);
 }
 
-/// Starts a traversal in layer, present face, mip order without allocating. Earlier views remain
-/// valid as long as the file bytes stay alive and immutable.
+/// Visits each layer, then each stored face within it, then each mip from largest to smallest. A
+/// volume yields one entry per mip containing every depth plane. Advancing leaves earlier views
+/// usable while the file bytes remain alive and unchanged.
 pub fn mips(self: Container) MipIterator {
     return .{ .internal = .{ .data = self.data, .ranges = self.layout.mips() } };
 }

@@ -1,8 +1,6 @@
-//! A complete admitted KTX2 file. Open immutable bytes to inspect copied declarations and borrowed
-//! levels, metadata, descriptors and BasisLZ data without allocating or decompressing anything.
-//! Admission checks framing and declared layout; codec bitstreams and full descriptor-to-Vulkan
-//! agreement remain separate. Copies share file backing and need no cleanup. Keep admitted fields
-//! and the backing unchanged until all derived views are retired.
+//! A view of a complete KTX2 file. Keep the file bytes alive and unchanged while using any level,
+//! descriptor, metadata or BasisLZ view. They can outlive the Container itself. Copying a Container
+//! shares those bytes. Leave its fields unchanged. No cleanup call is needed.
 const std = @import("std");
 const ktx2 = @import("../ktx2.zig");
 const layout = @import("layout.zig");
@@ -13,19 +11,20 @@ const testing = std.testing;
 
 /// Complete borrowed file, including framing, padding and every stored level.
 data: []const u8,
-/// Copied format and topology declarations; mip zero is the largest.
+/// Copied dimensions and format declarations for the texture.
 header: ktx2.Header,
-/// Admitted independent descriptor borrowing its complete bytes from data.
+/// Describes the texel layout. The descriptor bytes are part of data.
 descriptor: KhronosDataFormatDescriptor,
-/// Admitted key/value section; entries and iterators borrow the same immutable file.
+/// Key/value entries and their iterators borrow the same file bytes.
 metadata: ktx2.Metadata,
-/// Raw global supercompression section, empty without BasisLZ; table payloads remain compressed.
+/// Shared BasisLZ directory and compressed tables. Empty for other schemes.
 supercompression_data: []const u8,
 
-/// Checks exact section/level order, bounds, zero padding, topology, descriptor framing and sorted
-/// unique UTF-8 metadata keys. Checks global image directories, slice ranges and animation flags;
-/// compressed contents remain opaque. Expanded lengths are checked against the descriptor when its
-/// block size is available. No allocation or decompression occurs.
+/// Checks the complete file without allocating. Verifies section order, level ranges, padding,
+/// dimensions, descriptor structure and sorted unique UTF-8 metadata keys. Checks BasisLZ image
+/// ranges and animation flags. When the block size is known, checks declared expanded sizes against
+/// the layout. A successful open does not verify compressed streams or every mapping between the
+/// descriptor and the Vulkan format.
 pub fn open(data: []const u8, options: ktx2.Options) ktx2.Error!Container {
     if (data.len > options.limits.maximum_encoded_bytes) return error.LimitExceeded;
     if (data.len < 80 or !std.mem.eql(
@@ -142,14 +141,14 @@ test open {
     try testing.expectEqual(null, metadata.next());
 }
 
-/// Borrows one complete encoded mip, or null when absent. Index zero is the largest mip, although
-/// the file stores levels in reverse order for progressive loading.
+/// Borrows all bytes for one resolution, including every layer, face and depth slice. Index zero
+/// selects the largest level. Returns null for an index at or beyond header.levelCount(). For a
+/// two-layer array, level(0) gives you both full-size images together. Each smaller level holds
+/// both images at its own resolution.
 ///
-/// Standard Zstandard/zlib levels contain the complete layer/face/depth layout after decompression.
-/// Decode into private storage using this level's `uncompressed_size`, exact output and
-/// complete-input policies, then select an image or pass its blocks to a codec. Compression
-/// checksums must succeed before using the restored bytes; errors can change private decompression
-/// storage. The declaration-linked example inspects encoded bytes.
+/// For Zstandard or zlib, decompress the entire level into private storage before selecting an
+/// image. Require exactly uncompressed_size bytes, complete input consumption and successful
+/// checksum verification where applicable. A failed decode can change that storage.
 pub fn level(self: Container, index: u32) ?ktx2.Level {
     if (index >= self.header.levelCount()) return null;
     const record = self.data[80 + @as(usize, index) * 24 ..][0..24];
@@ -167,8 +166,8 @@ test level {
     try testing.expectEqual(null, texture.level(2));
 }
 
-/// Returns an admitted ETC1S/BasisLZ view, or null for another stored representation. The view
-/// borrows the file independently of this Container object; its queries do not run the codec.
+/// Locates the shared tables and image slices for ETC1S with BasisLZ. Returns null for other
+/// representations. The result borrows the file bytes and leaves decompression to the caller.
 pub fn basisLz(self: Container) ?ktx2.BasisLz {
     if (self.header.supercompression != .basis_lz or self.descriptor.color_model != 163)
         return null;

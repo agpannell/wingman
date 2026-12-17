@@ -1,4 +1,11 @@
-//! Serialize a complete DDS resource from caller-supplied texels or compressed blocks.
+//! Build a DDS file from existing texels or compressed blocks. Supply every mip level. Use
+//! Source.payload when the bytes already match the file layout or Source.slices to copy planes with
+//! independent row pitches. To generate samples directly in the output buffer, use
+//! [TextureOutput](#wingman.dds.TextureOutput).
+//!
+//! [encodeInto](#wingman.dds.TextureInput.encodeInto) writes to your buffer.
+//! [encodeAlloc](#wingman.dds.TextureInput.encodeAlloc) allocates an independent file. Both borrow
+//! the inputs only for the duration of the call.
 
 const std = @import("std");
 const dds = @import("../dds.zig");
@@ -10,16 +17,17 @@ const output_plan = @import("output_plan.zig");
 const TextureInfo = dds.TextureInfo;
 const TextureInput = @This();
 
-/// Concrete sample storage, topology and declarations to preserve in the file.
+/// Dimensions, array elements, faces, mip count and sample description for the whole file.
 texture: TextureInfo,
-/// Stored texels or blocks. Keep the source bytes and any descriptors immutable through the call.
+/// Keep the descriptors and all required sample bytes alive and unchanged during each call.
 source: Source,
 
 /// Supplies the stored samples as individual planes or a complete file payload.
 pub const Source = union(enum) {
-    /// Planes in layer, present face, mip and depth order. Each may have its own row stride.
+    /// One entry per plane in layer, present face, mip and depth order. The writer skips gaps
+    /// between input rows and fills any output padding with zeros.
     slices: []const Slice,
-    /// Exact stored bytes in the same order, starting at the first plane. Include any padding
+    /// Exact file-order bytes after the header, starting at the first plane. Include any padding
     /// required by WriteOptions.row_alignment. The writer copies these bytes as supplied.
     payload: []const u8,
 };
@@ -27,19 +35,23 @@ pub const Source = union(enum) {
 /// Stored samples for one plane. The format and dimensions come from its position in the input.
 pub const Slice = struct {
     /// Little-endian texels or complete BC blocks. Copying reads only active texel or block bytes.
-    /// The overlap check covers the bytes through the last active byte, including gaps.
+    /// Supply bytes through the end of the last active row. The overlap check covers this range,
+    /// including gaps between rows. Padding after the last row is optional.
     data: []const u8,
-    /// Byte stride between texel or block rows. Zero means tight packing.
+    /// Distance in bytes between input row starts. Zero uses the active row size. An explicit pitch
+    /// must be at least that size. WriteOptions.row_alignment controls output separately.
     row_pitch: usize = 0,
 };
 
-/// Admission failure, insufficient destination capacity or input overlap with the used prefix.
+/// Invalid or unsupported input, a size or limit error, insufficient space or overlapping storage.
 pub const EncodeIntoError = dds.Error || dds.OutputStorageError;
 
-/// Admission failure, allocator exhaustion or overlap between the allocation and the input.
+/// Input validation errors plus allocator exhaustion or overlap with the returned allocation.
 pub const EncodeError = dds.Error || std.mem.Allocator.Error || error{OverlappingStorage};
 
-/// Checks the declarations and supplied storage, then returns the exact complete file size.
+/// Checks the texture, options and source ranges without allocating. Returns the byte count
+/// including the header and output padding. Use the same options when writing. The writer checks
+/// destination capacity and overlap once it has a buffer.
 pub fn encodedSize(self: *const TextureInput, options: dds.WriteOptions) dds.Error!usize {
     switch (self.source) {
         inline else => |source, kind| {
@@ -47,6 +59,17 @@ pub fn encodedSize(self: *const TextureInput, options: dds.WriteOptions) dds.Err
             return (try checkInput(self.texture, kind, source, options, &mips)).file_size;
         },
     }
+}
+
+test encodedSize {
+    const input: TextureInput = .{
+        .texture = .{ .width = 2, .array_count = 2, .mip_count = 2, .format = .r8 },
+        .source = .{ .payload = &.{ 10, 30, 20, 50, 90, 70 } },
+    };
+    try std.testing.expectEqual(154, try input.encodedSize(.{}));
+    // Two levels in each of two array elements need four planes in the file.
+    const limits: dds.Limits = .{ .maximum_mip_count = 2, .maximum_slices = 3 };
+    try std.testing.expectError(error.LimitExceeded, input.encodedSize(.{ .limits = limits }));
 }
 
 test "DDS writer reports the exact size with a DX10 header" {
@@ -58,10 +81,10 @@ test "DDS writer reports the exact size with a DX10 header" {
     try std.testing.expectEqual(150, try input.encodedSize(.{}));
 }
 
-/// Returns an independent copy of the DDS file. Free it with the same allocator. Ownership of the
-/// input stays with its caller. The writer validates input first and releases any allocation that
-/// overlaps it before writing.
-pub fn encode(
+/// Validates the input and allocates one complete file. Free the returned bytes with the same
+/// allocator. If the allocation overlaps protected input, the writer releases it and returns
+/// OverlappingStorage before copying any bytes.
+pub fn encodeAlloc(
     self: *const TextureInput,
     allocator: std.mem.Allocator,
     options: dds.WriteOptions,
@@ -69,6 +92,24 @@ pub fn encode(
     return switch (self.source) {
         inline else => |source, kind| self.encodeSource(kind, source, allocator, options),
     };
+}
+
+test encodeAlloc {
+    const bytes = [_]u8{ 1, 2, 3, 0xf1, 4, 5, 6, 0xf2, 7, 0xf3, 0xf4, 0xf5 };
+    const input: TextureInput = .{
+        .texture = .{ .width = 3, .height = 2, .mip_count = 2, .format = .l8 },
+        .source = .{ .payload = &bytes },
+    };
+    const options: dds.WriteOptions = .{ .row_alignment = .dword };
+    try std.testing.expectEqual(140, try input.encodedSize(options));
+    try std.testing.expectError(error.InvalidDds, input.encodedSize(.{}));
+
+    const allocator = std.testing.allocator;
+    const file = try input.encodeAlloc(allocator, options);
+    defer allocator.free(file);
+    const container = try dds.Container.open(file, .{});
+    try std.testing.expectEqual(4, container.layout.row_alignment);
+    try std.testing.expectEqualSlices(u8, &bytes, file[container.layout.header_size..]);
 }
 
 fn encodeSource(
@@ -101,18 +142,6 @@ fn encodeSource(
 /// slice descriptors, and protected source bytes. A packed source protects its entire range. A
 /// strided slice protects through its last active byte, including gaps between rows. On success
 /// only the file prefix is written. On failure the destination is untouched.
-///
-/// ```zig
-/// const dds = @import("wingman").dds;
-///
-/// fn oneTexel(storage: []u8, sample: [4]u8) ![]u8 {
-///     const input: dds.TextureInput = .{
-///         .texture = .{ .width = 1, .format = .rgba8 },
-///         .source = .{ .payload = &sample },
-///     };
-///     return input.encodeInto(storage, .{});
-/// }
-/// ```
 pub fn encodeInto(
     self: *const TextureInput,
     destination: []u8,
@@ -141,7 +170,7 @@ fn encodeSourceInto(
     return output;
 }
 
-test "DDS writer preserves its destination suffix" {
+test encodeInto {
     const input: TextureInput = .{
         .texture = .{ .width = 1, .format = .rgba8 },
         .source = .{ .slices = &.{.{ .data = &.{ 183, 39, 16, 255 } }} },
@@ -154,24 +183,6 @@ test "DDS writer preserves its destination suffix" {
     try std.testing.expectEqual(@as([8]u8, @splat(0xa5)), storage[132..].*);
 }
 
-test "DDS writer preserves the exact contents of an aligned payload" {
-    const bytes = [_]u8{ 1, 2, 3, 0xf1, 4, 5, 6, 0xf2, 7, 0xf3, 0xf4, 0xf5 };
-    const input: TextureInput = .{
-        .texture = .{ .width = 3, .height = 2, .mip_count = 2, .format = .l8 },
-        .source = .{ .payload = &bytes },
-    };
-    const options: dds.WriteOptions = .{ .row_alignment = .dword };
-    try std.testing.expectEqual(140, try input.encodedSize(options));
-    try std.testing.expectError(error.InvalidDds, input.encodedSize(.{}));
-
-    const allocator = std.testing.allocator;
-    const file = try input.encode(allocator, options);
-    defer allocator.free(file);
-    const container = try dds.Container.open(file, .{});
-    try std.testing.expectEqual(4, container.layout.row_alignment);
-    try std.testing.expectEqualSlices(u8, &bytes, file[container.layout.header_size..]);
-}
-
 test "DDS writer admits an exact payload and checks overlap before writing" {
     var storage: [156]u8 = @splat(0xaf);
     const texture: TextureInfo = .{ .width = 2, .height = 2, .format = .r8 };
@@ -180,7 +191,10 @@ test "DDS writer admits an exact payload and checks overlap before writing" {
     try std.testing.expectError(error.InvalidDds, short.encodeInto(&storage, .{}));
     try std.testing.expectError(error.OverlappingStorage, input.encodeInto(&storage, .{}));
     var fixed: std.heap.FixedBufferAllocator = .init(&storage);
-    try std.testing.expectError(error.OverlappingStorage, input.encode(fixed.allocator(), .{}));
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        input.encodeAlloc(fixed.allocator(), .{}),
+    );
     try std.testing.expectEqual(0, fixed.end_index);
     try std.testing.expectEqual(@as([156]u8, @splat(0xaf)), storage);
 
@@ -484,7 +498,7 @@ test "DDS writer preserves every supported concrete layout as stored data" {
             .texture = .{ .width = 1, .format = sample_format },
             .source = .{ .slices = &.{.{ .data = data }} },
         };
-        const file = try input.encode(allocator, .{});
+        const file = try input.encodeAlloc(allocator, .{});
         defer allocator.free(file);
         const container = try dds.Container.open(file, .{});
         try std.testing.expectEqual(sample_format, container.layout.texture.format);
@@ -783,11 +797,11 @@ test "DDS writer refuses invalid input, budgets and overlap before changing stor
 
     try std.testing.expectError(
         error.InvalidDds,
-        invalid.encode(std.testing.failing_allocator, .{}),
+        invalid.encodeAlloc(std.testing.failing_allocator, .{}),
     );
     try std.testing.expectError(
         error.OutOfMemory,
-        spare.encode(std.testing.failing_allocator, .{}),
+        spare.encodeAlloc(std.testing.failing_allocator, .{}),
     );
 }
 
@@ -798,7 +812,10 @@ test "DDS allocating writer releases an overlapping allocation without touching 
         .texture = .{ .width = 1, .format = .r8 },
         .source = .{ .slices = &.{.{ .data = storage[40..41] }} },
     };
-    try std.testing.expectError(error.OverlappingStorage, input.encode(fixed.allocator(), .{}));
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        input.encodeAlloc(fixed.allocator(), .{}),
+    );
     try std.testing.expectEqual(0, fixed.end_index);
     try std.testing.expectEqual(@as([192]u8, @splat(0xb3)), storage);
 }

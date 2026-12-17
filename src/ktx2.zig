@@ -1,27 +1,18 @@
-//! Inspect and write KTX2 texture containers. A container packages whole mip levels, array layers,
-//! cube faces and volume slices with format declarations and key/value metadata. Mip levels are
-//! successively smaller versions of a texture. They are supplied largest first; the file stores
-//! smaller levels first for progressive loading.
+//! A KTX2 file can hold several resolutions of the same texture. Each resolution is a mip level.
+//! Use Container.open to inspect a complete file and level(0) to borrow its largest level. The
+//! smallest stored level comes first in the file so a reader can load a preview early.
 //!
-//! A level's texels may already use a GPU block format. Supercompression reduces that encoded data
-//! further for storage: Zstandard and zlib compress each level, while BasisLZ uses shared ETC1S
-//! codebooks. A codebook supplies values referenced by many blocks; recovering them needs a codec.
+//! The header describes the shape of the texture. The Khronos data format descriptor describes how
+//! pixels are stored. A level can contain several array layers, cube faces or volume slices.
+//! Container.open checks their declared layout without allocating or decompressing data.
 //!
-//! Container.open admits complete framing, ranges, topology, zero padding and the supported format
-//! profile without allocating. Its descriptor and Metadata views borrow immutable file bytes.
-//! Container.basisLz exposes BasisLz image slices and compressed codebooks for ETC1S/BasisLZ data;
-//! framing and animation flags are checked, while compressed contents still need a codec.
+//! A level may contain blocks already compressed for the GPU. Zstandard or zlib can compress that
+//! level again for storage. For ETC1S textures using BasisLZ, use Container.basisLz to locate image
+//! slices and the shared tables needed by a decoder.
 //!
-//! TextureInput describes supplied encoded levels. Its encodedSize method admits the input;
-//! encodeInto writes caller storage and encode allocates with an explicit allocator. Both writers
-//! complete admission before publishing bytes. No compression, pixel conversion or GPU upload
-//! occurs.
-//!
-//! Core supercompression declarations none, BasisLZ, Zstandard and zlib are supported. The
-//! independent wingman.KhronosDataFormatDescriptor owns basic descriptor framing. KTX2 checks its
-//! relationship to container declarations without interpreting every color-model rule or Vulkan
-//! format mapping. Reserved schemes and general multiplane layouts are unsupported; paired ETC1S
-//! color/alpha slices are admitted. Defining operations carry executable examples.
+//! To create a file, supply encoded levels to TextureInput in order from largest to smallest. Use
+//! encodedSize to plan storage, encodeInto to fill your buffer or encodeAlloc to allocate a file.
+//! The caller handles compression, color conversion and GPU upload.
 //!
 //! Reference: https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html
 const byte_ranges = @import("common/byte_ranges.zig");
@@ -36,8 +27,17 @@ pub const Header = @import("ktx2/Header.zig");
 /// Container framing, descriptor/metadata syntax, unsupported identifiers or caller limits.
 pub const Error = error{ InvalidKtx2, UnsupportedFormat, LimitExceeded, SizeOverflow };
 
-/// Compression applied independently to each mip level, or a codec-specific slice layout.
-pub const Supercompression = enum(u32) { none = 0, basis_lz = 1, zstandard = 2, zlib = 3 };
+/// How the container stores each level in addition to its texture format.
+pub const Supercompression = enum(u32) {
+    /// Use the level bytes directly. The texture format can still use compressed blocks.
+    none = 0,
+    /// ETC1S image slices refer to tables shared across levels.
+    basis_lz = 1,
+    /// Each level is compressed separately with Zstandard.
+    zstandard = 2,
+    /// Each level is a separate zlib stream.
+    zlib = 3,
+};
 
 /// Independent bounds for complete-container admission and writing. Metadata.open applies the
 /// metadata-byte and entry bounds; other limits govern the enclosing file. No decompression occurs.
@@ -68,13 +68,14 @@ pub const Options = struct {
     limits: Limits = .{},
 };
 
-/// One complete encoded mip, ordered internally by layer, face, depth, row and block/texel. Values
-/// borrow their data. Uncompressed samples use little-endian bytes even on a big-endian host;
-/// inspecting or writing a level performs no sample conversion.
+/// One resolution of the texture. After any level compression is removed, ordinary image data runs
+/// in layer, face, depth, row and texel or block order. Uncompressed values use little-endian
+/// bytes. Use BasisLz.image for ETC1S slices.
 pub const Level = struct {
-    /// Whole encoded mip bytes, including every layer, face and depth plane at that resolution.
+    /// Borrowed bytes for the entire level, excluding alignment padding.
     data: []const u8,
-    /// Complete expanded byte count: data.len without compression, zero for BasisLZ.
+    /// Declared size in bytes after removing level compression. Equals data.len for none and zero
+    /// for BasisLZ. This can still be the size of compressed GPU blocks.
     uncompressed_size: u64,
 };
 

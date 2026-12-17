@@ -52,9 +52,10 @@ const Encoding = struct {
     }
 };
 
-/// Reads the first eight bytes of an EAC alpha block and writes sixteen row-major alpha bytes. This
-/// is the alpha half of ETC2 RGBA, not the R11 representation. Extra capacity is untouched; used
-/// source/output spans must be disjoint. Every failure preserves all output. Allocates nothing.
+/// Reads the first eight bytes as EAC alpha8 and writes sixteen opacity bytes in row order. In ETC2
+/// RGBA this is the first block. A zero multiplier gives every texel the base value. The used
+/// ranges must be separate. No allocation occurs. Spare capacity stays untouched and errors leave
+/// the entire destination unchanged.
 pub fn decodeAlphaBlock(encoded: []const u8, destination: []u8) etc.EacDecodeError!void {
     return decode(8, encoded, destination);
 }
@@ -66,11 +67,10 @@ test decodeAlphaBlock {
     try std.testing.expect(std.mem.allEqual(u8, &alpha, 83));
 }
 
-/// Reads one eight-byte unsigned EAC R11 block and writes sixteen row-major samples in 0..2047.
-/// These are exact eleven-bit values in `u16` storage: divide by 2047 for normalized values, or
-/// extend to UNORM16 with `(value << 5) | (value >> 6)`. An RG11 block contains red then green R11
-/// blocks. Extra input/output is untouched; used spans must be disjoint. Every error preserves all
-/// output, and no allocation occurs. Signed EAC is not interpreted by this operation.
+/// Reads the first eight bytes as unsigned EAC R11 and writes sixteen u16 samples in row order.
+/// Each value is in 0..2047. Divide by 2047 in floating point for a fraction of full scale. For
+/// unsigned RG11, decode red and green separately. The used ranges must be separate. No allocation
+/// occurs. Spare capacity stays untouched and errors preserve all output.
 pub fn decodeR11Block(encoded: []const u8, destination: []u16) etc.EacDecodeError!void {
     return decode(11, encoded, destination);
 }
@@ -100,14 +100,16 @@ fn decode(
     const palette = encoding.palette(bits);
     const word = std.mem.readInt(u64, source, .big);
     for (output, 0..) |*value, pixel| {
+        // Selector bits run down each column, starting at the most significant of 48 bits.
         const offset: u6 = @intCast(45 - ((pixel % 4) * 4 + pixel / 4) * 3);
         const selector: u3 = @truncate(word >> offset);
         value.* = @intCast(palette[selector]);
     }
 }
 
-/// Conservative scalar admission: 256 setup units plus 128 per candidate, with at most 8/32/160
-/// candidates for fast/balanced/refined. Alpha8 and R11 share these bounds, not their palettes.
+/// Returns the work limit needed for one encodeAlphaBlock or encodeR11Block call at this effort,
+/// even for a solid tile. The bound includes 256 setup units and 128 per possible candidate. Each
+/// component of an RG11 pair needs its own call.
 pub fn scalarWorkUnits(effort: etc.Effort) u64 {
     const candidates: u64 = switch (effort) {
         .fast => 8,

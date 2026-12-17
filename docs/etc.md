@@ -1,89 +1,225 @@
 # ETC1 and EAC blocks
 
-`wingman.etc` converts individual 4×4 GPU texture blocks. A texel is one texture pixel; these
-formats encode sixteen texels together. ETC1 packs RGB color into eight bytes; unsigned EAC packs
-alpha8 or an eleven-bit R11 component into eight bytes. Use it when the image layout and block
-boundaries are already known, for example after inspecting texture levels with [`ktx2`](ktx2.md). It
-does not parse a texture container or upload a texture. BasisLZ/ETC1S slices need their own codec
-before they can supply ordinary ETC blocks.
+A texture is an image used when drawing a surface. A texture pixel
+is called a **texel**. Instead of storing each texel separately,
+ETC1 and EAC describe a 4×4 square of sixteen texels with just
+eight bytes. The square is a **tile** and its compressed bytes
+are a **block**.
 
-The base value and modifier table define a palette of reconstructed values; each texel's selector
-chooses one palette entry. Fitting searches for bases, tables and selectors that approximate the
-supplied samples.
+`wingman.etc` works on one block at a time. Use the texture's
+format to choose a decoder. All three kinds of block have the
+same size, so the byte count cannot tell you which one you have.
 
-Use [Zig 0.17.0 and the package setup](../README.md#use-it-in-a-project). From this checkout:
+| Stored data | Decoder | Output for one tile |
+| --- | --- | --- |
+| ETC1 color | `decodeBlock` | 64 bytes, four per texel |
+| EAC alpha8 opacity | `decodeAlphaBlock` | 16 bytes, one per texel |
+| Unsigned EAC R11 component | `decodeR11Block` | 16 `u16` values, 32 bytes in memory |
 
-```sh
-zig build etc-example
-```
+To go in the other direction, see [encode a tile](#encode-a-tile).
+The examples use [Zig 0.17.0 and the Wingman package](../README.md#use-it-in-a-project).
 
 ## Decode a tile
 
-`decodeBlock` reads the first eight bytes and writes 16 row-major RGBA8 texels into 64 bytes. ETC1
-has no alpha, so each output alpha is 255. `decodeAlphaBlock` writes 16 alpha bytes, while
-`decodeR11Block` writes 16 `u16` values in the full 0–2047 range. R11 is not an alpha8 block;
-convert or normalize its samples explicitly when a different representation is needed. EAC RG11 uses
-two R11 blocks in red/green order.
-
-Decoding performs no allocation. Short input, short output, overlapping used spans and invalid ETC1
-differential endpoints are errors; the destination remains untouched on every error. `decodeBlock`
-uses public `DecodeError`; the two EAC decoders use the narrower `EacDecodeError`, which omits
-`InvalidBlock`. Spare source and destination capacity is ignored, and extra destination bytes are
-preserved. The caller clips edge tiles to image dimensions and chooses channel assembly, color-space
-conversion and GPU format policy.
-
-ETC2 RGBA stores alpha8 before its color block. ETC1-compatible color modes can use `decodeBlock`,
-but ETC2 T, H and planar color modes and signed EAC are not supported by this library.
-
-Compose separately decoded color and alpha8 explicitly when an RGBA8 tile is needed. This helper
-returns independent caller-owned bytes; it borrows the encoded blocks only during the call:
+The first two columns of this ETC1 block are red and the last
+two are nearly black. The block stores two starting colors. Each
+texel selects a small adjustment to its half's color. Here the
+adjustment adds two to each channel, stopping at 255.
 
 ```zig
+const std = @import("std");
 const etc = @import("wingman").etc;
 
-pub fn decodeRgba(color_block: []const u8, alpha_block: []const u8) etc.DecodeError![64]u8 {
+test "read the first and third texels of the second row" {
+    const block = [_]u8{ 0xf0, 0, 0, 0, 0, 0, 0, 0 };
     var rgba: [64]u8 = undefined;
-    var alpha: [16]u8 = undefined;
-    try etc.decodeBlock(color_block, &rgba);
-    try etc.decodeAlphaBlock(alpha_block, &alpha);
-    for (alpha, 0..) |value, index| rgba[index * 4 + 3] = value;
-    return rgba;
+    try etc.decodeBlock(&block, &rgba);
+
+    const row = rgba[16..32];
+    try std.testing.expectEqualSlices(u8, &.{ 255, 2, 2, 255 }, row[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 2, 2, 255 }, row[8..12]);
 }
 ```
 
+Each group of four bytes holds red, green, blue and alpha (opacity)
+in that order. ETC1 stores only color, so `decodeBlock` supplies
+255 for fully opaque alpha.
+
+All decoders write across each row from left to right. Start
+counting columns `x` and rows `y` at zero. The texel index is
+`4 * y + x`. For RGBA, multiply that index by four to get the
+first byte. For alpha8 and R11, use the index directly in the
+output array.
+
+## Combine color and opacity
+
+An ETC2 RGBA tile occupies sixteen bytes. The first eight hold
+EAC alpha8 and the next eight hold color. Use this helper when
+the color block uses an ETC1-compatible mode. Wingman does not
+decode the ETC2 T, H or planar color modes.
+
+```zig
+const std = @import("std");
+const etc = @import("wingman").etc;
+
+fn decodeRgba(tile: *const [16]u8) etc.DecodeError![64]u8 {
+    var rgba: [64]u8 = undefined;
+    var alpha: [16]u8 = undefined;
+    try etc.decodeBlock(tile[8..], &rgba);
+    try etc.decodeAlphaBlock(tile[0..8], &alpha);
+    for (alpha, 0..) |value, index| rgba[index * 4 + 3] = value;
+    return rgba;
+}
+
+test "replace opaque alpha with the decoded opacity" {
+    const tile = [_]u8{
+        103,  0x2d, 0x6d, 0xb6, 0xdb, 0x6d, 0xb6, 0xdb,
+        0xf0, 0,    0,    0,    0,    0,    0,    0,
+    };
+    const rgba = try decodeRgba(&tile);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 2, 2, 83 }, rgba[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 2, 2, 83 }, rgba[60..64]);
+}
+```
+
+The result owns its bytes. Only the alpha channel changed. The
+helper leaves the color values alone, so you can decide whether
+to scale them by opacity before drawing.
+
+## Keep all eleven bits
+
+R11 stores one component at higher precision than alpha8. Each
+decoded value ranges from 0 to 2047. Wingman uses `u16` because
+one byte can only hold values up to 255. For unsigned RG11, read
+the red block first and the green block second. Signed EAC
+requires a different decoder.
+
+```zig
+const std = @import("std");
+const etc = @import("wingman").etc;
+
+test "read both components of an unsigned RG11 tile" {
+    const tile = [_]u8{
+        103, 0x2d, 0x6d, 0xb6, 0xdb, 0x6d, 0xb6, 0xdb,
+        0,   0,    0,    0,    0,    0,    0,    0,
+    };
+    var red: [16]u16 = undefined;
+    var green: [16]u16 = undefined;
+    try etc.decodeR11Block(tile[0..8], &red);
+    try etc.decodeR11Block(tile[8..], &green);
+    try std.testing.expectEqual(668, red[0]);
+    try std.testing.expectEqual(1, green[0]);
+
+    const fraction = @as(f32, @floatFromInt(red[0])) / 2047.0;
+    try std.testing.expect(fraction > 0.32 and fraction < 0.33);
+}
+```
+
+The first eight bytes are the same as in the opacity example.
+They produce 83 as alpha8 and 668 as R11. EAC starts with a base
+value and scales a selected adjustment by a multiplier. The two
+formats expand the base differently. With a zero multiplier,
+alpha8 uses the base alone and R11 still applies the adjustment.
+This explains why eight zero bytes can give a nonzero sample.
+
+Divide by 2047 in floating point for a value between zero and one.
+If a destination expects the full unsigned 16-bit range, replicate
+the high bits with `(value << 5) | (value >> 6)`.
+
+## Read blocks from a larger image
+
+Find the level and confirm its format before decoding. For
+example, [inspect a KTX2 container](ktx2.md#inspect-a-container)
+to locate its stored levels. [BasisLZ image slices](ktx2-basislz.md)
+contain ETC1S data and shared tables. They need a separate codec
+before you can use ordinary ETC blocks.
+
+The [KTX2 to R11 example](texture-layout.md#decode-a-ktx2-level-into-pixels)
+starts with a complete texture, selects a level and clips the decoded
+tiles to the visible image.
+
+Pass compressed bytes in file order. Wingman reads the first
+eight bytes of each source, handles the big-endian fields and
+places the results in your array without allocating. It retains
+no pointers. Any extra destination space stays unchanged.
+
+For a tightly packed 5×3 ETC1 image, two blocks cover eight
+columns and four rows. Keep all four columns of the first tile
+and only the first column of the second. Copy three rows from
+each. This example also shows why copying a whole tile as one
+continuous range would put the second row in the wrong place.
+
+```zig
+const std = @import("std");
+const etc = @import("wingman").etc;
+
+test "clip the right and bottom edges of a five by three image" {
+    const blocks = [_]u8{
+        0xf0, 0,    0, 0, 0, 0, 0, 0,
+        0,    0xf0, 0, 0, 0, 0, 0, 0,
+    };
+    var image: [3][20]u8 = undefined;
+    var tile: [64]u8 = undefined;
+    for (0..2) |column| {
+        try etc.decodeBlock(blocks[column * 8 ..], &tile);
+        const start = column * 16;
+        const count = @min(16, 20 - start);
+        for (&image, 0..) |*row, y| {
+            @memcpy(row[start..][0..count], tile[y * 16 ..][0..count]);
+        }
+    }
+    for (image) |row| {
+        try std.testing.expectEqualSlices(u8, &.{ 255, 2, 2, 255 }, row[0..4]);
+        try std.testing.expectEqualSlices(u8, &.{ 2, 255, 2, 255 }, row[16..20]);
+    }
+}
+```
+
+## Handle a failed decode
+
+The two EAC functions return `etc.EacDecodeError`. Every eight-byte
+pattern has a reconstruction for unsigned EAC. `decodeBlock` uses
+`etc.DecodeError`, which also includes `InvalidBlock`.
+
+| Error | What to check |
+| --- | --- |
+| `TruncatedBlock` | At least eight source bytes must remain. |
+| `DestinationTooSmall` | Reserve 64 color bytes, 16 alpha bytes or 16 R11 words. |
+| `OverlappingStorage` | Keep the first eight source bytes separate from the output range in use. |
+| `InvalidBlock` | Check the color format and the integrity of the block. |
+
+In ETC1 differential mode the second starting color is stored
+as a change from the first. If a component would fall outside
+the five-bit range 0 through 31, the block is invalid for ETC1.
+
+```zig
+const std = @import("std");
+const etc = @import("wingman").etc;
+
+test "a rejected block leaves the previous tile intact" {
+    var rgba: [64]u8 = @splat(42);
+    const before = rgba;
+    const invalid = [_]u8{ 4, 0, 0, 2, 0, 0, 0, 0 };
+    try std.testing.expectError(error.InvalidBlock, etc.decodeBlock(&invalid, &rgba));
+    try std.testing.expectEqualSlices(u8, &before, &rgba);
+}
+```
+
+Every failed call preserves the entire destination. If a later
+block fails, earlier successful calls have already written their
+tiles. The caller decides whether to keep the partial image.
+
 ## Encode a tile
 
-`encodeBlock` fits a complete `[16][4]u8` tile into eight bytes, ignoring the input alpha channel.
-`encodeAlphaBlock` and `encodeR11Block` fit 16 unsigned bytes each. R11 maps each normalized input
-byte to the nearest eleven-bit value before measuring error. Encoding is lossy; supply the padded
-texels to use at partial image edges, because all 16 samples participate in fitting.
+[Compress a tile](etc-encoding.md) covers the three encoders,
+edge padding, precision and search budgets. From a checkout, run
+`zig build etc-example` to [compare the three efforts](../examples/etc.zig)
+on a color gradient, an opacity ramp and a red component.
 
-`EncodeOptions.effort` chooses `.fast`, `.balanced` or `.refined`. For varying RGB tiles, balanced
-refits base colors after choosing selectors and refined also tests neighboring base codes. EAC
-expands from four modifier tables to sixteen, then tests neighboring base/multiplier pairs. Each
-wider search retains earlier complete-block candidates, so squared component error cannot increase.
-This is not a perceptual quality or global-optimality guarantee.
+## Reference
 
-`colorWorkUnits` and `scalarWorkUnits` report conservative per-block admission costs; set
-`maximum_work_units` to bound one call. These units describe a search reservation, not elapsed time.
-The default effort is fast, and the default reservation admits every effort. A work refusal, short
-destination or overlap leaves the entire output intact. The calls retain no input, output or
-allocator. Alpha8 encoding emits a nonzero multiplier as the format requires; decoding also accepts
-stored zero multipliers. R11 has its own zero-multiplier rule.
-
-The [complete example](../examples/etc.zig) fits a varying color gradient, alpha ramp and red
-component at all three efforts, reconstructs them and assembles RGBA8. It checks that wider efforts
-do not increase error and prints the first reconstructed samples plus squared error sums. RGB sums
-cover 48 byte components, alpha8 sums cover 16 bytes, and R11 sums cover 16 eleven-bit values. Their
-units differ, so compare efforts within a component rather than comparing the raw RGB/alpha8/R11
-totals. R11 is rounded from normalized input bytes before measuring error.
-
-The byte and word layouts follow the [ETC1
-extension](https://registry.khronos.org/OpenGL/extensions/OES/OES_compressed_ETC1_RGB8_texture.txt)
-and [OpenGL ES 3.0 specification](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf),
-appendix C.
-
-The [library entry](../src/etc.zig) owns public options, errors and output/work admission. The
-private [ETC1 owner](../src/etc/etc1.zig) keeps RGB wire fields, palettes and fitting together; the
-[EAC owner](../src/etc/eac.zig) keeps alpha8/R11 reconstruction, fitting and derived constant
-mappings together. Related tests live with those contracts.
+- [Public API](../src/etc.zig), [ETC1 color](../src/etc/etc1.zig) and
+  [EAC components](../src/etc/eac.zig)
+- [ETC1 extension](https://registry.khronos.org/OpenGL/extensions/OES/OES_compressed_ETC1_RGB8_texture.txt)
+  and [OpenGL ES 3.0 specification](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf),
+  appendix C

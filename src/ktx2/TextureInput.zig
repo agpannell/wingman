@@ -1,10 +1,11 @@
-//! Supplied KTX2 texture data for serialization. Provide complete descriptor bytes, encoded whole
-//! mips from largest to smallest, sorted metadata entries and optional BasisLZ global data. Writing
-//! stores smaller mips first and performs no compression, pixel conversion or GPU work.
+//! Builds one KTX2 file from complete texture levels. Supply the largest level first. The writer
+//! stores the smallest first and records each level's position in the file index. Prepare the
+//! pixels or compressed blocks yourself. The writer does not generate mip levels, change the pixel
+//! format or compress data.
 //!
-//! All records and payloads are borrowed and remain immutable through a call. Methods keep pointer
-//! receivers so overlap checks inspect the caller's actual root record. Sizing admits without
-//! allocating; writing admits before output publication. Returned bytes are independent of inputs.
+//! Keep the input records and their bytes alive and unchanged during each call. The completed file
+//! contains its own copy of the data. Use encodeAlloc for an allocated file or encodeInto to write
+//! directly into your buffer.
 const std = @import("std");
 const ktx2 = @import("../ktx2.zig");
 const memory = @import("../common/byte_ranges.zig");
@@ -14,33 +15,37 @@ const layout = @import("layout.zig");
 const TextureInput = @This();
 const testing = std.testing;
 
-/// Format/topology declarations; levels = 0 supplies one mip and requests generated mips.
+/// Describes the largest level and the arrangement of images. A levels field of zero still requires
+/// one supplied level and requests generation of smaller levels by the reader.
 header: ktx2.Header,
 /// Complete immutable Khronos descriptor, including its total-size field and any opaque blocks.
 descriptor: []const u8,
-/// Borrowed whole-mip records in largest-to-smallest order, exactly header.levelCount() entries.
+/// Supply header.levelCount() entries, largest first. Each entry contains every layer, face and
+/// depth slice at that resolution. The writer adds padding between levels.
 levels: []const ktx2.Level,
-/// Borrowed unique UTF-8 keys in increasing order and opaque binary values; no stored framing.
+/// Supply unique keys in increasing UTF-8 byte order. The writer adds the key terminator, record
+/// lengths and padding. Value bytes are copied exactly.
 metadata: []const ktx2.Metadata.Entry = &.{},
 /// Raw BasisLZ image directory and shared compressed tables, empty for other schemes. Framing,
 /// image ranges and flags are checked; compressed contents remain the codec's responsibility.
 supercompression_data: []const u8 = &.{},
 
-/// Invalid/unsupported declarations, a caller limit or unrepresentable size arithmetic.
+/// Invalid or unsupported input, an exceeded limit or a size that cannot be represented.
 pub const SizeError = ktx2.Error;
-/// Admission failures, insufficient destination capacity or protected input/output overlap.
+/// Sizing errors, insufficient capacity or an input overlapping the part of output to be written.
 pub const EncodeIntoError = SizeError || error{ DestinationTooSmall, OverlappingStorage };
-/// Admission failures, allocator exhaustion or an allocation overlapping protected input storage.
+/// Sizing errors, allocator exhaustion or an allocation overlapping input storage.
 pub const EncodeError = SizeError || std.mem.Allocator.Error || error{OverlappingStorage};
 
-/// Validates all supplied records and returns the exact serialized byte count without allocating.
+/// Checks the declarations, records and level sizes without allocating. Returns the exact file size
+/// in bytes, including padding. Use the same input and options when writing.
 pub fn encodedSize(self: *const TextureInput, options: ktx2.Options) SizeError!usize {
     return (try preflight(self, options)).size;
 }
 
-/// Allocates a complete file with the explicit allocator; free the returned slice with that same
-/// allocator. Preflight precedes allocation. Every failure after allocation releases the request.
-pub fn encode(
+/// Checks the input before allocating the exact file size. Free the returned slice with the same
+/// allocator. If writing fails, this method releases the allocation.
+pub fn encodeAlloc(
     self: *const TextureInput,
     allocator: std.mem.Allocator,
     options: ktx2.Options,
@@ -52,9 +57,10 @@ pub fn encode(
     return output;
 }
 
-/// Writes the used destination prefix after admission, capacity and overlap checks. Protected input
-/// records and payloads must be disjoint from that prefix; they may occupy spare output capacity.
-/// Spare bytes and the entire destination on refusal remain unchanged. No allocation occurs.
+/// Returns the part of output containing the file. Keep this prefix separate from the TextureInput
+/// itself, its arrays and every byte slice they reference. Input may occupy spare capacity after
+/// the file. No allocation occurs. Success leaves spare bytes untouched and every error leaves the
+/// entire destination unchanged.
 pub fn encodeInto(
     self: *const TextureInput,
     output: []u8,
@@ -195,7 +201,7 @@ test "KTX2 allocating writer rejects and releases overlapping output" {
             .free = OverlappingAllocator.free,
         },
     };
-    try testing.expectError(error.OverlappingStorage, input.encode(allocator, .{}));
+    try testing.expectError(error.OverlappingStorage, input.encodeAlloc(allocator, .{}));
     try testing.expect(backing.allocated and backing.freed);
     // Allocator.free may poison the returned allocation; bytes beyond it remain untouched.
     try testing.expectEqualSlices(
@@ -301,7 +307,7 @@ test "KTX2 allocating writer initializes the allocated bytes" {
                     .free = PoisonedAllocator.free,
                 },
             };
-            const written = try input.encode(allocator, .{});
+            const written = try input.encodeAlloc(allocator, .{});
             try testing.expect(backing.allocated);
             try testing.expectEqualSlices(u8, expected, written);
             try testing.expect(std.mem.allEqual(u8, backing.storage[written.len..], poison));
@@ -324,7 +330,7 @@ test "KTX2 writing preserves binary metadata and refuses unsorted or overlapping
         .levels = &levels,
         .metadata = &entries,
     };
-    const owned = try input.encode(testing.allocator, .{});
+    const owned = try input.encodeAlloc(testing.allocator, .{});
     defer testing.allocator.free(owned);
     const decoded = try ktx2.Container.open(owned, .{});
     var metadata = decoded.metadata.iterator();
@@ -360,7 +366,7 @@ test "KTX2 writing supports dimensional declarations and explicit generation of 
             .descriptor = source.descriptor.data,
             .levels = &levels,
         };
-        const output = try input.encode(testing.allocator, .{});
+        const output = try input.encodeAlloc(testing.allocator, .{});
         defer testing.allocator.free(output);
         const decoded = try ktx2.Container.open(output, .{});
         try testing.expectEqual(header, decoded.header);
@@ -494,7 +500,7 @@ test "KTX2 BasisLZ volume directory follows the shrinking depth of each mip" {
         .levels = &levels,
         .supercompression_data = &shared,
     };
-    const wire = try input.encode(testing.allocator, .{});
+    const wire = try input.encodeAlloc(testing.allocator, .{});
     defer testing.allocator.free(wire);
     const source = try ktx2.Container.open(wire, .{});
     const basis = source.basisLz().?;
@@ -788,7 +794,7 @@ test "KTX2 admission precedes allocation and capacity; OOM is retryable without 
     };
     var allocator = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     texture.header.width = 0;
-    try testing.expectError(error.InvalidKtx2, texture.encode(allocator.allocator(), .{}));
+    try testing.expectError(error.InvalidKtx2, texture.encodeAlloc(allocator.allocator(), .{}));
     var output: [256]u8 = @splat(0xa5);
     const before = output;
     try testing.expectError(error.InvalidKtx2, texture.encodeInto(output[0..1], .{}));
@@ -796,14 +802,14 @@ test "KTX2 admission precedes allocation and capacity; OOM is retryable without 
     try testing.expect(!allocator.has_induced_failure);
 
     texture.header.width = 2;
-    try testing.expectError(error.OutOfMemory, texture.encode(allocator.allocator(), .{}));
+    try testing.expectError(error.OutOfMemory, texture.encodeAlloc(allocator.allocator(), .{}));
     try testing.expect(allocator.has_induced_failure);
     try testing.expectEqual(allocator.allocated_bytes, allocator.freed_bytes);
     try testing.expectError(error.DestinationTooSmall, texture.encodeInto(output[0..1], .{}));
     try testing.expectEqualSlices(u8, &before, &output);
 
     allocator.fail_index = std.math.maxInt(usize);
-    const owned = try texture.encode(allocator.allocator(), .{});
+    const owned = try texture.encodeAlloc(allocator.allocator(), .{});
     try testing.expectEqualSlices(u8, &fixtures.r8_mips, owned);
     allocator.allocator().free(owned);
     try testing.expectEqual(allocator.allocated_bytes, allocator.freed_bytes);
@@ -826,7 +832,7 @@ test "KTX2 serialized output survives retirement of every input record and paylo
         .levels = &levels,
         .metadata = &entries,
     };
-    const output = try texture.encode(testing.allocator, .{});
+    const output = try texture.encodeAlloc(testing.allocator, .{});
     defer testing.allocator.free(output);
     @memset(&descriptor, 0);
     @memset(&data, 0);
@@ -938,7 +944,7 @@ test "KTX2 reader and writer enforce caller budgets before publication and alloc
         try testing.expectError(error.LimitExceeded, texture.encodeInto(&output, options));
         try testing.expectError(
             error.LimitExceeded,
-            texture.encode(allocator.allocator(), options),
+            texture.encodeAlloc(allocator.allocator(), options),
         );
         try testing.expectEqualSlices(u8, &before, &output);
     }

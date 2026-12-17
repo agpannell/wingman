@@ -852,7 +852,7 @@ test "KTX2 writes and borrows an explicitly supplied level" {
     try std.testing.expectEqualSlices(u8, entries[0].value, iterator.next().?.value);
     try std.testing.expectEqualStrings("é", iterator.next().?.key);
     try std.testing.expectEqual(null, iterator.next());
-    const allocated = try texture.encode(std.testing.allocator, .{});
+    const allocated = try texture.encodeAlloc(std.testing.allocator, .{});
     defer std.testing.allocator.free(allocated);
     try std.testing.expectEqualSlices(u8, file, allocated);
     const level = container.level(0).?;

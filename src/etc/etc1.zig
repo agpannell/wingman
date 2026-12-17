@@ -5,7 +5,7 @@
 //! Decoding maps column-major wire selectors into row-major opaque RGBA8. Fitting considers both
 //! splits and endpoint modes, scores eight RGB texels in parallel, and keeps earlier whole-block
 //! candidates as effort increases. This matters because a changed first endpoint restricts its
-//! legal differential partner. Packing, palettes and fitting models belong to this format owner.
+//! legal differential partner.
 const std = @import("std");
 const memory = @import("../common/byte_ranges.zig");
 const etc = @import("../etc.zig");
@@ -50,9 +50,10 @@ const Encoding = struct {
     }
 };
 
-/// Reads the first eight source bytes and writes the first 64 destination bytes. Extra capacity is
-/// untouched. The used spans must be disjoint, and every error preserves the entire destination. No
-/// allocation occurs. Each output texel has R, G, B and opaque alpha, in that order.
+/// Reads the first eight bytes of an ETC1 block and writes 64 RGBA bytes in row order. Texel (x, y)
+/// starts at byte 4 * (4 * y + x). Its alpha is always 255. The used ranges must be separate. Extra
+/// capacity is ignored. Errors leave the destination unchanged. No allocation or color conversion
+/// occurs.
 pub fn decodeBlock(encoded: []const u8, destination: []u8) etc.DecodeError!void {
     if (encoded.len < 8) return error.TruncatedBlock;
     if (destination.len < 64) return error.DestinationTooSmall;
@@ -192,8 +193,9 @@ fn makePalette(base: [3]u8, table: u3) [4][3]u8 {
     return result;
 }
 
-/// Conservative per-block admission: 1024 setup units plus 128 per half-block candidate, with at
-/// most 64/192/704 candidates for fast/balanced/refined. Units are policy, not elapsed time.
+/// Returns the work limit needed for one encodeBlock call at this effort, even for a solid tile.
+/// The bound includes 1024 setup units and 128 per possible half-block candidate. The count
+/// describes search work and does not predict elapsed time.
 pub fn colorWorkUnits(effort: etc.Effort) u64 {
     const candidates: u64 = switch (effort) {
         .fast => 64,

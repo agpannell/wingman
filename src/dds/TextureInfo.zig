@@ -25,8 +25,15 @@ transfer: Transfer = .unspecified,
 /// Declared meaning and association of alpha samples.
 alpha_mode: AlphaMode = .unknown,
 
-/// DDS spatial dimensionality. A 3D texture stores consecutive depth planes at each mip.
-pub const Dimension = enum { one, two, three };
+/// Number of spatial axes in one texture. Array elements and cube faces are counted separately.
+pub const Dimension = enum {
+    /// A line of texels. Height and depth are one.
+    one,
+    /// An image or cube face. Depth is one.
+    two,
+    /// A volume. Each mip stores consecutive depth planes and array_count must be one.
+    three,
+};
 
 /// Cube face order in DDS storage. The names describe the file's coordinate convention.
 pub const Face = enum(u3) {
@@ -37,20 +44,22 @@ pub const Face = enum(u3) {
     positive_z,
     negative_z,
 
-    /// Returns this face's bit in TextureInfo.face_mask.
+    /// Returns the bit for this direction. Combine bits with | to select several faces.
     pub fn bit(self: Face) u6 {
         return @as(u6, 1) << @backingInt(self);
     }
 };
 
-/// Bits for all six cube faces in TextureInfo.face_mask.
+/// Set face_mask to this value for a complete cube. DX10 requires all six faces per cube.
 pub const all_faces: u6 = 0b111111;
 
-/// Color transfer declared by a concrete DXGI format.
+/// How stored color values relate to light intensity. DDS readers report the declaration and leave
+/// conversion to the caller.
 pub const Transfer = enum {
-    /// The format makes no explicit transfer declaration.
+    /// The header makes no explicit transfer declaration. Consult the producer before assuming the
+    /// samples are linear.
     unspecified,
-    /// The format declares sRGB for its color channels.
+    /// Color channels use the sRGB transfer curve. Alpha is independent of this curve.
     srgb,
 };
 
@@ -61,7 +70,7 @@ pub const AlphaMode = enum(u3) {
     unknown = 0,
     /// Color samples are independent of alpha.
     straight = 1,
-    /// Color samples are already scaled by alpha.
+    /// Color samples are already scaled by alpha. Scaling them again darkens translucent areas.
     premultiplied = 2,
     /// The file declares that the alpha content is fully opaque.
     @"opaque" = 3,

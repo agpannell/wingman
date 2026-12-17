@@ -1,7 +1,10 @@
-//! A directory of byte ranges for repeated selection from an admitted DDS
-//! [Layout](#wingman.dds.Layout). Prepare it with [init](#wingman.dds.MipTable.init), then query
-//! independent planes or select a chain once for repeated access. Keep the stored state intact.
-//! Chain views and iterators borrow the table at its address. Returned spans are copies.
+//! Reuses the sizes and positions of DDS mip levels across array elements and cube faces. A chain
+//! contains every resolution of one element or face. All chains share the same layout, so measuring
+//! the first one is enough to locate the others.
+//!
+//! Call [init](#wingman.dds.MipTable.init) with a checked [Layout](#wingman.dds.Layout). Use slice
+//! for individual planes or chain to look up several levels of the same face or element. Chains and
+//! iterators borrow the table at its address. Returned spans are copies.
 
 const std = @import("std");
 const dds = @import("../dds.zig");
@@ -42,8 +45,8 @@ const Level = struct {
     plane_bytes: usize,
 };
 
-/// Measures each mip in the first stored chain of an admitted layout. All chains share that
-/// geometry. The fixed-capacity table stores its own layout and needs no allocation or file bytes.
+/// Measures the first chain and copies the layout into a fixed-capacity table. No allocation or
+/// file bytes are needed. Leave the table unchanged while using it.
 pub fn init(admitted_layout: Layout) MipTable {
     const texture = admitted_layout.texture;
     const rows: RowLayout = .init(texture.format, admitted_layout.row_alignment);
@@ -85,8 +88,7 @@ pub inline fn layout(self: *const MipTable) Layout {
     return self.internal.admitted_layout;
 }
 
-/// Locates one stored plane using the retained mip geometry. Returns null if a coordinate is
-/// absent.
+/// Returns the file range of a single plane, or null if any coordinate is absent.
 pub inline fn slice(self: *const MipTable, selection: SliceSelection) ?MipSpan {
     if (selection.mip >= self.internal.admitted_layout.texture.mip_count) return null;
     const offset_delta = self.chainOffsetDelta(selection.layer, selection.face) orelse return null;
@@ -116,8 +118,8 @@ pub inline fn volumeMip(self: *const MipTable, mip: u32) ?MipSpan {
     return self.mipAt(@intCast(mip), 0);
 }
 
-/// Starts a traversal over layer and face chains using this table's shared geometry. Keep the table
-/// alive, intact and at the same address while using the cursor or its entries.
+/// Visits chains in file order, skipping missing cube faces. Keep the table alive and at the same
+/// address until you finish using the iterator and every chain it returned.
 pub inline fn chains(self: *const MipTable) ChainIterator {
     var remaining_faces = self.internal.admitted_layout.texture.face_mask;
     const face = topology.takeFace(&remaining_faces);

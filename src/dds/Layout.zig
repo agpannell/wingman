@@ -1,9 +1,10 @@
-//! Validated texture declarations and DDS byte ranges. Use [inspect](#wingman.dds.Layout.inspect)
-//! with the header, read the layout from an open [Container](#wingman.dds.Container), or use the
-//! layout of a [TextureOutput](#wingman.dds.TextureOutput) plan. Keep the fields intact while using
-//! the layout to select ranges.
+//! Locates stored texture data without loading it. Read the header with
+//! [inspect](#wingman.dds.Layout.inspect) or use the layout from an open
+//! [Container](#wingman.dds.Container) or a [TextureOutput](#wingman.dds.TextureOutput) plan. The
+//! layout keeps no pointers to the header or file. Leave its fields unchanged.
 //!
-//! Prepare a [MipTable](#wingman.dds.MipTable) to reuse the geometry for repeated lookups.
+//! Use slice for a single plane, volumeMip for a stack of planes or mips to visit all ranges in
+//! file order. Prepare a [MipTable](#wingman.dds.MipTable) for repeated lookups.
 
 const std = @import("std");
 const dds = @import("../dds.zig");
@@ -16,20 +17,21 @@ const mip_chain_size = @import("mip_chain_size.zig");
 const TextureInfo = dds.TextureInfo;
 const Layout = @This();
 
-/// Admitted geometry, storage layout, transfer and alpha declarations.
+/// Dimensions, storage format, color transfer and alpha declarations copied from the texture.
 texture: TextureInfo,
 /// Header length in bytes, equal to the file offset where the payload starts.
 header_size: usize,
 /// The exact expected file size, including the header and every stored slice.
 file_size: usize,
-/// Applied row alignment in bytes. A reader infers one when both layouts fit the same file size.
+/// Row alignment in bytes. With automatic detection, equally sized layouts give one. Read the
+/// actual distance between row starts from MipSpan.row_pitch.
 row_alignment: u32,
 /// Original ambiguous format identifier when the caller supplied its interpretation.
 interpretation: ?Interpretation,
-/// Stored bytes in the mip chain of one array element or face, including all its depth planes.
+/// Bytes in one complete mip chain, including row padding and all depth planes. Each array element
+/// has one chain per stored face, or one chain for a non-cube.
 chain_bytes: usize,
-/// Cached sizing data. Keep it intact and read stored row pitch from a selected
-/// [MipSpan](#wingman.dds.Layout.MipSpan).
+/// Cached sizing data. Leave this field unchanged.
 internal: State = .{},
 
 const State = struct {
@@ -45,8 +47,8 @@ pub const Interpretation = union(enum) {
     numeric_four_cc: u32,
 };
 
-/// Selects one plane. DDS stores layered and cubical resources in layer, face, mip order, and
-/// stores volume planes in increasing depth order within each mip.
+/// Coordinates of one plane. All indices start at zero. A volume stores its depth planes together
+/// within each mip. Arrays and cube maps store all mips of one element or face before the next.
 pub const SliceSelection = struct {
     /// Zero-based level, with zero at the largest resolution.
     mip: u32 = 0,
@@ -67,7 +69,8 @@ pub const MipSpan = struct {
     height: u32,
     /// Number of consecutive planes in the span. A selected plane has depth one.
     depth: u32,
-    /// Bytes per stored texel or block row, including padding.
+    /// Distance in bytes between row starts, including padding. In a BC format, one stored row
+    /// contains blocks covering up to four rows of texels.
     row_pitch: usize,
     /// First byte of the span relative to the start of the DDS file.
     offset: usize,
@@ -138,18 +141,10 @@ test "DDS common prefix reports the extended size only for a declared DX10 FourC
     try std.testing.expectEqual(.l8, parsed.texture.format);
 }
 
-/// Derives a checked layout from the header and retains no borrow. An exact file size includes the
-/// header. Null computes the expected size without verifying that any payload exists. A raw legacy
-/// header with two possible sizes needs the exact size or an explicit row alignment.
-///
-/// ```zig
-/// const dds = @import("wingman").dds;
-///
-/// fn baseRange(header: []const u8, size: usize) !dds.Layout.MipSpan {
-///     const layout = try dds.Layout.inspect(header, size, .{});
-///     return layout.slice(.{}) orelse error.MissingMip;
-/// }
-/// ```
+/// Reads the complete header and copies the layout. Pass the file length including the header to
+/// check that all declared images fit exactly. With null, file_size in the result is a prediction.
+/// Neither call reads the payload. For raw legacy rows, supply the file length or an explicit
+/// alignment if four-byte padding could change the size.
 pub fn inspect(bytes: []const u8, file_size: ?usize, options: dds.OpenOptions) InspectError!Layout {
     const available = @min(bytes.len, file_size orelse bytes.len);
     const header = bytes[0..available];
@@ -159,6 +154,21 @@ pub fn inspect(bytes: []const u8, file_size: ?usize, options: dds.OpenOptions) I
         file_size,
         options,
     );
+}
+
+test inspect {
+    const input: dds.TextureInput = .{
+        .texture = .{ .width = 3, .height = 2, .format = .l8 },
+        .source = .{ .slices = &.{.{ .data = &.{ 1, 2, 3, 4, 5, 6 } }} },
+    };
+    var storage: [160]u8 = undefined;
+    const file = try input.encodeInto(&storage, .{ .row_alignment = .dword });
+    const prefix = file[0..128];
+    const header_size = try Layout.headerSize(prefix);
+    const header = file[0..header_size];
+    try std.testing.expectError(error.AmbiguousRowAlignment, Layout.inspect(header, null, .{}));
+    const layout = try Layout.inspect(header, file.len, .{});
+    try std.testing.expectEqual(4, layout.slice(.{}).?.row_pitch);
 }
 
 /// Locates one stored plane, or returns null if any selection coordinate is absent.
@@ -199,8 +209,9 @@ pub fn volumeMip(self: Layout, mip: u32) ?MipSpan {
     return self.mipSpan(mip, self.header_size, null);
 }
 
-/// Starts a traversal in layer, present face, mip order. Volume mips include all their planes. The
-/// iterator holds its own geometry and needs neither header bytes nor an allocation.
+/// Visits each layer, then each stored face, then each mip from largest to smallest. A volume
+/// yields one span per mip covering all its planes. The iterator copies the geometry and needs no
+/// allocation or file bytes.
 pub fn mips(self: Layout) MipIterator {
     var remaining_faces = self.texture.face_mask;
     const face = topology.takeFace(&remaining_faces);

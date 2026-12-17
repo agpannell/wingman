@@ -1,10 +1,10 @@
-//! A reusable plan for producing a DDS in its final buffer. Call
-//! [init](#wingman.dds.TextureOutput.init) and reserve the layout's file size. Initialize the
-//! stored samples and padding using file-relative offsets or the
-//! [payload](#wingman.dds.TextureOutput.payload) slice. Call
-//! [finish](#wingman.dds.TextureOutput.finish) with that buffer to write the header. The plan holds
-//! a [Layout](#wingman.dds.Layout) and header for the same file. Keep those fields intact. The
-//! caller owns the buffer throughout.
+//! Generate texels or compressed blocks directly in a caller-owned DDS buffer. If you already have
+//! the samples, [TextureInput](#wingman.dds.TextureInput) can copy them for you.
+//!
+//! Call [init](#wingman.dds.TextureOutput.init) once for a given texture description. For each
+//! file, reserve layout.file_size bytes, fill the [payload](#wingman.dds.TextureOutput.payload)
+//! including padding and call [finish](#wingman.dds.TextureOutput.finish) on the full buffer. Keep
+//! both fields intact so the header agrees with the [Layout](#wingman.dds.Layout).
 
 const std = @import("std");
 const dds = @import("../dds.zig");
@@ -22,8 +22,8 @@ internal: State,
 
 const State = struct { header_bytes: [wire_header.extended_size]u8 };
 
-/// Validates the declarations and prepares the header without borrowing or allocating storage. Keep
-/// the returned fields intact. Use layout.file_size to reserve caller storage.
+/// Checks the texture and write options and prepares the header without allocating. The plan
+/// retains no buffer. Reuse it for files with the same description and different sample values.
 pub fn init(texture: dds.TextureInfo, options: dds.WriteOptions) dds.Error!TextureOutput {
     var base: RowLayout.Mip = undefined;
     const plan = try output_plan.measure(texture, options, .{ .base = &base });
@@ -52,22 +52,35 @@ pub fn init(texture: dds.TextureInfo, options: dds.WriteOptions) dds.Error!Textu
     return output;
 }
 
-/// Returns the writable payload within destination. It contains all planes in file order and any
-/// stored row padding. Offsets in the layout are relative to the full destination. The returned
-/// slice starts after the header. This step leaves the buffer untouched.
+/// Checks capacity and overlap with the plan, then returns the writable bytes after the header. The
+/// slice includes all planes and row padding. No bytes are initialized here. Subtract
+/// layout.header_size from a span's file offset to index this slice.
 pub fn payload(self: *const TextureOutput, destination: []u8) dds.OutputStorageError![]u8 {
     const file = try self.admit(destination);
     return file[self.layout.header_size..];
 }
 
-/// Writes the header to the same buffer used for production and returns the file prefix. The caller
-/// initializes all payload bytes, including padding, before this call. This method checks capacity
-/// and overlap with the plan, then writes the header.
+/// Writes only the header and returns the complete file within destination. Pass the same full
+/// buffer you filled, including space for the header. This call checks capacity and overlap with
+/// the plan. It cannot tell whether you initialized every sample and padding byte. On error it
+/// leaves the buffer as it was when called.
 pub fn finish(self: *const TextureOutput, destination: []u8) dds.OutputStorageError![]u8 {
     const file = try self.admit(destination);
     const header_size = self.layout.header_size;
     @memcpy(file[0..header_size], self.internal.header_bytes[0..header_size]);
     return file;
+}
+
+test finish {
+    const plan = try TextureOutput.init(.{ .width = 2, .format = .l8 }, .{});
+    var storage: [130]u8 = undefined;
+    const samples = try plan.payload(&storage);
+    samples[0] = 20;
+    samples[1] = 60;
+
+    const file = try plan.finish(&storage);
+    const image = try dds.Container.open(file, .{});
+    try std.testing.expectEqualSlices(u8, &.{ 20, 60 }, image.slice(.{}).?.data);
 }
 
 fn admit(self: *const TextureOutput, destination: []u8) dds.OutputStorageError![]u8 {

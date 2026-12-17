@@ -174,25 +174,40 @@ pub const Format = enum {
     }
 };
 
-/// Malformed framing or layout, an unsupported declaration, a caller limit or size overflow.
-pub const Error = error{ InvalidDds, UnsupportedFormat, LimitExceeded, SizeOverflow };
+/// Failures shared by DDS readers and writers.
+pub const Error = error{
+    /// The framing, dimensions, file length, source layout or read alignment is invalid.
+    InvalidDds,
+    /// Wingman cannot interpret the declaration or express it with the requested header and rows.
+    UnsupportedFormat,
+    /// At least one bound in Limits would be exceeded.
+    LimitExceeded,
+    /// A required size does not fit the target integer type or a DDS header field.
+    SizeOverflow,
+};
 
 /// The caller buffer is too short or its file prefix overlaps the source or prepared output plan.
 pub const OutputStorageError = error{ DestinationTooSmall, OverlappingStorage };
 
-/// Bounds shared by the reader and writer. They apply to stored data and its geometry.
+/// Inclusive bounds on the entire texture, even when opening just one plane. Set the same limits in
+/// [OpenOptions](#wingman.dds.OpenOptions) and [WriteOptions](#wingman.dds.WriteOptions) to apply
+/// one budget in both directions. These bounds describe stored data. A decoded image may need more
+/// memory.
 pub const Limits = struct {
     /// Maximum complete file size, including header and any row padding.
     maximum_encoded_bytes: usize = 256 * 1024 * 1024,
     /// Maximum base width and height in texels and maximum base depth in planes.
     maximum_extent: u32 = 4096,
-    /// Maximum number of stored mip levels per element or face.
+    /// Maximum levels per element or face, including mip zero. Geometry also bounds this count.
+    /// Halving the default maximum extent of 4096 down to one allows 13 levels.
     maximum_mip_count: u32 = @bitSizeOf(u32),
-    /// Maximum total two-dimensional slices across all layers, faces, mips and depths.
+    /// Maximum total planes across all layers, stored faces and mips. For a volume, add the depths
+    /// of all levels. A depth of four followed by two and one counts as seven planes.
     maximum_slices: usize = 1024 * 1024,
 };
 
-/// Container admission policy and optional layout facts supplied by a caller.
+/// How to read a DDS header and check the resulting layout. Start with the defaults. Supply missing
+/// storage details only when you know how the file was produced.
 pub const OpenOptions = struct {
     /// Independent limits on file bytes, base extents, mips per chain and total stored planes.
     limits: Limits = .{},
@@ -201,25 +216,29 @@ pub const OpenOptions = struct {
     /// header-only inspection finds different tight and padded sizes, pass the file size or
     /// alignment.
     row_alignment: ?u32 = null,
-    /// Storage layout for a compatible typeless DXGI family or a legacy numeric FourCC (normally a
-    /// four-character code). For numeric values 1 to 255, the caller decides compatibility. The
-    /// override supplies storage information alone. Concrete declarations take precedence.
+    /// Concrete storage for an ambiguous format. Wingman checks a typeless DXGI code against its
+    /// family. For a legacy numeric FourCC (1 through 255), the caller must verify the producer's
+    /// convention. Concrete declarations take precedence. This choice neither converts samples nor
+    /// declares sRGB. [Layout](#wingman.dds.Layout) records the original code when used.
     interpretation: ?Format = null,
 };
 
-/// Header, output row storage and resource bounds for serialization.
+/// How to write a DDS file. The defaults choose a header that can represent the texture and pack
+/// rows tightly. Use the same options for sizing and writing.
 pub const WriteOptions = struct {
     /// Header policy. The selected header must express every supplied declaration.
     header: HeaderPolicy = .automatic,
-    /// Row storage of the resulting file. DWORD padding requires an uncompressed legacy header.
+    /// Output row spacing. For individual planes this is independent of the source pitch. A
+    /// complete payload must already include the selected padding.
     row_alignment: RowAlignment = .tight,
-    /// Independent bounds on output geometry and storage, checked before copying or production.
+    /// Bounds on the complete file and its dimensions, checked before allocating or writing.
     limits: Limits = .{},
 
-    /// Which wire header can carry the input's shape and sample declarations.
+    /// Selects the header that describes the samples. An incompatible choice gives
+    /// UnsupportedFormat. The writer never converts samples to fit a header.
     pub const HeaderPolicy = enum {
-        /// Prefer a compatible legacy header. Tight RGBA10A2 and both signed and unsigned BC4/BC5
-        /// prefer DX10. DWORD rows select a compatible legacy header.
+        /// Prefer legacy when possible, except for tight RGBA10A2 and signed or unsigned BC4 and
+        /// BC5, which favor DX10. Partial cubes and DWORD rows always require legacy.
         automatic,
         /// Require legacy masks or FourCC. Permits partial cubes and legacy-only storage layouts.
         legacy,
@@ -232,7 +251,8 @@ pub const WriteOptions = struct {
     pub const RowAlignment = enum {
         /// Start each row immediately after the preceding row's sample bytes.
         tight,
-        /// Align raw legacy rows to four bytes. The slice writer fills padding with zeros.
+        /// Round each uncompressed legacy row up to a multiple of four bytes. The slice writer
+        /// fills the extra bytes with zeros. A packed payload preserves those bytes.
         dword,
     };
 };

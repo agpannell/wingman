@@ -1,10 +1,11 @@
-//! Borrowed KTX2 key/value metadata. Keys are sorted unique UTF-8 strings; values remain opaque
-//! binary bytes, including any stored terminators in those values. Open the metadata section alone
-//! or use Container.metadata after complete-file admission. Neither workflow allocates.
+//! Reads the optional key/value records that accompany a KTX2 texture. Use container.metadata for
+//! an open file or Metadata.open for a separate metadata section. Neither path allocates.
 //!
-//! Copies and independent iterators share immutable encoded backing. Keep admitted fields and those
-//! bytes unchanged through the last query. Recognition of an animation header checks only its key
-//! and twelve-byte value length; interpreting its timing fields belongs to the application.
+//! Keys are UTF-8 text. Values can contain arbitrary bytes. The iterator removes the zero byte that
+//! ends each key and skips the padding between records. It keeps every byte in the value.
+//!
+//! Entries and iterators can outlive the view. Keep the original bytes alive and unchanged until
+//! you finish using them. Copying a view or entry shares those bytes.
 const std = @import("std");
 const ktx2 = @import("../ktx2.zig");
 const layout = @import("layout.zig");
@@ -12,32 +13,32 @@ const Metadata = @This();
 
 /// Complete borrowed metadata section, including record lengths, key terminators and padding.
 data: []const u8,
-/// Number of admitted key/value records.
+/// Number of key/value pairs. Zero means the section is empty.
 entry_count: usize,
-/// Whether KTXanimData has a twelve-byte value, enabling structural BasisLZ animation-flag checks.
+/// True when KTXanimData has a twelve-byte value. KTX2 uses this to check BasisLZ animation flags.
+/// The caller interprets the timing fields.
 has_animation_header: bool,
 
-/// Malformed framing/key order or a metadata-byte/entry limit exceeded.
+/// The section is malformed or exceeds a metadata size or entry limit.
 pub const OpenError = error{ InvalidKtx2, LimitExceeded };
 
-/// One borrowed key/value pair, also used for supplied metadata in TextureInput. Both spans remain
-/// immutable through queries or writing; a writer supplies framing and the key's stored terminator.
+/// A pair of borrowed slices. When writing a TextureInput, supply just the key and value. The
+/// writer adds the length, key terminator and padding.
 pub const Entry = struct {
-    /// Nonempty UTF-8 key without its stored NUL terminator. Keys are unique and increasing in
-    /// UTF-8 byte order, which agrees with Unicode scalar ordering; a leading UTF-8 BOM is
-    /// forbidden.
+    /// Nonempty UTF-8 text without a leading byte order mark or any zero bytes. Supply unique keys
+    /// in increasing UTF-8 byte order.
     key: []const u8,
-    /// Opaque bytes after the key terminator, excluding wire padding; embedded zero bytes are
-    /// valid.
+    /// All bytes after the key terminator up to the declared end of the record. An empty value is
+    /// valid, as are embedded and trailing zeros.
     value: []const u8,
 };
 
-/// Independent traversal of admitted entries; advancing does not invalidate earlier borrowed pairs.
+/// Advances independently of other iterators over the same section.
 pub const Iterator = struct {
-    /// Remaining admitted records; advance only with next and keep the backing immutable.
+    /// Bytes of the records still to visit. Advance only by calling next.
     remaining: []const u8,
 
-    /// Returns the next borrowed record, or null at the exact metadata boundary.
+    /// Returns the next borrowed pair or null at the end. Earlier pairs remain usable.
     pub fn next(self: *Iterator) ?Entry {
         if (self.remaining.len == 0) return null;
         const size = read(u32, self.remaining, 0);
@@ -49,8 +50,9 @@ pub const Iterator = struct {
     }
 };
 
-/// Admits exact records, zero padding and sorted unique keys under the metadata-byte/entry limits.
-/// The empty section is valid. Other Options limits apply to the enclosing container.
+/// Checks a complete metadata section, including record lengths, sorted unique keys and zero
+/// padding. An empty slice is valid. Only maximum_metadata_bytes and maximum_metadata_entries apply
+/// here. Use Container.open to check the surrounding file.
 pub fn open(data: []const u8, options: ktx2.Options) OpenError!Metadata {
     if (data.len > options.limits.maximum_metadata_bytes) return error.LimitExceeded;
     var remaining = data;
@@ -81,7 +83,7 @@ pub fn open(data: []const u8, options: ktx2.Options) OpenError!Metadata {
     return result;
 }
 
-/// Starts a fresh traversal of the complete admitted metadata section.
+/// Starts at the first entry, even if another iterator has reached the end.
 pub fn iterator(self: Metadata) Iterator {
     return .{ .remaining = self.data };
 }

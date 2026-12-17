@@ -1,21 +1,18 @@
-//! A Khronos data format descriptor describes how texture pixels, called texels, are represented. A
-//! texel block is a repeating region encoded together: often one uncompressed texel or a small
-//! compressed tile. Sample declarations describe channel bit ranges, positions and numeric
-//! endpoints within that block; they do not contain the image's actual channel values. Storage
-//! planes contribute separate byte spans to a block; sample bit offsets address their logical
-//! concatenation, without requiring those spans to be adjacent in memory.
+//! Describes how a texture stores its pixels, called texels. For example, a red-only texture can
+//! store one byte per texel. Its descriptor says where the eight red bits are. The texture itself
+//! supplies the red value at each location.
 //!
-//! Descriptors can accompany image data independently or be embedded in a texture container. Open
-//! complete descriptor bytes with open, or write a basic descriptor from BasicInput. Integer wire
-//! fields are little-endian; copied declarations expose those fields as native Zig integers.
+//! A texel block is the region encoded together, such as one texel or a compressed tile. A
+//! descriptor block is a record about the format. The first record must be a Khronos basic block,
+//! version 2. Later records can be inspected as bytes with blocks.
 //!
-//! This view borrows immutable bytes and retains no allocator. Copies share that backing. Samples
-//! are copied records; Block and its Iterator borrow bytes. Keep the admitted fields and backing
-//! unchanged through all queries. BasicInput writes independent bytes into caller storage.
+//! Use open for a complete descriptor or read the descriptor field of an opened KTX2 container.
+//! Both views borrow immutable input. Copies of the view, blocks and iterators share the same
+//! bytes. A Sample is independent of the input. Use BasicInput to write a new basic descriptor.
 //!
-//! The supported profile begins with a Khronos basic-format version 2 block, followed by optional
-//! opaque blocks. Admission checks framing and field widths, without interpreting sample values,
-//! validating color-model rules or matching a graphics API's format enumeration.
+//! Integer fields use little-endian storage. The reader checks record boundaries and returns native
+//! Zig integers. The caller checks color-model rules and agreement with a graphics API format such
+//! as a Vulkan format.
 //!
 //! Reference: https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.html
 const std = @import("std");
@@ -27,15 +24,16 @@ const testing = std.testing;
 data: []const u8,
 /// Raw Khronos color-model identifier from the leading basic block.
 color_model: u8,
-/// Raw Khronos color-primaries identifier; zero declares unspecified primaries.
+/// Khronos identifier for the reference colors. Zero leaves the primaries unspecified.
 color_primaries: u8,
-/// Raw Khronos transfer-function identifier; no transfer conversion is performed.
+/// Identifier for the relationship between stored values and light. Zero means unspecified.
 transfer_function: u8,
-/// Encoded basic-block flags, including alpha association; no bits are interpreted here.
+/// Raw flags, including whether color values have been multiplied by alpha.
 flags: u8,
-/// Actual texel counts in four block dimensions, each in 1..256 rather than wire count-minus-one.
+/// Sizes of one texel block in four dimensions. Each value is a count from 1 through 256.
 block_extent: [4]u16,
-/// Declared bytes per block for each storage plane; zero can denote an unknown/variable size.
+/// Bytes contributed by each storage plane to one texel block. A zero can also indicate an unknown
+/// or variable size.
 bytes_plane: [8]u8,
 /// Number of sample records in the leading basic block, independent of following vendor blocks.
 sample_count: usize,
@@ -43,10 +41,11 @@ sample_count: usize,
 /// Malformed framing, or a descriptor without the supported leading basic-format version 2 block.
 pub const OpenError = error{ InvalidDescriptor, UnsupportedDescriptor };
 
-/// One copied basic sample declaration, independent of descriptor lifetime. Numeric endpoints and
-/// positions retain their encoded representation; this type performs no sample interpretation.
+/// Describes one channel sample within a texel block. The record contains no texture pixels. You
+/// can keep it after releasing the descriptor bytes.
 pub const Sample = struct {
-    /// Bit offset in the logical concatenation of this texel block's storage planes.
+    /// First bit of the sample, counting from zero. Count the storage planes in sequence even when
+    /// their bytes occupy separate regions of memory.
     bit_offset: u16,
     /// Actual number of bits, in 1..256; the wire stores one less.
     bit_length: u16,
@@ -60,7 +59,7 @@ pub const Sample = struct {
     upper: u32,
 };
 
-/// One admitted block. Header values are copied; data borrows the descriptor's immutable backing.
+/// One descriptor record. Its identifiers and version are copied. Its bytes borrow the input.
 pub const Block = struct {
     /// Seventeen-bit vendor identifier; zero denotes Khronos.
     vendor_id: u17,
@@ -93,8 +92,9 @@ pub const Block = struct {
     };
 };
 
-/// Checks exact size, block headers and the leading basic descriptor's sample-record framing.
-/// Additional blocks remain opaque. No allocation or color/layout interpretation occurs.
+/// Borrows exactly one descriptor, including its four-byte total size. Keep the bytes and returned
+/// fields unchanged while using the view. Checks the block sizes and the first block's sample
+/// records without allocating. Later blocks are checked only for framing.
 pub fn open(data: []const u8) OpenError!KhronosDataFormatDescriptor {
     if (data.len < 44 or data.len % 4 != 0 or read(u32, data, 0) != data.len) {
         return error.InvalidDescriptor;
@@ -141,7 +141,8 @@ test open {
     try testing.expectError(error.InvalidDescriptor, KhronosDataFormatDescriptor.open(&data));
 }
 
-/// Returns one copied basic-format sample, or null when the index is absent.
+/// Copies a sample declaration from the first block. Index zero selects the first sample. Returns
+/// null for any index at or beyond sample_count.
 pub fn sample(self: KhronosDataFormatDescriptor, index: usize) ?Sample {
     if (index >= self.sample_count) return null;
     const record = self.data[28 + index * 16 ..][0..16];
@@ -160,9 +161,9 @@ pub fn blocks(self: KhronosDataFormatDescriptor) Block.Iterator {
     return .{ .remaining = self.data[4..] };
 }
 
-/// Caller description for writing one basic-format version 2 descriptor. Samples are borrowed only
-/// through sizing/writing calls. Output contains one complete descriptor with no additional blocks;
-/// callers can retain raw descriptor bytes when other blocks or semantics are needed.
+/// Writes a complete descriptor with one Khronos basic block, version 2. Keep the sample
+/// declarations available during sizing and writing. To preserve additional blocks from an existing
+/// descriptor, copy its data slice instead.
 pub const BasicInput = struct {
     /// Khronos color-model identifier to write unchanged.
     color_model: u8,
@@ -184,8 +185,9 @@ pub const BasicInput = struct {
     /// Sizing failure, insufficient destination capacity or protected input/output overlap.
     pub const EncodeError = SizeError || error{ DestinationTooSmall, OverlappingStorage };
 
-    /// Validates representable field widths and returns exact descriptor bytes without allocating.
-    /// Color-model-specific sample/bit-layout rules remain with the codec or pixel format owner.
+    /// Checks the sample count, bit lengths and block dimensions. Returns the exact byte count,
+    /// including the size field. The caller checks whether the samples describe the intended pixel
+    /// format.
     pub fn encodedSize(self: *const BasicInput) SizeError!usize {
         if (self.samples.len == 0 or self.samples.len > (65535 - 24) / 16)
             return error.InvalidDescriptor;
@@ -198,8 +200,9 @@ pub const BasicInput = struct {
         return 28 + self.samples.len * 16;
     }
 
-    /// Writes the used prefix after validating capacity and overlap. Spare output and all output on
-    /// failure remain unchanged. Descriptor and sample-array storage may not overlap the prefix.
+    /// Returns the written prefix of output. Keep that prefix separate from this BasicInput and its
+    /// sample array. The result borrows only output. Spare capacity stays untouched and an error
+    /// leaves the entire output unchanged.
     pub fn encodeInto(self: *const BasicInput, output: []u8) EncodeError![]u8 {
         const size = try self.encodedSize();
         if (size > output.len) return error.DestinationTooSmall;

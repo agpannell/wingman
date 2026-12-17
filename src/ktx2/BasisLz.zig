@@ -1,14 +1,13 @@
-//! Borrowed ETC1S/BasisLZ image slices and compressed codebooks from an admitted KTX2 container.
-//! Construct with Container.basisLz. One RGB slice and optional alpha slice describe each image;
-//! compressed codebooks are shared by the texture. Directory order is mip, layer, face and depth,
-//! independent of the file's reversed mip storage. Queries allocate nothing and do not decode.
+//! Locates the compressed parts of an ETC1S texture stored with BasisLZ. Call Container.basisLz to
+//! get this view. Use image to find one image's color and optional alpha bytes. Use codebooks to
+//! find the tables shared by all images in the texture.
 //!
-//! ETC1S slices refer to shared color/intensity and selector codebooks. They need BasisLZ decoding
-//! to recover texture blocks; these slice bytes cannot be passed directly to etc.decodeBlock.
+//! The image bytes refer to entries in those tables. A BasisLZ decoder must resolve the references
+//! before you can use the texture blocks. Passing the compressed slices directly to etc.decodeBlock
+//! would interpret them as raw ETC1 blocks.
 //!
-//! Fields and backing remain immutable through queries. Copies borrow the complete file rather than
-//! the originating Container object. Framing, ranges and animation flags have been admitted;
-//! compressed contents, codebook values and actual temporal dependencies still need a codec.
+//! Queries allocate nothing. Keep the original file alive and unchanged while using the view or any
+//! of its slices. The Container object itself can go out of scope. Leave view fields unchanged.
 const std = @import("std");
 const ktx2 = @import("../ktx2.zig");
 const layout = @import("layout.zig");
@@ -16,41 +15,43 @@ const fixtures = @import("fixtures.zig");
 const BasisLz = @This();
 const testing = std.testing;
 
-/// Copied admitted topology used to address mip, layer, face and depth coordinates.
+/// Copied dimensions and counts used to locate an image.
 header: ktx2.Header,
-/// Complete immutable file backing the level index and encoded image bytes.
+/// Complete file bytes, including the level index and the image data it locates.
 container_data: []const u8,
-/// Admitted global section containing the image directory and compressed shared tables.
+/// The global section alone. It contains the image directory and shared compressed tables.
 data: []const u8,
 
-/// One image's paired encoded slices. Both borrow file bytes; copying this record retains no codec
-/// state. The application must decode before using pixels or actual prior-frame references.
+/// Compressed slices for one image. Both slices borrow bytes from the selected mip level. An
+/// animation decoder may also need the previous frame.
 pub const Image = struct {
-    /// Compressed RGB slice for the addressed image.
+    /// Encoded color data for this image.
     color: []const u8,
     /// Compressed alpha slice, empty when the descriptor declares no alpha.
     alpha: []const u8 = &.{},
-    /// Bit 1 marks a frame referring to the previous animation layer; other bits are reserved.
+    /// A value of 2 signals a reference to the previous animation layer. Zero means no such
+    /// reference is declared. Only a decoder can verify the actual dependency.
     flags: u32 = 0,
 };
 
-/// Compressed ETC1S codebooks and Huffman tables shared by the texture. Counts describe decoded
-/// entries; byte spans remain compressed. All spans borrow the original file's immutable backing.
+/// Tables shared by every image in the texture. Counts refer to entries after decoding. The slices
+/// borrow the compressed bytes in the global section.
 pub const Codebooks = struct {
-    /// Number of decoded endpoint entries, rather than bytes in the compressed endpoint span.
+    /// Number of endpoint entries the decoder should reconstruct.
     endpoint_count: u16,
-    /// Number of decoded selector entries, rather than bytes in the compressed selector span.
+    /// Number of selector entries the decoder should reconstruct.
     selector_count: u16,
-    /// Compressed endpoint-codebook bytes.
+    /// Compressed table of color and intensity information.
     endpoints: []const u8,
-    /// Compressed selector-codebook bytes.
+    /// Compressed table of patterns that select values for individual texels.
     selectors: []const u8,
     /// Compressed Huffman-table bytes used by image slices.
     tables: []const u8,
 };
 
-/// Borrows one image's encoded slices, or null for an absent coordinate. Coordinates are mip, array
-/// layer, cube face and depth plane; each absent axis has index zero. Mip zero is largest.
+/// Returns one image at the given zero-based coordinates, or null if any index is out of range. Mip
+/// zero is the largest level. Use zero for a missing axis. For a volume, each smaller mip halves
+/// the depth count, rounding down to a minimum of one.
 pub fn image(self: BasisLz, mip: u32, layer: u32, face: u32, depth: u32) ?Image {
     const header = self.header;
     if (mip >= header.levelCount()) return null;
@@ -89,7 +90,8 @@ test image {
     try testing.expectEqual(null, texture.basisLz().?.image(1, 0, 0, 0));
 }
 
-/// Borrows the admitted compressed endpoint/selector codebooks and Huffman tables.
+/// Locates the shared compressed tables without decoding them. Reuse the same result for all mip
+/// levels, layers, faces and depth slices.
 pub fn codebooks(self: BasisLz) Codebooks {
     // Shared tables follow the fixed header and every mip's layer/face/depth records.
     var count: usize = 0;
