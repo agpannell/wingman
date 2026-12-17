@@ -9,7 +9,7 @@ The row reader takes a [rectangle](image-region.md). Select the whole image
 with `x = 0`, `y = 0` and the source width and height. For a smaller rectangle
 the reader still checks the entire image. **Read until you get `null`**.
 A bad row below your selection or an invalid checksum can still cause an error.
-Compare row lifetimes and validation with JPEG and Radiance.
+[Compare row lifetimes and validation](streaming.md#compare-image-rows) with JPEG and Radiance.
 
 ## Read a crop
 

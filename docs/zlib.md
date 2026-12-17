@@ -99,7 +99,7 @@ A fragment is the portion of input you can offer now. Initialize a `decode.Strea
 workspace and a separate history buffer. Each `step` reports how far it read and how much it
 wrote. Advance past exactly `consumed` input bytes and keep the remainder for the next call.
 Copy or stage the `produced` prefix before reusing its output buffer. Hold all recovered bytes
-until the trailer has been verified. Try a damaged trailer
+until the trailer has been verified. [Try a damaged trailer](streaming.md#watch-a-checksum-fail-after-the-last-byte)
 to see how a decoder can return all the expected text and still reject the stream.
 
 | Status | Next action |

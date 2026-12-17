@@ -153,7 +153,7 @@ For column storage, `provisional` is false because the reader already
 verified the end of the file before returning the first row. In both
 orders, `null` also tells you that you have received every selected row.
 
-Compare PNG and JPEG rows if your application
+[Compare PNG and JPEG rows](streaming.md#compare-image-rows) if your application
 also reads those formats. Each reader checks the file at a different point.
 
 ## Diagnose a failure

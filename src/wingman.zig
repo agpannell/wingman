@@ -1,47 +1,69 @@
-//! Independent libraries for checksums, hashing, compression, containers, audio, images, font
-//! containers, texture containers and motion capture.
+//! Wingman provides Zig libraries for working with binary data and media. Import `wingman` and
+//! choose a library for the bytes you have. For example,
+//! `@import("wingman").adler32.hash("Wikipedia")` returns the checksum `0x11e60398`. See
+//! [hash](#wingman.adler32.hash) for an example of writing a checksum in zlib byte order.
 //!
-//! adler32 and crc provide format-specific checksums; xxhash provides classic and XXH3 seeded
-//! hashes. Each supports complete input and caller-owned streaming state, and the checksum
-//! libraries combine separately processed sequences. blake3 provides cryptographic hashing, keyed
-//! authentication and context-separated key derivation with seekable output.
+//! ## Check data or find a match
 //!
-//! lz4 provides raw blocks and standard frames, with dictionaries, bounded HC encoding and
-//! resumable codecs using caller-owned storage. deflate encodes and decodes raw RFC 1951 streams;
-//! zlib adds RFC 1950 framing, checksum verification and dictionary negotiation; gzip provides RFC
-//! 1952 members with CRC-32, optional metadata and concatenation.
+//! Use [adler32](#wingman.adler32) or [crc](#wingman.crc) when a format calls for that checksum.
+//! Both can combine checksums calculated on separate pieces. Use [xxhash](#wingman.xxhash) for fast
+//! lookups and [blake3](#wingman.blake3) for cryptographic digests, keyed authentication or key
+//! derivation. All four accept a complete buffer or a sequence of fragments.
 //!
-//! wav connects WAVE/RF64 containers to sample decoding and PCM16 RIFF writing. riff provides
-//! generic chunk framing. lpcm, g711 and adpcm convert raw sample representations or complete codec
-//! blocks when the layout is already known; playback and resampling stay with callers.
+//! ## Compress or restore bytes
 //!
-//! png reads and writes PNG images and APNG animations with explicit storage and sample policy.
-//! jpeg inspects JPEG-1 metadata, decodes native planes or RGBA, and writes DCT or predictive
-//! pictures. radiance reads and writes Radiance HDR pictures with explicit color and storage.
+//! Choose [gzip](#wingman.gzip) for a .gz file or [zlib](#wingman.zlib) for a zlib stream. Both
+//! wrap [deflate](#wingman.deflate), which handles the raw compressed data. Use [lz4](#wingman.lz4)
+//! for LZ4 blocks or frames. When decoding in pieces, keep unconsumed input for the next call and
+//! wait for the required checksum checks before accepting output.
 //!
-//! exif borrows classic TIFF attributes and thumbnail storage, including supported RGB/YCbCr
-//! thumbnail samples. icc inspects bounded uncompressed color-profile headers and opaque tag
-//! bodies. Orientation transforms, complete profile validation and color transforms stay with
-//! callers.
+//! ## Read or write sound
 //!
-//! dfont selects borrowed SFNT resources from Macintosh data-fork resource containers. sfnt borrows
-//! SFNT table directories and TTC/OTC collection members. Table payloads remain opaque, with
-//! explicit checksums; glyph interpretation, shaping and rendering stay with callers.
+//! Start with [wav](#wingman.wav) for a WAVE or RF64 file. Use [riff](#wingman.riff) to inspect
+//! named chunks in a RIFF or RIFX container. If you already know how the samples are stored, use
+//! [lpcm](#wingman.lpcm) for integer or floating-point samples, [g711](#wingman.g711) for A-law or
+//! mu-law voice bytes, or [adpcm](#wingman.adpcm) for Microsoft and IMA/DVI WAVE blocks.
 //!
-//! dds and ktx2 inspect and write texture containers with caller-supplied encoded data.
-//! KhronosDataFormatDescriptor inspects and writes independent texel-format descriptors. etc
-//! encodes and decodes ETC1 color and unsigned EAC component blocks.
+//! ## Work with pictures
 //!
-//! bvh owns a skeleton and its recorded frames; acclaim shares a reusable ASF skeleton among AMC
-//! clips and prepared pose evaluators. A skeleton supplies geometry/channel meanings, a frame holds
-//! raw values, and a pose interprets them as local/global RigidTransform values in caller storage.
-//! The formats retain their distinct rotation and unit contracts. Playback, interpolation,
-//! retargeting and producer coordinate conversion stay with callers.
+//! Use [png](#wingman.png) for still PNG pictures and APNG animations, [jpeg](#wingman.jpeg) for
+//! JPEG images, or [radiance](#wingman.radiance) for high dynamic range pictures. All three read
+//! and write images. To decode a rectangle, select an [ImageRegion](#wingman.ImageRegion).
 //!
-//! Container views and WAVE format coefficients can borrow encoded input. Decoded WAVE views borrow
-//! output samples; allocated Audio owners are released with the original allocator. Parallel WAVE
-//! conversion and BLAKE3 updates use std.Io and bounded caller workers, joining every job before
-//! return. Writer APIs use the caller's std.Io.Writer and leave flushing to the caller.
+//! Inspect camera settings and thumbnails with [exif](#wingman.exif) and color profiles with
+//! [icc](#wingman.icc). Your application decides how to apply orientation and color information.
+//!
+//! ## Locate texture data
+//!
+//! Use [ktx2](#wingman.ktx2) or [dds](#wingman.dds) to read and write texture containers. A KTX2
+//! level includes all images at one resolution. A DDS slice selects a single plane.
+//! [KhronosDataFormatDescriptor](#wingman.KhronosDataFormatDescriptor) describes how texels are
+//! stored. Use [etc](#wingman.etc) to encode or decode one 4×4 tile of ETC1 color or unsigned EAC
+//! data at a time.
+//!
+//! ## Find a font table
+//!
+//! Use [sfnt](#wingman.sfnt) to find tables in TrueType and OpenType fonts. For a collection,
+//! select a face from the whole file. For a Macintosh resource file, select the font bytes with
+//! [dfont](#wingman.dfont) first. Your application interprets the tables and renders text.
+//!
+//! ## Follow movement
+//!
+//! A skeleton describes how joints connect. Each frame records their movement. Use
+//! [bvh](#wingman.bvh) for a file containing both or [acclaim](#wingman.acclaim) for a skeleton
+//! shared by several recordings. Evaluating a frame gives one
+//! [RigidTransform](#wingman.RigidTransform) per joint or bone, relative to its parent or in file
+//! coordinates.
+//!
+//! ## Keep the right storage alive
+//!
+//! A borrowed view depends on its backing bytes. For example, a font table can point into the input
+//! file, while audio decoded into your buffer refers to the output samples. Keep those bytes alive
+//! and unchanged while using the view. Follow the owning type's cleanup instructions for allocated
+//! results. Copying an owner shares its allocations.
+//!
+//! Flush a buffered `std.Io.Writer` after the final write. Parallel BLAKE3 and WAVE operations use
+//! your `std.Io` and worker storage and finish all submitted jobs before returning.
 
 pub const adler32 = @import("adler32.zig");
 pub const crc = @import("crc.zig");

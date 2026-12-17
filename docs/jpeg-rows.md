@@ -15,8 +15,8 @@ row. They keep the [component planes](jpeg-decoding.md#read-the-stored-values)
 in memory. If you need to revisit rows in any order, consider
 [decoding into an image](jpeg-decoding.md) instead.
 
-If you also read PNG or Radiance, compare when each reader checks the
-picture before reusing the same loop.
+If you also read PNG or Radiance, [compare when each reader checks the
+picture](streaming.md#compare-image-rows) before reusing the same loop.
 
 Run each test independently with the [package setup](../README.md#use-it-in-a-project).
 

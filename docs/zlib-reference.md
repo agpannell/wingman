@@ -213,7 +213,7 @@ truncated input (`InvalidStream`), insufficient output (`OutputTooSmall`), and I
 | `encode.four_byte_runs.StreamEncoder` | Same methods, progress and error types as the general streaming encoder, with its own smaller `Workspace` and `Options`. |
 
 Both short calls use a 32 KiB window with no dictionary or work option. Keep the input separate
-from the entire output slice, including unused
+from the [entire output slice](buffers.md#when-the-entire-slice-counts), including unused
 capacity. Use the returned prefix as the compressed stream. Both calls check input length
 (`LimitExceeded`), then capacity (`OutputTooSmall`), then overlap (`OverlappingStorage`).
 Each namespace's `Error` contains those three errors. All three leave output unchanged.
