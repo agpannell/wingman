@@ -1,24 +1,19 @@
-//! Inspect Exif attributes and thumbnail storage in classic TIFF payloads without allocation.
+//! Read picture attributes and previews from Exif metadata without allocating.
 //!
-//! Pass TIFF bytes to `Metadata.open`, excluding any enclosing image header or JPEG Exif signature.
-//! Both TIFF byte orders are supported. Opening checks the bounded main image-file-directory (IFD)
-//! chain; selecting fields or child directories applies their own bounds and type checks. Unknown
-//! tags remain available as raw records, and unknown field types stay opaque until read.
+//! Start with [Metadata.open](#wingman.exif.Metadata.open) at the TIFF header, after any JPEG Exif
+//! signature. A directory is a table of attributes. Opening checks the main chain of directories in
+//! either TIFF byte order. Selecting an attribute checks its value separately.
 //!
-//! Use `Metadata.orientation` for the optional stored orientation, `Metadata.thumbnail` for IFD1
-//! storage, and `Metadata.Directory.strips` for recorded uncompressed byte ranges. These operations
-//! inspect stored declarations. `ThumbnailRaster` reads the supported uncompressed RGB/YCbCr
-//! strips; applications decode encoded JPEG thumbnails and apply orientation or profile transforms
-//! explicitly.
+//! Use [orientation](#wingman.exif.Metadata.orientation) for the primary picture's display order.
+//! Use [thumbnail](#wingman.exif.Metadata.thumbnail) to find an optional preview. Decode embedded
+//! JPEG bytes with a JPEG decoder. For uncompressed RGB or YCbCr strips, use
+//! [ThumbnailRaster.open](#wingman.exif.ThumbnailRaster.open) to read pixels in stored order. The
+//! caller handles rotation, reflection and color profile conversion.
 //!
-//! Views, directories, entries and selected payloads borrow unchanged TIFF bytes through their last
-//! use. Copied scalar values are independent. No allocator or cleanup is needed. Directory, entry
-//! and total-record limits bound each traversal; applications bound repeated child selection.
+//! Keep the TIFF bytes alive and unchanged while using any view. Copied numbers and pixels are
+//! independent. No cleanup is required. Bound repeated child directory lookups in your application.
 //!
-//! References: CIPA DC-008 sections 4.5.8 and 4.6, classic TIFF directory/value framing, and
-//! Brent's cycle checkpoints. This reader does not interpret every Exif tag or support other TIFF
-//! raster compression and sample layouts. https://www.cipa.jp/std/documents/e/DC-008-2012_E.pdf
-//! https://maths-people.anu.edu.au/~brent/pd/rpb051i.pdf
+//! See CIPA DC-008 sections 4.5.8 and 4.6 and TIFF 6.0 for directory and value layouts.
 
 pub const Metadata = @import("exif/Metadata.zig");
 pub const ThumbnailRaster = @import("exif/ThumbnailRaster.zig");

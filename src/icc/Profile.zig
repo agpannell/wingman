@@ -1,14 +1,15 @@
-//! An ICC profile relates device color values to standard reference colors. This borrowed v2/v4
-//! view checks header declarations and opaque tag ranges. Opening allocates nothing and checks
-//! every body independently, including version-specific padding. Keep the complete source live and
-//! unchanged through the last profile or tag use. Construct with `open` and preserve the admitted
-//! `source` and `tag_count` fields.
+//! A borrowed ICC v2 or v4 profile. The header describes the device and color spaces. Each record
+//! in the tag table names a piece of data and gives its location in the profile.
+//!
+//! Use [open](#wingman.icc.Profile.open) to check the header and all tag ranges. Keep the returned
+//! fields and source bytes unchanged. Copies share the same storage. A tag or its data can outlive
+//! the profile value if the original bytes remain available.
 const std = @import("std");
 const Profile = @This();
 
 /// Complete declared profile bytes, live and unchanged through the last tag borrow.
 source: []const u8,
-/// Four encoded version bytes; the first names major version 2 or 4.
+/// Raw version bytes. The first byte gives the major version, 2 or 4.
 version: [4]u8,
 /// Encoded device/profile class signature, such as `mntr`.
 device_class: [4]u8,
@@ -16,7 +17,7 @@ device_class: [4]u8,
 color_space: [4]u8,
 /// Encoded profile connection-space signature, typically `XYZ ` or `Lab `.
 connection_space: [4]u8,
-/// Header rendering-intent declaration, 0–3; no transform is selected or applied.
+/// Preferred rendering intent from the header, 0 through 3. Reading it applies no transform.
 rendering_intent: u32,
 /// Number of checked tag records.
 tag_count: u32,
@@ -27,16 +28,17 @@ pub const LookupError = error{InvalidIcc};
 /// Malformed or unsupported profile storage, or an exceeded tag allowance.
 pub const Error = LookupError || error{ UnsupportedIcc, MetadataLimitExceeded };
 
-/// Structural tag-table admission, independent of profile backing allocation.
+/// Bounds the table scan. Limit the size of the profile separately before loading it.
 pub const Limits = struct {
-    /// Required maximum tag count; no implicit allowance is selected.
+    /// Required maximum number of records, including duplicates. Zero allows only an empty table.
     tags: usize,
 };
 
-/// Checks the bounded header/tag structure, including every tag's payload range. V4 length includes
-/// final alignment padding; every tag's pad bytes must be zero. V2 requires aligned starts without
-/// imposing those v4 padding rules. `limits.tags` is independent of the profile byte allocation
-/// limit imposed by its owner.
+/// Pass exactly the uncompressed profile bytes, including any alignment padding. The declared size
+/// must match the slice length. Opening checks the tag count against `limits.tags` before reading
+/// any records, then checks each body range independently. Bodies may share storage. Both versions
+/// require four-byte-aligned body offsets. Version 4 also requires an aligned profile length and
+/// zero padding after each body. Tag contents remain uninterpreted.
 pub fn open(source: []const u8, limits: Limits) Error!Profile {
     const maximum_tags = limits.tags;
     if (source.len < 132) return error.InvalidIcc;
@@ -66,7 +68,7 @@ pub fn open(source: []const u8, limits: Limits) Error!Profile {
         .rendering_intent = rendering_intent,
         .tag_count = tag_count,
     };
-    // Each record is admitted independently: different signatures may share body storage.
+    // Check ranges independently because different tags can share the same data.
     for (0..tag_count) |index| {
         const record = profile.tagRecord(index);
         const body_offset = readU32(record, 4);
@@ -90,7 +92,7 @@ pub fn open(source: []const u8, limits: Limits) Error!Profile {
 }
 
 test open {
-    // Authored storage control; not a complete color-management profile.
+    // This example omits tags needed for color conversion.
     const bytes = storage: {
         var input: [156]u8 = @splat(0);
         input[3] = 156;
@@ -117,8 +119,8 @@ test open {
     try std.testing.expectEqual(null, try profile.find("rXYZ".*));
 }
 
-/// Copies one tag signature and borrows its prechecked opaque body; null means the index is out of
-/// range. Enumeration keeps encoded order and duplicates. Different records may share storage.
+/// Reads the record at a zero-based table position in constant time. Returns null for an index at
+/// or beyond `tag_count`. Iterating this way preserves the original order and duplicates.
 pub fn tag(self: Profile, index: usize) ?Tag {
     if (index >= self.tag_count) return null;
     const record = self.tagRecord(index);
@@ -127,8 +129,9 @@ pub fn tag(self: Profile, index: usize) ?Tag {
     return .{ .signature = record[0..4].*, .data = self.source[body_offset..][0..body_bytes] };
 }
 
-/// Selects the unique tag with this exact raw signature, or null when absent. Multiple matching
-/// records return InvalidIcc, even when they share a body. Unsorted records are scanned in order.
+/// Scans the table for an exact four-byte signature such as `"rTRC".*`. A missing tag gives null. A
+/// second match gives `InvalidIcc` even if both records point to the same bytes. Use
+/// [tag](#wingman.icc.Profile.tag) to inspect duplicates.
 pub fn find(self: Profile, signature: [4]u8) LookupError!?Tag {
     var found: ?usize = null;
     for (0..self.tag_count) |index| {
@@ -141,18 +144,18 @@ pub fn find(self: Profile, signature: [4]u8) LookupError!?Tag {
 }
 
 fn tagRecord(self: Profile, index: usize) *const [12]u8 {
-    // Callers bound the index by the complete table admitted by open.
+    // `open` checked the whole table and callers have already checked the index.
     const record_offset = 132 + index * 12;
     return self.source[record_offset..][0..12];
 }
 
-/// A copied tag-record signature and its borrowed body. The body can outlive this descriptor or its
-/// Profile while the original source stays live and unchanged. Body semantics remain opaque.
+/// A table record and the bytes it references. Two tags with different purposes can share one body.
+/// Keep the original profile bytes unchanged while reading `data`.
 pub const Tag = struct {
-    /// Copied tag-record signature identifying its purpose; distinct from the body's type bytes.
+    /// Copied four-byte name identifying the purpose of this tag, such as `rTRC` for red.
     signature: [4]u8,
     /// Complete tag body borrowed from source, excluding alignment padding. Its first four bytes
-    /// encode a body type; neither that type nor its following reserved bytes are interpreted.
+    /// give the type, such as `curv` for a curve. Four reserved bytes follow the type.
     data: []const u8,
 };
 
@@ -160,7 +163,7 @@ fn readU32(bytes: []const u8, offset: usize) u32 {
     return std.mem.readInt(u32, bytes[offset..][0..4], .big);
 }
 
-// Authored storage control; not a complete color-management profile.
+// This example omits tags needed for color conversion.
 const testing_icc = struct {
     /// Constructs the complete small frozen profile, without consulting the reader.
     fn minimalProfile() [156]u8 {

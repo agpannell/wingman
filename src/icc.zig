@@ -1,23 +1,20 @@
-//! ICC color profiles describe how device color values relate to standard color spaces. Inspect
-//! their v2/v4 headers and opaque tag storage without allocating memory or applying a transform.
+//! Inspect the color profile that accompanies a picture. An ICC profile describes how device values
+//! relate to reference colors. A color management system uses that information to convert pixels
+//! for another device.
 //!
-//! Pass the complete uncompressed profile's used byte prefix to `Profile.open`, with a tag-count
-//! limit. Opening checks declared size, file signature, major version, rendering intent, tag bounds
-//! and alignment. It admits shared tag bodies; selecting a duplicate tag signature is an error. V4
-//! requires zero tag padding, while v2 permits an unpadded final body.
+//! Start with the complete uncompressed profile. For JPEG, assemble the numbered fragments. For
+//! PNG, expand the compressed profile. Pass exactly the resulting bytes and a tag count limit to
+//! [Profile.open](#wingman.icc.Profile.open).
 //!
-//! Header fields are copied values. `Profile`, `Profile.Tag` and tag payloads borrow the original
-//! bytes; keep them live and unchanged through their last use. No cleanup is needed. The
-//! `Profile.open` example demonstrates inspection and tag selection.
+//! Read the header fields, [list tags](#wingman.icc.Profile.tag) in table order or
+//! [find a tag](#wingman.icc.Profile.find) by its four-byte signature. Keep the source alive and
+//! unchanged while using a profile, tag or body slice. Inspection needs no allocator or cleanup.
 //!
-//! Each body range is checked independently. Admission does not require contiguous or disjoint
-//! bodies, validate other header encodings or establish complete ICC conformance. Tag bodies remain
-//! opaque: transform mathematics, required-tag completeness and agreement with an enclosing image's
-//! channels are not checked. Applications select and apply color transforms. PNG profile expansion
-//! and JPEG profile assembly are container work.
+//! Wingman checks v2 and v4 storage. It leaves tag contents, required tags, agreement with image
+//! channels and color conversion to the caller.
 //!
-//! References: https://www.color.org/specification/ICC.1-2001-04.pdf and
-//! https://www.color.org/specification/ICC.1-2022-05.pdf
+//! [ICC v2](https://www.color.org/specification/ICC.1-2001-04.pdf) and
+//! [ICC v4](https://www.color.org/specification/ICC.1-2022-05.pdf) define the profile layouts.
 
 pub const Profile = @import("icc/Profile.zig");
 

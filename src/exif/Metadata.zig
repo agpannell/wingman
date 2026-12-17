@@ -1,23 +1,24 @@
-//! Borrowed Exif attributes and thumbnail declarations in a classic TIFF payload. Each image-file
-//! directory (IFD) collects attribute records with a tag, type, element count and encoded value.
-//! Opening checks the main directory chain and structural allowances; interpreting fields and
-//! following child-directory pointers remain explicit. Keep the complete source live and unchanged
-//! through the last metadata, directory, entry or strip use; copies share it. Construct with `open`
-//! and preserve the returned source, limits and directory coordinates.
+//! A borrowed view of a classic TIFF payload. Each image file directory (IFD) groups attributes
+//! such as orientation. Each entry gives a tag number, a type, an element count and the value or
+//! its location in the source.
+//!
+//! Start with [open](#wingman.exif.Metadata.open), then use
+//! [primary](#wingman.exif.Metadata.primary) to inspect the first directory. Keep the returned
+//! fields unchanged. Copies and all derived views share the original TIFF bytes, which must stay
+//! alive and unchanged until the last use.
 const std = @import("std");
 const testing_exif = @import("fixtures.zig").testing_exif;
 const Metadata = @This();
 
-/// Complete TIFF bytes; the source must stay live and unchanged through the last metadata use.
+/// Complete borrowed TIFF bytes, starting at the byte order marker.
 source: []const u8,
 /// Byte order used by directory entries, offsets and numeric values.
 endian: std.builtin.Endian,
 /// Byte offset of IFD0 relative to the TIFF header.
 first_directory_offset: u32,
-/// Copied structural allowances used for main-chain admission and separate directory/strip
-/// selection.
+/// Limits for the main chain and for each separate directory or strip selection.
 limits: Limits,
-/// Checked directory headers and entries in the complete admitted main chain.
+/// Checked directory headers and entries in the main chain.
 record_count: usize = 0,
 
 /// Malformed or unsupported selected Exif storage, or an exhausted structural allowance.
@@ -25,14 +26,14 @@ pub const Error = Directory.Entry.Error || error{MetadataLimitExceeded};
 
 /// Limits apply to structural directories, independently of image decoding.
 pub const Limits = struct {
-    /// Maximum directory visits in the main next-IFD chain, including IFD0. Admission may stop
-    /// traversal before a cycle is established.
+    /// Maximum directory visits in the main next-IFD chain, including IFD0. This limit can stop
+    /// traversal before a cycle is detected.
     directories: usize = 16,
     /// Maximum entries across the main chain. Separately bounds the entries in one selected
     /// directory and the strip offset/count pairs admitted by `Directory.strips`.
     entries: usize = 4096,
     /// Maximum combined directory headers and entries across the main chain. A separately selected
-    /// directory admits its own header/entries under the same ceiling; repeated selections are not
+    /// directory uses the same limit for its header and entries. Repeated selections are not
     /// accumulated. By default only the directory and entry ceilings constrain traversal.
     records: usize = std.math.maxInt(usize),
 };
@@ -51,10 +52,10 @@ pub const Orientation = enum(u16) {
     left_bottom = 8,
 };
 
-/// Checks the TIFF header, complete main directory bounds, record budgets and cycles. Limits
-/// precede reading another directory or an over-budget directory's entry body. Pixel/field payloads
-/// are checked when selected; unknown tags and maker notes stay opaque. Unrepresentable or
-/// out-of-source directory extents return InvalidExif after limit admission.
+/// Checks the TIFF header, directory bounds and cycles in the main chain. Pass `.{}` for default
+/// limits. A limit can stop traversal before a truncated directory or cycle is detected.
+/// Out-of-range directory storage gives `InvalidExif`. Values and child directories are checked
+/// only when selected, so unfamiliar tags can be left unread.
 pub fn open(source: []const u8, limits: Limits) Error!Metadata {
     if (source.len < 8) return error.InvalidExif;
     const endian: std.builtin.Endian = if (std.mem.eql(
@@ -178,10 +179,9 @@ pub fn thumbnail(self: Metadata) Error!?Thumbnail {
     };
 }
 
-/// Selects one directory at a TIFF-relative offset, checking entry/record limits and bounds. Its
-/// header and entries use an independent ceiling; main-chain visits are not subtracted.
-/// Unrepresentable extents and out-of-source storage return InvalidExif after limit admission. This
-/// does not recursively follow its pointers or claim that its tag semantics are valid.
+/// Reads one directory at a byte offset from the TIFF header without following its pointers. Its
+/// header and entries have the full record and entry limits available, independent of earlier
+/// reads. Out-of-range storage gives `InvalidExif` once the limits allow the read.
 pub fn directoryAt(self: Metadata, offset: u32) Directory.OpenError!Directory {
     if (self.limits.records == 0) return error.MetadataLimitExceeded;
     return Directory.open(self, offset, @min(self.limits.entries, self.limits.records - 1));
@@ -193,10 +193,9 @@ fn range(self: Metadata, offset: u32, count: usize) error{InvalidExif}![]const u
     return self.source[offset..][0..count];
 }
 
-/// Checked directory storage; entry payload interpretation is an explicit selection. Obtain through
-/// a `Metadata` directory method or `Directory.child` and preserve the returned source, byte order
-/// and checked directory fields. Copies borrow the same TIFF backing; keep it live and unchanged
-/// through the last directory or selected-entry use.
+/// A checked table of entries. Start with `metadata.primary()` and use `find` for a known tag or
+/// `entry` for a zero-based index. Reading a value checks its storage separately. Keep the returned
+/// fields and the original TIFF bytes unchanged while using the table or any of its entries.
 pub const Directory = struct {
     /// Copied source view and limits; the complete TIFF backing remains borrowed.
     metadata: Metadata,
@@ -206,7 +205,7 @@ pub const Directory = struct {
     entry_count: u16,
     /// Borrowed directory records, excluding count and next-directory offset.
     entry_records: []const u8,
-    /// Zero ends the main chain; otherwise names its next directory.
+    /// TIFF-relative offset of the next directory, or zero at the end of the chain.
     next_offset: u32,
 
     /// A duplicate selected tag or malformed selected storage.
@@ -253,8 +252,8 @@ pub const Directory = struct {
         return self.entry_records[index * 12 ..][0..12];
     }
 
-    /// Borrows a child IFD named by one unsigned offset; direct self-cycles are malformed. No
-    /// recursive traversal occurs. Callers bound their own repeated child selections.
+    /// Follows one unsigned offset. A missing tag gives `null` and a pointer back to this directory
+    /// gives `InvalidExif`. Track visits yourself to detect cycles through other directories.
     pub fn child(self: Directory, tag: u16) Metadata.Error!?Directory {
         const pointer = (try self.find(tag)) orelse return null;
         const offset = try pointer.unsignedScalar();
@@ -425,7 +424,7 @@ pub const Directory = struct {
                     error.InvalidExif,
                     (try short.primary()).entry(0).?.unsignedRational(0),
                 );
-                // Previous source borrows have retired; each malformed value is admitted afresh.
+                // Reopen after each edit so no view is reused across changes to the source.
                 std.mem.writeInt(u32, wire[30..34], 0, endian);
                 const zero = try Metadata.open(&wire, .{});
                 try std.testing.expectError(

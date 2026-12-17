@@ -1,9 +1,9 @@
-//! Inspect authored ICC storage, including unsorted tags sharing one opaque body.
+//! Find three channel tags that point to the same tone curve in an ICC profile.
 const std = @import("std");
 const icc = @import("wingman").icc;
 
 pub fn main(init: std.process.Init) !void {
-    // Profile and tag views borrow the complete declared profile; keep these bytes unchanged.
+    // Keep the profile bytes unchanged until the last use of the shared curve.
     const bytes = sampleProfile();
     var buffer: [1024]u8 = undefined;
     var output: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
@@ -42,8 +42,8 @@ pub fn main(init: std.process.Init) !void {
         }
         break :inspected red.data;
     };
-    // Only the immutable source backs this body; Profile and Tag descriptors have retired. The
-    // fourteen-byte body excludes the two zero padding bytes included in the profile length.
+    // The curve still points into `bytes` after the profile and tags go out of scope. Its fourteen
+    // bytes exclude the two padding bytes at the end of the profile.
     if (shared_body.ptr != bytes[168..].ptr or shared_body.len != 14) return error.WrongBorrow;
     if (!std.mem.eql(u8, shared_body[0..4], "curv")) return error.WrongBodyType;
     try output.interface.writeAll(
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     try output.interface.flush();
 }
 
-// Independent authored storage control, not a complete color-management profile.
+// Only the fields needed to demonstrate shared storage are populated.
 fn sampleProfile() [184]u8 {
     var bytes: [184]u8 = @splat(0);
     std.mem.writeInt(u32, bytes[0..4], bytes.len, .big);

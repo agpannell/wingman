@@ -1,8 +1,9 @@
-//! A borrowed eight-bit RGB or YCbCr Exif thumbnail on its stored pixel grid. Opening admits every
-//! strip, sample declaration and color equation without allocating. Keep the complete TIFF source
-//! and returned state unchanged through the last sample read. Sampling applies no orientation or
-//! profile transform. RGB supports chunky/planar strips; YCbCr supports chunky 4:2:2/4:2:0 strips.
-//! Other compression, sample depths and photometric layouts are unsupported.
+//! A view of uncompressed eight-bit Exif thumbnail pixels. RGB can store channels together or in
+//! separate planes. YCbCr supports interleaved 4:2:2 and 4:2:0 strips.
+//!
+//! Pass the thumbnail directory to [open](#wingman.exif.ThumbnailRaster.open). Keep the returned
+//! fields and original TIFF bytes unchanged while using [rgb](#wingman.exif.ThumbnailRaster.rgb).
+//! Sampling uses stored coordinates without applying orientation or a color profile.
 const std = @import("std");
 const Metadata = @import("Metadata.zig");
 const Directory = Metadata.Directory;
@@ -20,19 +21,19 @@ endian: std.builtin.Endian,
 width: u32,
 /// Nonzero stored pixel height, before orientation.
 height: u32,
-/// Declared rows in a complete strip; the last strip may be shorter.
+/// Rows in a full strip. The last strip may be shorter.
 rows_per_strip: u32,
 /// RGB channels occupy separate strips when true.
 planar: bool,
 /// FillOrder 2 reverses bits within each stored byte.
 reverse_bits: bool,
-/// Number of strips in each RGB plane or the YCbCr interleaved raster.
+/// Strips per channel for planar RGB, or the total strip count for interleaved pixels.
 strips_per_plane: usize,
 /// Prechecked borrowed strip offsets; do not modify their source.
 strip_offsets: EncodedStripTable,
 /// Prechecked borrowed exact strip byte counts.
 strip_byte_counts: EncodedStripTable,
-/// Admitted conversion and rounding state, or null for direct RGB; preserve it after `open`.
+/// Color conversion and rounding state for YCbCr, or null for direct RGB.
 ycbcr_converter: ?YcbcrConverter = null,
 
 /// Malformed/unsupported metadata, exhausted structural allowance, invalid extent or size overflow.
@@ -40,24 +41,23 @@ pub const Error = Metadata.Error || error{ InvalidImageExtent, SizeOverflow };
 
 pub const YcbcrReferenceDefaults = YcbcrCalibration.YcbcrReferenceDefaults;
 
-/// Structural allowance for one thumbnail admission, independent of metadata-chain traversal.
+/// Bounds the work of opening one thumbnail independently of `Metadata.open`.
 pub const Limits = struct {
     /// Maximum directory header plus entries plus strip offset/count pairs checked by `open`.
     records: usize = 4096,
 };
 
-/// Admission policy for one borrowed thumbnail; source storage stays with the caller.
+/// Controls layout checks and missing color defaults for one thumbnail.
 pub const OpenOptions = struct {
-    /// Independent structural allowance for this raster admission.
+    /// Maximum work for the directory and strip tables.
     limits: Limits = .{},
     /// Interpretation used only when the source omits YCbCr ReferenceBlackWhite.
     ycbcr_reference_defaults: YcbcrReferenceDefaults = .full_range,
 };
 
-/// Admits the selected uncompressed directory and all referenced strips without allocating. Limits
-/// count one directory header, each entry and each strip offset/count pair. Unsupported
-/// declarations, malformed references and exhausted admission publish no view; the source remains
-/// unchanged.
+/// Checks the uncompressed layout, color calibration and exact length of every strip before
+/// returning a view. Pass `.{}` for defaults. The record limit counts one directory header, each
+/// entry and each strip offset and length pair. No pixel buffer or allocator is needed.
 pub fn open(directory: Directory, options: OpenOptions) Error!ThumbnailRaster {
     const defaults = options.ycbcr_reference_defaults;
     const maximum_records = options.limits.records;
@@ -196,10 +196,9 @@ fn strip(self: ThumbnailRaster, index: usize) []const u8 {
     return self.source[offset..][0..count];
 }
 
-/// Returns one RGB8 pixel on the stored grid. YCbCr conversion clips final components to 0–255 and
-/// rounds to the nearest code; an exact mathematical half may select either adjacent code.
-/// Coordinates must satisfy x < width and y < height. Source storage must remain unchanged; no
-/// allocation occurs. The returned array copies red, green and blue codes, in that order.
+/// Copies one pixel as red, green and blue bytes. Coordinates start at zero on the stored grid. The
+/// caller must ensure `x < width` and `y < height`. YCbCr conversion clips only the final
+/// components to 0–255 and rounds to the nearest integer. Either neighbor is valid at an exact tie.
 pub fn rgb(self: ThumbnailRaster, x: usize, y: usize) [3]u8 {
     std.debug.assert(x < self.width and y < self.height);
     if (self.ycbcr_converter) |color| {
