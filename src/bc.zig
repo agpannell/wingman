@@ -1,10 +1,11 @@
-//! Decode BC1–BC7 and encode BC1–BC5 and BC7 blocks. Each stored block represents a 4×4 tile of
-//! texels (texture pixels). Each texel selects a value from a palette built from the block's stored
-//! endpoints.
+//! Encode and decode BC1–BC7 GPU texture data on the CPU. Each stored block represents a 4×4 tile
+//! of texels (texture pixels). Each texel selects a value from a palette built from the block's
+//! stored endpoints.
 //!
 //! Choose a [Format](#wingman.bc.Format) for the stored blocks. The one-block functions use caller
 //! buffers. BC1–BC3 and BC7 use RGBA8. BC4 and BC5 use one or two normalized bytes per texel. Use
-//! [decodeBlockF32](#wingman.bc.decodeBlockF32) for BC6H's native floating-point RGB.
+//! [decodeBlockF32](#wingman.bc.decodeBlockF32) and [encodeBlockF32](#wingman.bc.encodeBlockF32)
+//! for BC6H's native floating-point RGB.
 //!
 //! [EncodedImage](#wingman.bc.EncodedImage) borrows blocks for raster decoding. It accepts pitched
 //! rows, writes into caller storage or allocates tightly packed output, and can use a caller's
@@ -21,7 +22,10 @@ pub const decodeBlockF32 = block.decodeBlockF32;
 pub const Effort = block.Effort;
 pub const EncodeOptions = block.EncodeOptions;
 pub const EncodeError = block.EncodeError;
+pub const EncodeF32Error = block.EncodeF32Error;
+pub const blockEncodeWorkUnits = block.blockEncodeWorkUnits;
 pub const encodeBlock = block.encodeBlock;
+pub const encodeBlockF32 = block.encodeBlockF32;
 
 /// Wire encoding of one 4×4 BC block, including its channel interpretation.
 pub const Format = enum {

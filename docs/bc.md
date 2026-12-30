@@ -2,7 +2,7 @@
 
 Block compression stores a texture as independent 4×4 tiles. Each texel, or texture pixel, selects
 a color or component value from a small palette constructed from the block's endpoints. Use
-`wingman.bc` to decode BC1–BC7 rasters and encode BC1–BC5 and BC7 blocks on the CPU.
+`wingman.bc` to decode BC1–BC7 rasters and encode BC1–BC7 blocks on the CPU.
 
 For a complete example, see the [consumer tests](../examples/consumer/src/main.zig) that
 decode a BC1 mip directly from a KTX2 level.
@@ -99,7 +99,30 @@ treats −128 and −127 as the same signed component value.
   A uniform BC7 tile reconstructs each RGBA byte exactly. On other tiles, fitting can change
   alpha even when every input texel is opaque.
 
-Use `.fast` for less work or `.refined` for a wider search than the default `.balanced`.
+For BC6H, pass 48 native `f32` RGB samples to `bc.encodeBlockF32`. Unsigned BC6H accepts
+finite samples from 0 through 65504. Signed BC6H accepts finite samples from −65504 through
+65504. Either zero sign is valid. BC6H scores candidates by squared error in the supplied numeric
+RGB values, with equal weights for the three channels. The encoded blocks reconstruct finite
+values. When every texel has the same RGB bit patterns, the encoder selects the nearest finite
+half-float value for each channel.
+
+Both block functions require disjoint used prefixes. They allocate nothing, preserve the
+destination on error and leave spare capacity untouched on success.
+
+### Search effort and work limits
+
+The default `.balanced` search adds endpoint refits and tries ranked partitions for BC6H and
+BC7. Use `.fast` for less work or `.refined` for a wider search. Each tier retains the
+lower-effort candidates under the sum of squared component errors and writes the same number of
+bytes.
+
+`blockEncodeWorkUnits` gives the conservative reservation for one stored block. The reservation
+stays the same if fitting finishes early.
+
+| Format | `.fast` | `.balanced` | `.refined` |
+| --- | ---: | ---: | ---: |
+| BC6H | 8,192 | 1,048,576 | 16,777,216 |
+| BC7 | 8,192 | 524,288 | 4,194,304 |
 
 If the work reservation exceeds `bc.EncodeOptions.maximum_work_units`, encoding returns
 `WorkBudgetExceeded` before writing output.

@@ -7,6 +7,7 @@ const texel_mask = @import("texel_mask.zig");
 const ColorFit = @import("ColorFit.zig");
 const ScalarBlock = @import("ScalarBlock.zig");
 const ScalarFit = @import("ScalarFit.zig");
+const Bc6hFit = @import("Bc6hFit.zig");
 const Bc7Fit = @import("Bc7Fit.zig");
 const bc6h = @import("bc6h.zig");
 const bc7 = @import("bc7.zig");
@@ -28,11 +29,11 @@ pub const DecodeError = error{
 /// Bounded search over palette endpoints. Wider searches retain earlier candidates under Wingman's
 /// sum of squared component errors.
 pub const Effort = enum {
-    /// Uses a short search starting from texel bounds. BC7 fits a single subset.
+    /// Uses a short search starting from texel bounds. BC6H and BC7 fit a single subset.
     fast,
-    /// Adds or repeats endpoint refits. BC7 also tries ranked partitions.
+    /// Adds or repeats endpoint refits. BC6H and BC7 also try ranked partitions.
     balanced,
-    /// Tests nearby endpoint codes in BC1–BC5 and adds mode or partition choices in BC7.
+    /// Tests nearby endpoint codes in BC1–BC5 and adds mode or partition choices in BC6H and BC7.
     refined,
 };
 
@@ -60,9 +61,12 @@ pub const EncodeError = error{
     WorkBudgetExceeded,
 };
 
+/// Block encoding errors, including nonfinite or out-of-range BC6H input samples.
+pub const EncodeF32Error = EncodeError || Bc6hFit.SampleError;
+
 /// Conservative work reservation for one stored block at the given effort. The reservation covers
 /// setup and palette scoring and stays the same if fitting finishes early.
-fn blockEncodeWorkUnits(format: Format, effort: Effort) u64 {
+pub fn blockEncodeWorkUnits(format: Format, effort: Effort) u64 {
     const color = ColorFit.workUnits(effort);
     const scalar = ScalarFit.workUnits(effort);
     return switch (format) {
@@ -71,7 +75,7 @@ fn blockEncodeWorkUnits(format: Format, effort: Effort) u64 {
         .bc3 => color + scalar,
         .bc4_unorm, .bc4_snorm => scalar,
         .bc5_unorm, .bc5_snorm => 2 * scalar,
-        .bc6h_ufloat, .bc6h_sfloat => unreachable,
+        .bc6h_ufloat, .bc6h_sfloat => Bc6hFit.workUnits(effort),
         .bc7 => Bc7Fit.workUnits(effort),
     };
 }
@@ -80,7 +84,7 @@ fn blockEncodeWorkUnits(format: Format, effort: Effort) u64 {
 /// and BC5 preserve the native component count. Signed input uses two's-complement bytes and treats
 /// -128 as -127. Opaque BC1 ignores alpha. BC1 RGBA applies the threshold, BC2 rounds alpha to the
 /// nearest multiple of 17, and BC3 fits alpha as a separate scalar palette. BC7 fits all four
-/// components, including RGB at zero alpha. BC6H requires floating-point samples.
+/// components, including RGB at zero alpha. Use `encodeBlockF32` for BC6H.
 ///
 /// The used prefixes must be disjoint. Every error preserves the destination, and success preserves
 /// spare capacity. Allocates nothing.
@@ -102,6 +106,26 @@ pub fn encodeBlock(
             options,
         ),
     }
+}
+
+/// Fits the first 48 `f32` samples as sixteen row-major BC6H RGB texels. Samples must be finite
+/// within ±65504, with nonnegative values for unsigned BC6H. Either zero sign is accepted. Fits
+/// with equal weights for R, G and B in the supplied numeric domain. The used prefixes must be
+/// disjoint. All errors preserve the destination. Success writes exactly 16 bytes, with finite
+/// reconstructed values. Allocates nothing.
+pub fn encodeBlockF32(
+    format: Format,
+    texels: []const f32,
+    destination: []u8,
+    options: EncodeOptions,
+) EncodeF32Error!void {
+    if (format.decodedTexelLayout() != .rgb_f32) return error.UnsupportedFormat;
+    if (texels.len < 48) return error.SourceTooSmall;
+    const source = texels[0..48];
+    try admitEncodeStorage(format, std.mem.sliceAsBytes(source), destination, options);
+    const signed = format == .bc6h_sfloat;
+    try Bc6hFit.validateSamples(source, signed);
+    Bc6hFit.encode(destination[0..16], @ptrCast(source.ptr), 0xffff, signed, options.effort);
 }
 
 fn admitEncodeStorage(
@@ -165,7 +189,13 @@ pub fn fitBlock(
                 std.mem.writeInt(u64, destination[channel * 8 ..][0..8], wire, .little);
             }
         },
-        .bc6h_ufloat, .bc6h_sfloat => unreachable,
+        .bc6h_ufloat, .bc6h_sfloat => Bc6hFit.encode(
+            destination,
+            texels,
+            logical,
+            format == .bc6h_sfloat,
+            options.effort,
+        ),
         .bc7 => Bc7Fit.encode(destination, texels, logical, options.effort),
     }
 }
@@ -288,6 +318,64 @@ test decodeBlockF32 {
     var rgb: [48]f32 = undefined;
     try decodeBlockF32(.bc6h_ufloat, &block, &rgb);
     try std.testing.expectEqual([3]f32{ 65504, 0, 0 }, rgb[0..3].*);
+}
+
+test encodeBlockF32 {
+    const color = [3]f32{ -65504, 0, 65504 };
+    const tile: [16][3]f32 = @splat(color);
+    const samples: [48]f32 = @bitCast(tile);
+    var wire: [17]u8 = @splat(0xa5);
+    try encodeBlockF32(.bc6h_sfloat, &samples, &wire, .{ .effort = .fast });
+    var reconstructed: [48]f32 = undefined;
+    try decodeBlockF32(.bc6h_sfloat, &wire, &reconstructed);
+    try std.testing.expectEqual(samples, reconstructed);
+    try std.testing.expectEqual(@as(u8, 0xa5), wire[16]);
+}
+
+test "BC6H block admission checks the sample domain before writing" {
+    var samples: [48]f32 = @splat(0);
+    var output: [17]u8 = @splat(0xa5);
+    for ([_]f32{
+        std.math.nan(f32),
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        -65536,
+        65536,
+    }) |value| {
+        samples[47] = value;
+        try std.testing.expectError(
+            error.InvalidSample,
+            encodeBlockF32(.bc6h_sfloat, &samples, &output, .{}),
+        );
+    }
+    samples[47] = -0x1p-149;
+    try std.testing.expectError(
+        error.InvalidSample,
+        encodeBlockF32(.bc6h_ufloat, &samples, &output, .{}),
+    );
+    try std.testing.expectError(
+        error.SourceTooSmall,
+        encodeBlockF32(.bc6h_ufloat, samples[0..47], &output, .{}),
+    );
+    try std.testing.expectError(
+        error.DestinationTooSmall,
+        encodeBlockF32(.bc6h_sfloat, &samples, output[0..15], .{}),
+    );
+    try std.testing.expectError(
+        error.UnsupportedFormat,
+        encodeBlockF32(.bc7, &samples, &output, .{}),
+    );
+    const bytes = std.mem.asBytes(&samples);
+    try std.testing.expectError(
+        error.OverlappingStorage,
+        encodeBlockF32(.bc6h_sfloat, &samples, bytes[4..], .{}),
+    );
+    try std.testing.expectEqual(@as([17]u8, @splat(0xa5)), output);
+
+    // Signed zero is valid for unsigned BC6H.
+    samples[47] = -0.0;
+    try encodeBlockF32(.bc6h_ufloat, &samples, &output, .{});
+    try std.testing.expectEqual(@as(u8, 0xa5), output[16]);
 }
 
 test "BC7 encoding preserves the color under zero alpha" {
@@ -452,6 +540,24 @@ test "BC byte encoders check storage and work before writing" {
     }
 }
 
+test "BC6H accepts an exact work budget and ignores spare source samples" {
+    var samples: [49]f32 = @splat(0);
+    samples[48] = std.math.nan(f32);
+    for ([_]Format{ .bc6h_ufloat, .bc6h_sfloat }) |format| {
+        var output: [17]u8 = @splat(0xa5);
+        const work = blockEncodeWorkUnits(format, .balanced);
+        var options: EncodeOptions = .{ .maximum_work_units = work - 1 };
+        try std.testing.expectError(
+            error.WorkBudgetExceeded,
+            encodeBlockF32(format, &samples, &output, options),
+        );
+        try std.testing.expect(std.mem.allEqual(u8, &output, 0xa5));
+        options.maximum_work_units = work;
+        try encodeBlockF32(format, &samples, &output, options);
+        try std.testing.expectEqual(0xa5, output[16]);
+    }
+}
+
 test "BC decode refuses short or overlapping used storage before writing" {
     for (std.enums.values(Format)) |format| {
         if (format.decodedTexelLayout() == .rgb_f32) continue;
@@ -537,6 +643,7 @@ test {
     _ = ColorFit;
     _ = ScalarBlock;
     _ = ScalarFit;
+    _ = Bc6hFit;
     _ = Bc7Fit;
     _ = bc6h;
     _ = bc7;

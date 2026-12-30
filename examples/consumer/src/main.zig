@@ -872,6 +872,19 @@ test "BC7 encodes transparent color through the public package" {
     try std.testing.expectEqualSlices(u8, bytes, &rgba);
 }
 
+test "BC6H rejects negative unsigned samples without writing" {
+    const negative_rgb: [48]f32 = @splat(-1);
+    var rejected: [16]u8 = @splat(0xa5);
+    const unsigned_encoding: bc.EncodeF32Error!void = bc.encodeBlockF32(
+        .bc6h_ufloat,
+        &negative_rgb,
+        &rejected,
+        .{},
+    );
+    try std.testing.expectError(error.InvalidSample, unsigned_encoding);
+    try std.testing.expectEqual(@as([16]u8, @splat(0xa5)), rejected);
+}
+
 test "ETC and EAC compose split tiles and report refused work" {
     var pixels: [16][4]u8 = undefined;
     for (&pixels, 0..) |*pixel, index| {
