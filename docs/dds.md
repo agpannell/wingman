@@ -9,6 +9,8 @@ is called a **texel**.
 individual texels. Others hold compressed blocks that need a
 separate decoder or a graphics device that understands the format.
 
+For BC1–BC7, see [how to decode a compressed mip](bc.md#decode-a-mip-from-dds-or-ktx2).
+
 ## Open a complete file
 
 This example writes a small texture so you can run it with the

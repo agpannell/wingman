@@ -38,8 +38,9 @@
 //! Use [ktx2](#wingman.ktx2) or [dds](#wingman.dds) to read and write texture containers. A KTX2
 //! level includes all images at one resolution. A DDS slice selects a single plane.
 //! [KhronosDataFormatDescriptor](#wingman.KhronosDataFormatDescriptor) describes how texels are
-//! stored. Use [etc](#wingman.etc) to encode or decode one 4×4 tile of ETC1 color or unsigned EAC
-//! data at a time.
+//! stored. Use [bc](#wingman.bc) to decode BC1–BC7 blocks or complete images. Use
+//! [etc](#wingman.etc) to encode or decode one 4×4 tile of ETC1 color or unsigned EAC data at a
+//! time.
 //!
 //! ## Find a font table
 //!
@@ -93,6 +94,7 @@ pub const icc = @import("icc.zig");
 pub const KhronosDataFormatDescriptor = @import("common/KhronosDataFormatDescriptor.zig");
 pub const ktx2 = @import("ktx2.zig");
 pub const dds = @import("dds.zig");
+pub const bc = @import("bc.zig");
 pub const etc = @import("etc.zig");
 
 pub const dfont = @import("dfont.zig");
@@ -130,6 +132,7 @@ test {
     _ = KhronosDataFormatDescriptor;
     _ = ktx2;
     _ = dds;
+    _ = bc;
     _ = etc;
 
     _ = dfont;

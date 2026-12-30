@@ -1,7 +1,75 @@
-//! Deterministic conversion between binary32 and binary64.
+//! Deterministic conversions between IEEE binary floating-point representations.
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+/// Widens binary16 exactly, preserving subnormals, signed zero, infinities and NaN payloads.
+pub fn widen16(source: f16) f32 {
+    const bits: u16 = @bitCast(source);
+    const sign = @as(u32, bits & 0x8000) << 16;
+    const exponent: u32 = (bits >> 10) & 31;
+    const fraction: u32 = bits & 0x03ff;
+    if (exponent == 0) {
+        // An integer significand times the binary16 subnormal quantum is normal in binary32.
+        const significand: f32 = @floatFromInt(fraction);
+        return @bitCast(sign | @as(u32, @bitCast(significand * 0x1p-24)));
+    }
+    const widened_exponent = if (exponent == 31) 255 else exponent + (127 - 15);
+    return @bitCast(sign | (widened_exponent << 23) | (fraction << 13));
+}
+
+/// Widens binary16 lanes exactly, with the same bit preservation as widen16.
+pub fn widen16Lanes(comptime lanes: usize, source: @Vector(lanes, f16)) @Vector(lanes, f32) {
+    const Words = @Vector(lanes, u32);
+    const Floats = @Vector(lanes, f32);
+    const words: Words = @as(@Vector(lanes, u16), @bitCast(source));
+    const sign = (words & @as(Words, @splat(0x8000))) << @splat(16);
+    const magnitude = words & @as(Words, @splat(0x7fff));
+    const exponent = magnitude >> @splat(10);
+    const widened_exponent = @select(
+        u32,
+        exponent == @as(Words, @splat(31)),
+        @as(Words, @splat(255)),
+        exponent + @as(Words, @splat(127 - 15)),
+    );
+    const fraction = magnitude & @as(Words, @splat(0x03ff));
+    const normal = (widened_exponent << @splat(23)) | (fraction << @splat(13));
+    // A half subnormal widens to zero or a normal binary32 value.
+    const subnormal = @as(Floats, @floatFromInt(fraction)) * @as(Floats, @splat(0x1p-24));
+    const widened = @select(
+        u32,
+        exponent == @as(Words, @splat(0)),
+        @as(Words, @bitCast(subnormal)),
+        normal,
+    );
+    return @bitCast(sign | widened);
+}
+
+test widen16 {
+    const cases = [_]struct {
+        half: u16,
+        single: u32,
+    }{
+        .{ .half = 0x0000, .single = 0x0000_0000 },
+        .{ .half = 0x0001, .single = 0x3380_0000 },
+        .{ .half = 0x03ff, .single = 0x387f_c000 },
+        .{ .half = 0x0400, .single = 0x3880_0000 },
+        .{ .half = 0x7bff, .single = 0x477f_e000 },
+        .{ .half = 0x7c00, .single = 0x7f80_0000 },
+        .{ .half = 0x7e01, .single = 0x7fc0_2000 },
+    };
+    for (cases) |case| for ([_]u16{ 0, 0x8000 }) |sign| {
+        const half: f16 = @bitCast(case.half | sign);
+        const widened: u32 = @bitCast(widen16(half));
+        const expected = case.single | (@as(u32, sign) << 16);
+        try std.testing.expectEqual(expected, widened);
+        const vector: [2]u32 = @bitCast(widen16Lanes(
+            2,
+            .{ half, @bitCast(case.half ^ sign ^ 0x8000) },
+        ));
+        try std.testing.expectEqual([2]u32{ expected, expected ^ 0x8000_0000 }, vector);
+    };
+}
 
 /// Widens exactly, preserving both zero signs and every finite binary32 encoding. Infinities remain
 /// infinities. NaNs follow ordinary target widening.

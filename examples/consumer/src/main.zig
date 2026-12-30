@@ -25,6 +25,7 @@ const icc = wingman.icc;
 const ktx2 = wingman.ktx2;
 const dds = wingman.dds;
 const KhronosDataFormatDescriptor = wingman.KhronosDataFormatDescriptor;
+const bc = wingman.bc;
 const etc = wingman.etc;
 const dfont = wingman.dfont;
 const sfnt = wingman.sfnt;
@@ -781,6 +782,84 @@ test "raw DEFLATE levels and exact output errors are available to consumers" {
         ),
     );
     try std.testing.expect(std.mem.allEqual(u8, &encoded_storage, 0xa5));
+}
+
+test "BC1 package selects the alpha interpretation for the same encoded bytes" {
+    const encoded = [8]u8{ 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const format: bc.Format = .bc1_rgb;
+    try std.testing.expectEqual(encoded.len, format.encodedBlockByteCount());
+    try std.testing.expectEqual(.rgba8, format.decodedTexelLayout());
+    var texels: [16][4]u8 = undefined;
+    const output = std.mem.asBytes(&texels);
+    try bc.decodeBlock(format, &encoded, output);
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, texels[15]);
+    try bc.decodeBlock(.bc1_rgba, &encoded, output);
+    try std.testing.expect(std.mem.allEqual(u8, output, 0));
+    const short: bc.DecodeError = error.TruncatedBlock;
+    try std.testing.expectError(short, bc.decodeBlock(format, encoded[0..7], output));
+}
+
+test "BC6H and BC7 expose native HDR RGB and transparent RGBA8" {
+    const hdr = [16]u8{ 0x4f, 0, 0xff, 1, 0, 0, 0x7e, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const format: bc.Format = .bc6h_sfloat;
+    try std.testing.expectEqual(.rgb_f32, format.decodedTexelLayout());
+    var rgb: [48]f32 = undefined;
+    try bc.decodeBlockF32(format, &hdr, &rgb);
+    try std.testing.expectEqual([3]f32{ 0x1p-24, -0x1p-24, 0 }, rgb[0..3].*);
+
+    const color = [16]u8{ 0xc0, 0xff, 0x9f, 0x42, 0x39, 0x9d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var rgba: [64]u8 = undefined;
+    try bc.decodeBlock(.bc7, &color, &rgba);
+    try std.testing.expectEqual([4]u8{ 254, 40, 78, 0 }, rgba[0..4].*);
+}
+
+test "KTX2 package exposes a BC1 mip without supercompression for raster decoding" {
+    // Vulkan BC1 RGBA UNORM uses the Khronos BC1A model and alpha-present channel.
+    const vk_bc1_rgba_unorm = 133;
+    const descriptor: KhronosDataFormatDescriptor.BasicInput = .{
+        .color_model = 128,
+        .color_primaries = 1,
+        .transfer_function = 1,
+        .block_extent = .{ 4, 4, 1, 1 },
+        .bytes_plane = .{ 8, 0, 0, 0, 0, 0, 0, 0 },
+        .samples = &.{
+            .{
+                .bit_offset = 0,
+                .bit_length = 64,
+                .channel_type = 1,
+                .lower = 0,
+                .upper = 0xffffffff,
+            },
+        },
+    };
+    const base = [_]u8{
+        0, 0xf8, 0, 0, 0, 0, 0, 0,
+    } ++ [_]u8{ 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    var descriptor_storage: [44]u8 = undefined;
+    const texture: ktx2.TextureInput = .{
+        .header = .{ .vk_format = vk_bc1_rgba_unorm, .width = 5, .height = 3 },
+        .descriptor = try descriptor.encodeInto(&descriptor_storage),
+        .levels = &.{.{ .data = &base, .uncompressed_size = base.len }},
+    };
+    var file_storage: [168]u8 = undefined;
+    const file = try texture.encodeInto(&file_storage, .{});
+    const container = try ktx2.Container.open(file, .{});
+    try std.testing.expectEqual(.none, container.header.supercompression);
+    try std.testing.expectEqual(vk_bc1_rgba_unorm, container.header.vk_format);
+    const level = container.level(0) orelse return error.MissingMip;
+    const mip: bc.EncodedImage = .{
+        .width = container.header.width,
+        .height = container.header.height,
+        .format = .bc1_rgba,
+        .data = level.data,
+    };
+    const allocator = std.testing.allocator;
+    var decoded = try mip.decodeAlloc(u8, allocator, null, .{});
+    defer decoded.deinit(allocator);
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const row = [5][4]u8{ red, red, red, red, .{ 0, 0, 0, 0 } };
+    const expected = [3][5][4]u8{ row, row, row };
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), decoded.samples);
 }
 
 test "ETC and EAC compose split tiles and report refused work" {

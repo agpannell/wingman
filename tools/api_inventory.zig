@@ -61,7 +61,10 @@ fn visitFactory(
             try instance(out, factory(lanes), path ++ suffix);
         }
     } else if (Factory == fn (comptime type) type) {
-        inline for (.{ u8, u16 }) |Sample| {
+        const samples = if (factory == wingman.bc.EncodedImage.DecodedImage) .{
+            u8, f32,
+        } else .{ u8, u16 };
+        inline for (samples) |Sample| {
             try instance(out, factory(Sample), path ++ "(" ++ @typeName(Sample) ++ ")");
         }
     } else @compileError("Choose representative arguments for " ++ path);

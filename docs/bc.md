@@ -1,0 +1,104 @@
+# BC texture blocks
+
+Block compression stores a texture as independent 4×4 tiles. Each texel, or texture pixel, selects
+a color or component value from a small palette constructed from the block's endpoints. Use
+`wingman.bc` to decode BC1–BC7 on the CPU.
+
+For a complete example, see the [consumer tests](../examples/consumer/src/main.zig) that
+decode a BC1 mip directly from a KTX2 level.
+
+## Choose a format
+
+| `bc.Format` | Encoded bytes | Decoded texel |
+| --- | ---: | --- |
+| `.bc1_rgb` | 8 | RGBA8 with alpha 255 |
+| `.bc1_rgba` | 8 | RGBA8 with one-bit alpha |
+| `.bc2` | 16 | RGBA8 with separate four-bit alpha |
+| `.bc3` | 16 | RGBA8 with a separate alpha palette |
+| `.bc4_unorm` / `.bc4_snorm` | 8 | One unsigned or signed normalized red byte |
+| `.bc5_unorm` / `.bc5_snorm` | 16 | Interleaved red and green with unsigned or signed normalized bytes |
+| `.bc6h_ufloat` / `.bc6h_sfloat` | 16 | Interleaved RGB in native `f32` values |
+| `.bc7` | 16 | RGBA8 with per-block endpoint and selector modes |
+
+BC1 with ascending or equal endpoints uses three colors plus black. Its fourth selector yields
+opaque black in `.bc1_rgb` and transparent black in `.bc1_rgba`. BC2 and BC3 use a four-color
+palette for either endpoint order, with alpha reconstructed independently.
+BC7 decoding returns the stored color even where alpha is zero. Its reserved mode produces
+transparent black.
+
+## Decode one block
+
+For byte layouts, call `bc.decodeBlock(format, encoded, destination)` with the first
+`format.encodedBlockByteCount()` encoded bytes and room for sixteen texels. The texels are packed
+in row-major order without padding. `format.decodedTexelLayout().byteCount()` gives the byte
+count per texel. The block inputs use little-endian fields and can start on any byte boundary.
+
+The operation allocates nothing. The used prefixes must be disjoint. On error the destination is
+untouched, and success leaves spare capacity untouched. Each decode function returns
+`error.UnsupportedFormat` when the format requires the other output type.
+
+BC1–BC3 expand RGB565 endpoints by repeating high bits. Across BC1–BC5, unsigned interpolation
+truncates and signed interpolation rounds to the nearest code. Signed normalized components are
+two's-complement bytes. Reinterpret each as `i8` and divide by 127 in floating point to obtain
+a value in −1..1. A stored endpoint of −128 becomes −127 before comparison and interpolation.
+These integer rules define Wingman's byte output. Other decoders can round interpolants
+differently. The Khronos specification also leaves endpoint ordering implementation-dependent
+for the stored pair (−127, −128). Wingman treats that pair as equal and uses the palette with
+explicit extrema.
+
+### BC6H floating-point output
+
+Call `bc.decodeBlockF32(format, encoded, destination)` with a 16-byte block and a slice with room
+for 48 `f32` samples. Each texel contributes red, green and blue in that order. Both BC6H
+variants reconstruct all fourteen modes, with reserved mode prefixes returning zero RGB.
+Signed reconstruction follows Direct3D 11.3. Small negative values that scale to zero produce
+positive zero. Binary16 subnormals widen exactly, and the signed format can produce negative
+infinity. The output preserves these values for the caller's HDR processing.
+
+## Decode a raster
+
+`bc.EncodedImage` borrows the encoded data. Supply the logical width and height in texels and
+the stored format. Each encoded row contains `ceil(width / 4)` complete blocks. Set
+`block_row_pitch` to the byte distance between these rows, or leave it at zero for tightly
+packed blocks. Keep the used source bytes immutable through the call. The decoder reconstructs
+each complete block and copies only texels inside the logical image.
+
+- Use `decodeInto` for caller-owned storage and `decodeAlloc` for a tightly packed raster.
+  Release the latter with `deinit` and the original allocator.
+- Pass `u8` for byte formats and `f32` for BC6H. The destination row pitch is in component
+  samples, with zero selecting `width * format.decodedTexelLayout().componentCount()`. For example,
+  padded RGBA8 rows may use a pitch greater than `4 * width` bytes.
+- Use `encodedByteCount` and `decodedSampleCount` to size buffers from geometry. Both include
+  padding between rows and end at the last block or texel of the final row. The decode checks
+  backing storage and the configured limits on extent, bytes and blocks before work begins.
+  The used input and output spans must be disjoint. Success preserves destination row padding
+  and spare capacity.
+
+Pass `null` for synchronous decoding or supply an existing `std.Io` provider for bounded jobs.
+Keep the provider valid and the destination exclusive to the decoder until return.
+`decodeInto` leaves the entire destination untouched on error. It checks cancellation before
+publishing and finishes reconstruction if a request arrives during publication.
+On cancellation, `decodeIntoPartial` can leave any set of completed blocks visible.
+It preserves row padding and spare capacity. Retry the entire image if you need a complete result.
+`decodeAlloc` can also stop between batches, releasing its unpublished output.
+Every submitted job retires before the call returns.
+
+## Decode a mip from DDS or KTX2
+
+For DDS, use `dds.Container.slice` to select one mip, array element, cube face or depth plane. Use
+the selected span's logical dimensions and row pitch with its borrowed `data`. Choose the BC
+format from the DDS declarations and the application's alpha policy. [DDS guide](dds.md)
+
+For a 2D KTX2 texture with one face, no array layers and no supercompression,
+`ktx2.Container.level` provides one tightly packed mip. Mip zero has the header's dimensions.
+For later mips, halve each axis at each level, with a minimum of one texel. Choose the BC
+interpretation from the Vulkan format or descriptor. For example, `VK_FORMAT_BC1_RGBA_UNORM_BLOCK`
+uses `.bc1_rgba`. For arrays, cubes and volumes, first locate the intended plane within the
+level. Apply transfer functions and any additional interpretation to the reconstructed samples.
+[KTX2 guide](ktx2.md) · [Vulkan formats](https://docs.vulkan.org/refpages/latest/refpages/source/VkFormat.html)
+
+[Block API](../src/bc.zig) · [Raster decode](../src/bc/EncodedImage.zig)
+
+The wire formats are defined in
+[Khronos Data Format chapters 18–20](https://registry.khronos.org/DataFormat/specs/1.3/dataformat.1.3.html#S3TC)
+and [Direct3D 11.3 section 19.5](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).

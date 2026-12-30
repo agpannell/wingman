@@ -9,6 +9,8 @@ Use `wingman.ktx2` to read a complete file or package levels you
 already have. The caller handles compression, pixel conversion
 and uploading the texture to a graphics device.
 
+For BC1–BC7, see [how to decode a compressed mip](bc.md#decode-a-mip-from-dds-or-ktx2).
+
 ## Inspect a container
 
 The example builds a tiny file so you can run it with the

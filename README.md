@@ -230,9 +230,9 @@ when to apply orientation or color transforms. Inspecting a profile checks only 
 A texture file can store several sizes of the same image, called mip levels. Use `ktx2` to
 inspect these levels or package them with metadata and a description of the pixel format.
 Use `dds` to inspect or serialize DirectDraw Surface textures in memory,
-including arrays, cube maps and volumes. Use `etc` to encode or decode
-individual ETC1 color and unsigned EAC component blocks. Applications assemble image tiles and
-handle GPU upload.
+including arrays, cube maps and volumes. Use `bc` to decode BC1–BC7 blocks
+or complete images. Use `etc` to encode or decode
+individual ETC1 color and unsigned EAC component blocks. Applications handle GPU upload.
 
 [`KhronosDataFormatDescriptor`](docs/khronos-data-format-descriptor.md) describes how a
 texture stores its pixels. You can read or write a descriptor on its own or use it with KTX2.
@@ -243,6 +243,7 @@ into KTX2 and decoding a block-compressed image with uneven edges.
 | --- | --- | --- |
 | [`ktx2`](docs/ktx2.md) | Borrowed texture levels, metadata, descriptors and supplied-level writing | `ktx2-example` |
 | [`dds`](docs/dds.md) | DDS header ranges, borrowed mips and serialization into the final buffer | `dds-example` |
+| [`bc`](docs/bc.md) | Decode BC1–BC7 blocks and rasters | [Consumer tests](examples/consumer/src/main.zig) |
 | [`etc`](docs/etc.md) | ETC1 color and unsigned EAC alpha8/R11 block encoding and decoding | `etc-example` |
 
 ### Font containers
@@ -304,10 +305,10 @@ zig run --dep wingman -Mroot=tools/api_inventory.zig -Mwingman=src/wingman.zig >
 cut -f1,2 api.tsv | LC_ALL=C sort > api-paths.tsv
 ```
 
-Compare the sorted lists first. Each alias has its own path. The inventory expands image types
-for both sample widths and BLAKE3 workspaces for each supported lane count. The detail column
-uses compiler names, which can change between builds. Check the source for parameter names,
-generic constraints and ownership rules.
+Compare the sorted lists first. Each alias has its own path. The inventory expands PNG and JPEG image
+types for `u8` and `u16`, BC images for `u8` and `f32`, and BLAKE3 workspaces for each supported
+lane count. The detail column uses compiler names, which can change between builds. Check the
+source for parameter names, generic constraints and ownership rules.
 
 ## License
 
