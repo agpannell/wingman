@@ -230,7 +230,7 @@ when to apply orientation or color transforms. Inspecting a profile checks only 
 A texture file can store several sizes of the same image, called mip levels. Use `ktx2` to
 inspect these levels or package them with metadata and a description of the pixel format.
 Use `dds` to inspect or serialize DirectDraw Surface textures in memory,
-including arrays, cube maps and volumes. Use `bc` to decode BC1–BC7 blocks
+including arrays, cube maps and volumes. Use `bc` to encode or decode BC1–BC7 blocks
 or complete images. Use `etc` to encode or decode
 individual ETC1 color and unsigned EAC component blocks. Applications handle GPU upload.
 
@@ -243,7 +243,7 @@ into KTX2 and decoding a block-compressed image with uneven edges.
 | --- | --- | --- |
 | [`ktx2`](docs/ktx2.md) | Borrowed texture levels, metadata, descriptors and supplied-level writing | `ktx2-example` |
 | [`dds`](docs/dds.md) | DDS header ranges, borrowed mips and serialization into the final buffer | `dds-example` |
-| [`bc`](docs/bc.md) | Decode BC1–BC7 rasters and encode individual blocks | [Consumer tests](examples/consumer/src/main.zig) |
+| [`bc`](docs/bc.md) | BC1–BC7 block and raster encoding and decoding | `bc-example` |
 | [`etc`](docs/etc.md) | ETC1 color and unsigned EAC alpha8/R11 block encoding and decoding | `etc-example` |
 
 ### Font containers

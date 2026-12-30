@@ -38,7 +38,7 @@
 //! Use [ktx2](#wingman.ktx2) or [dds](#wingman.dds) to read and write texture containers. A KTX2
 //! level includes all images at one resolution. A DDS slice selects a single plane.
 //! [KhronosDataFormatDescriptor](#wingman.KhronosDataFormatDescriptor) describes how texels are
-//! stored. Use [bc](#wingman.bc) to decode BC1–BC7 blocks or complete images. Use
+//! stored. Use [bc](#wingman.bc) to encode or decode BC1–BC7 blocks or complete images. Use
 //! [etc](#wingman.etc) to encode or decode one 4×4 tile of ETC1 color or unsigned EAC data at a
 //! time.
 //!

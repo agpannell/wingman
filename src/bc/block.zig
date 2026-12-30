@@ -3,7 +3,6 @@
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
 const ColorBlock = @import("ColorBlock.zig");
-const texel_mask = @import("texel_mask.zig");
 const ColorFit = @import("ColorFit.zig");
 const ScalarBlock = @import("ScalarBlock.zig");
 const ScalarFit = @import("ScalarFit.zig");
@@ -37,13 +36,13 @@ pub const Effort = enum {
     refined,
 };
 
-/// Fitting policy for one block.
+/// Fitting policy shared by tile and raster encoding.
 pub const EncodeOptions = struct {
     /// Search effort, with every choice retaining lower-effort candidates.
     effort: Effort = .balanced,
     /// Only BC1 RGBA uses this cutoff. Alpha below it becomes transparent. Zero keeps all opaque.
     alpha_threshold: u8 = 128,
-    /// Maximum work reserved for this block.
+    /// Maximum sum of [per-block reservations](#wingman.bc.blockEncodeWorkUnits), including edges.
     maximum_work_units: u64 = 1024 * 1024 * 1024,
 };
 
@@ -65,7 +64,8 @@ pub const EncodeError = error{
 pub const EncodeF32Error = EncodeError || Bc6hFit.SampleError;
 
 /// Conservative work reservation for one stored block at the given effort. The reservation covers
-/// setup and palette scoring and stays the same if fitting finishes early.
+/// setup and palette scoring and stays the same if fitting finishes early. Raster encoding checks
+/// the sum against its budget, including blocks at clipped edges.
 pub fn blockEncodeWorkUnits(format: Format, effort: Effort) u64 {
     const color = ColorFit.workUnits(effort);
     const scalar = ScalarFit.workUnits(effort);
@@ -638,7 +638,6 @@ test "BC6H validates used byte spans and counts output capacity in samples" {
 }
 
 test {
-    _ = texel_mask;
     _ = ColorBlock;
     _ = ColorFit;
     _ = ScalarBlock;

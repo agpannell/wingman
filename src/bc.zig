@@ -7,8 +7,9 @@
 //! [decodeBlockF32](#wingman.bc.decodeBlockF32) and [encodeBlockF32](#wingman.bc.encodeBlockF32)
 //! for BC6H's native floating-point RGB.
 //!
-//! [EncodedImage](#wingman.bc.EncodedImage) borrows blocks for raster decoding. It accepts pitched
-//! rows, writes into caller storage or allocates tightly packed output, and can use a caller's
+//! [EncodedImage](#wingman.bc.EncodedImage) borrows blocks for raster decoding.
+//! [TexelImage](#wingman.bc.TexelImage) borrows samples for raster encoding. Both accept pitched
+//! rows, write into caller storage or allocate tightly packed output, and can use a caller's
 //! `std.Io` provider. The caller selects the BC1 alpha interpretation and applies any transfer
 //! function using the container's metadata.
 
@@ -16,6 +17,7 @@ const std = @import("std");
 const block = @import("bc/block.zig");
 
 pub const EncodedImage = @import("bc/EncodedImage.zig");
+pub const TexelImage = @import("bc/TexelImage.zig");
 pub const DecodeError = block.DecodeError;
 pub const decodeBlock = block.decodeBlock;
 pub const decodeBlockF32 = block.decodeBlockF32;
@@ -133,4 +135,5 @@ test "BC formats describe the stored block and the decoded texels" {
 test {
     _ = block;
     _ = EncodedImage;
+    _ = TexelImage;
 }

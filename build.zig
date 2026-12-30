@@ -156,6 +156,12 @@ pub fn build(b: *std.Build) void {
             .description = "Serialize and inspect a DDS texture in memory",
         },
         .{
+            .step = "bc-example",
+            .source = "examples/bc.zig",
+            .executable = "bc-mip",
+            .description = "Write BC1 DDS mips and reconstruct a selected mip",
+        },
+        .{
             .step = "etc-example",
             .source = "examples/etc.zig",
             .executable = "etc-blocks",

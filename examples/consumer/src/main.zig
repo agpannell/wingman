@@ -862,17 +862,83 @@ test "KTX2 package exposes a BC1 mip without supercompression for raster decodin
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), decoded.samples);
 }
 
-test "BC7 encodes transparent color through the public package" {
-    var payload: [16]u8 = undefined;
-    const texels: [16][4]u8 = @splat(.{ 254, 40, 78, 0 });
-    const bytes = std.mem.asBytes(&texels);
-    try bc.encodeBlock(.bc7, bytes, &payload, .{});
-    var rgba: [64]u8 = undefined;
-    try bc.decodeBlock(.bc7, &payload, &rgba);
-    try std.testing.expectEqualSlices(u8, bytes, &rgba);
+test "BC5 signed encoding preserves native components through the public package" {
+    const pixels: [15][2]u8 = @splat(.{ 0x80, 37 });
+    const source: bc.TexelImage = .{
+        .width = 5,
+        .height = 3,
+        .samples = .{ .rg8_snorm = std.mem.asBytes(&pixels) },
+    };
+    const format: bc.Format = .bc5_snorm;
+    const work = try source.encodeWorkUnits(format, .refined);
+    try std.testing.expectEqual(2 * bc.blockEncodeWorkUnits(format, .refined), work);
+    const options: bc.TexelImage.EncodeOptions = .{
+        .fitting = .{ .effort = .refined, .maximum_work_units = work },
+    };
+    try std.testing.expectEqual(32, try source.encodedByteCount(format, 0));
+    const allocator = std.testing.allocator;
+    const wire = try source.encodeAlloc(format, allocator, null, options);
+    defer allocator.free(wire);
+    try std.testing.expectEqual(32, wire.len);
+    const encoded: bc.EncodedImage = .{
+        .width = source.width,
+        .height = source.height,
+        .format = format,
+        .data = wire,
+    };
+    var decoded: [15][2]u8 = undefined;
+    try encoded.decodeInto(u8, std.mem.asBytes(&decoded), 0, null, .{});
+    try std.testing.expectEqual(@as([15][2]u8, @splat(.{ 0x81, 37 })), decoded);
 }
 
-test "BC6H rejects negative unsigned samples without writing" {
+test "BC6H raster pitches count float samples for texels and bytes for blocks" {
+    // Three RGB texels and one unused sample per row. The last row starts a second block.
+    const row = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1, std.math.nan(f32) };
+    const samples = row ++ row ++ row ++ row ++ @as([9]f32, @splat(2));
+    const image: bc.TexelImage = .{
+        .width = 3,
+        .height = 5,
+        .samples = .{ .rgb_f32 = &samples },
+        .row_pitch = row.len,
+    };
+    const format: bc.Format = .bc6h_ufloat;
+    const block_pitch = 20;
+    const work = try image.encodeWorkUnits(format, .balanced);
+    try std.testing.expectEqual(2 * bc.blockEncodeWorkUnits(format, .balanced), work);
+    try std.testing.expectEqual(36, try image.encodedByteCount(format, block_pitch));
+
+    var storage: [40]u8 = @splat(0xa5);
+    var options: bc.TexelImage.EncodeOptions = .{ .fitting = .{ .maximum_work_units = work - 1 } };
+    try std.testing.expectError(
+        error.WorkBudgetExceeded,
+        image.encodeInto(format, &storage, block_pitch, null, options),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, &storage, 0xa5));
+
+    options.fitting.maximum_work_units = work;
+    const encoded: bc.EncodedImage = .{
+        .width = image.width,
+        .height = image.height,
+        .format = format,
+        .block_row_pitch = block_pitch,
+        .data = try image.encodeInto(format, &storage, block_pitch, null, options),
+    };
+    try std.testing.expectEqual(36, encoded.data.len);
+    try std.testing.expectEqual(encoded.data.len, try encoded.encodedByteCount());
+    try std.testing.expect(std.mem.allEqual(u8, storage[16..20], 0));
+    try std.testing.expect(std.mem.allEqual(u8, storage[36..], 0xa5));
+
+    try std.testing.expectEqual(samples.len, try encoded.decodedSampleCount(row.len));
+    var decoded: [50]f32 = @splat(-1);
+    try encoded.decodeInto(f32, &decoded, row.len, null, .{});
+    for (0..image.height) |y| {
+        const start = y * row.len;
+        try std.testing.expectEqualSlices(f32, samples[start..][0..9], decoded[start..][0..9]);
+        try std.testing.expectEqual(-1, decoded[start + 9]);
+    }
+}
+
+test "BC6H and BC7 encode through the public package" {
     const negative_rgb: [48]f32 = @splat(-1);
     var rejected: [16]u8 = @splat(0xa5);
     const unsigned_encoding: bc.EncodeF32Error!void = bc.encodeBlockF32(
@@ -883,6 +949,28 @@ test "BC6H rejects negative unsigned samples without writing" {
     );
     try std.testing.expectError(error.InvalidSample, unsigned_encoding);
     try std.testing.expectEqual(@as([16]u8, @splat(0xa5)), rejected);
+
+    const hdr: [5 * 3 * 3]f32 = @splat(-65504);
+    const source: bc.TexelImage = .{ .width = 5, .height = 3, .samples = .{ .rgb_f32 = &hdr } };
+    var payload: [32]u8 = undefined;
+    const encoded: bc.EncodedImage = .{
+        .width = source.width,
+        .height = source.height,
+        .format = .bc6h_sfloat,
+        .data = try source.encodeInto(.bc6h_sfloat, &payload, 0, null, .{}),
+    };
+    var rgb: [hdr.len]f32 = undefined;
+    try std.testing.expectEqual(payload.len, try source.encodedByteCount(.bc6h_sfloat, 0));
+    try std.testing.expectEqual(rgb.len, try encoded.decodedSampleCount(0));
+    try encoded.decodeInto(f32, &rgb, 0, null, .{});
+    try std.testing.expectEqual(hdr, rgb);
+
+    const texels: [16][4]u8 = @splat(.{ 254, 40, 78, 0 });
+    const bytes = std.mem.asBytes(&texels);
+    try bc.encodeBlock(.bc7, bytes, &payload, .{});
+    var rgba: [64]u8 = undefined;
+    try bc.decodeBlock(.bc7, &payload, &rgba);
+    try std.testing.expectEqualSlices(u8, bytes, &rgba);
 }
 
 test "ETC and EAC compose split tiles and report refused work" {

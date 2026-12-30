@@ -2,10 +2,12 @@
 
 Block compression stores a texture as independent 4×4 tiles. Each texel, or texture pixel, selects
 a color or component value from a small palette constructed from the block's endpoints. Use
-`wingman.bc` to decode BC1–BC7 rasters and encode BC1–BC7 blocks on the CPU.
+`wingman.bc` to encode and reconstruct BC1–BC7 on the CPU.
 
-For a complete example, see the [consumer tests](../examples/consumer/src/main.zig) that
-decode a BC1 mip directly from a KTX2 level.
+A mip is one resolution of a texture. Run `zig build bc-example` to encode a 7×5 image and its
+3×2 mip into a DDS file in memory, then decode the smaller mip. The [example](../examples/bc.zig)
+supplies both resolutions. The 7×5 image needs four BC1 blocks (32 bytes). The 3×2 mip needs
+one block (8 bytes), and decoding returns only its six visible texels.
 
 ## Choose a format
 
@@ -109,6 +111,32 @@ half-float value for each channel.
 Both block functions require disjoint used prefixes. They allocate nothing, preserve the
 destination on error and leave spare capacity untouched on success.
 
+## Encode a raster
+
+Fill a `bc.TexelImage` with the logical dimensions and the matching `samples` variant, such as
+`.rgba8` for BC7 or `.rgb_f32` for BC6H. The source row pitch is in component samples, with
+zero selecting tight rows. For example, tight BC6H rows have a pitch of `3 * width` samples.
+`encodedByteCount` sizes the output from geometry. Give `encodeInto` a byte pitch between
+block rows, or zero for tight output. The result zeroes padding between block rows and ends after the
+final block. `encodeAlloc` returns tight block rows. Free that slice through its original
+allocator.
+
+For example, a 3×5 BC6H image needs nine `f32` samples per texel row and two 16-byte blocks.
+With a source pitch of ten samples, the required span is 49 samples (`4 * 10 + 9`).
+With a block row pitch of 20 bytes, `image.encodedByteCount(.bc6h_ufloat, 20)` returns 36.
+Encoding clears the four bytes between blocks. Decoding back into padded rows leaves the
+unused sample in each row untouched.
+
+Only logical texels count toward fitting, even when the last block is partial. The encoder
+replicates outermost texels to fill the unused selector positions. Raster admission validates
+all logical BC6H samples before allocation or output publication. It also checks layout,
+disjoint storage and the configured resource and work limits.
+
+`encodeInto` and `encodeIntoPartial` use the same publication rules as their decode counterparts.
+If `encodeIntoPartial` returns `Canceled`, completed blocks can appear in any order. The encoder
+clears gaps between block rows only on success. Spare capacity remains untouched in either case.
+`encodeAlloc` can cancel between batches and releases unpublished storage once jobs retire.
+
 ### Search effort and work limits
 
 The default `.balanced` search adds endpoint refits and tries ranked partitions for BC6H and
@@ -124,8 +152,17 @@ stays the same if fitting finishes early.
 | BC6H | 8,192 | 1,048,576 | 16,777,216 |
 | BC7 | 8,192 | 524,288 | 4,194,304 |
 
-If the work reservation exceeds `bc.EncodeOptions.maximum_work_units`, encoding returns
-`WorkBudgetExceeded` before writing output.
+Use `image.encodeWorkUnits(format, effort)` to calculate the total for a `bc.TexelImage`.
+It counts clipped edge blocks in full and ignores row padding. The calculation uses only
+the dimensions, format and effort. Encoding still checks the samples and storage limits.
+
+The default budget of 1,073,741,824 units admits 1,024 balanced or 64 refined BC6H blocks.
+At refined effort, a 32×32 image fits that budget. Increasing the width to 33 adds a ninth
+block column, bringing the total to 72.
+For a larger offline encode, compare the required work with your application's limit before
+raising `fitting.maximum_work_units` in `bc.TexelImage.EncodeOptions`. For a single block, set
+`maximum_work_units` directly in `bc.EncodeOptions`. Both paths return `WorkBudgetExceeded`
+before writing output if the reservation exceeds that setting.
 
 ## Decode a mip from DDS or KTX2
 
@@ -141,7 +178,7 @@ uses `.bc1_rgba`. For arrays, cubes and volumes, first locate the intended plane
 level. Apply transfer functions and any additional interpretation to the reconstructed samples.
 [KTX2 guide](ktx2.md) · [Vulkan formats](https://docs.vulkan.org/refpages/latest/refpages/source/VkFormat.html)
 
-[Block API](../src/bc.zig) · [Raster decode](../src/bc/EncodedImage.zig)
+[Block API](../src/bc.zig) · [Raster input](../src/bc/TexelImage.zig) · [Raster decode](../src/bc/EncodedImage.zig)
 
 The wire formats are defined in
 [Khronos Data Format chapters 18–20](https://registry.khronos.org/DataFormat/specs/1.3/dataformat.1.3.html#S3TC)
