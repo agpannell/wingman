@@ -1,5 +1,5 @@
-//! Decode BC1–BC7 GPU texture data on the CPU. Each stored block represents a 4×4 tile of texels
-//! (texture pixels). Each texel selects a value from a palette built from the block's stored
+//! Decode BC1–BC7 and encode BC1–BC5 and BC7 blocks. Each stored block represents a 4×4 tile of
+//! texels (texture pixels). Each texel selects a value from a palette built from the block's stored
 //! endpoints.
 //!
 //! Choose a [Format](#wingman.bc.Format) for the stored blocks. The one-block functions use caller
@@ -18,6 +18,10 @@ pub const EncodedImage = @import("bc/EncodedImage.zig");
 pub const DecodeError = block.DecodeError;
 pub const decodeBlock = block.decodeBlock;
 pub const decodeBlockF32 = block.decodeBlockF32;
+pub const Effort = block.Effort;
+pub const EncodeOptions = block.EncodeOptions;
+pub const EncodeError = block.EncodeError;
+pub const encodeBlock = block.encodeBlock;
 
 /// Wire encoding of one 4×4 BC block, including its channel interpretation.
 pub const Format = enum {
@@ -52,7 +56,7 @@ pub const Format = enum {
         };
     }
 
-    /// Native component layout used for decoded texels.
+    /// Native component layout used for input to the encoder and output from the decoder.
     pub fn decodedTexelLayout(self: Format) TexelLayout {
         return switch (self) {
             .bc1_rgb, .bc1_rgba, .bc2, .bc3, .bc7 => .rgba8,

@@ -1,9 +1,13 @@
-//! Single-block admission and the shared dispatch for BC reconstruction.
+//! Single-block admission and the shared dispatch for BC reconstruction and fitting.
 
 const std = @import("std");
 const byte_ranges = @import("../common/byte_ranges.zig");
 const ColorBlock = @import("ColorBlock.zig");
+const texel_mask = @import("texel_mask.zig");
+const ColorFit = @import("ColorFit.zig");
 const ScalarBlock = @import("ScalarBlock.zig");
+const ScalarFit = @import("ScalarFit.zig");
+const Bc7Fit = @import("Bc7Fit.zig");
 const bc6h = @import("bc6h.zig");
 const bc7 = @import("bc7.zig");
 const bptc = @import("bptc.zig");
@@ -20,6 +24,173 @@ pub const DecodeError = error{
     /// The used input and destination prefixes overlap.
     OverlappingStorage,
 };
+
+/// Bounded search over palette endpoints. Wider searches retain earlier candidates under Wingman's
+/// sum of squared component errors.
+pub const Effort = enum {
+    /// Uses a short search starting from texel bounds. BC7 fits a single subset.
+    fast,
+    /// Adds or repeats endpoint refits. BC7 also tries ranked partitions.
+    balanced,
+    /// Tests nearby endpoint codes in BC1–BC5 and adds mode or partition choices in BC7.
+    refined,
+};
+
+/// Fitting policy for one block.
+pub const EncodeOptions = struct {
+    /// Search effort, with every choice retaining lower-effort candidates.
+    effort: Effort = .balanced,
+    /// Only BC1 RGBA uses this cutoff. Alpha below it becomes transparent. Zero keeps all opaque.
+    alpha_threshold: u8 = 128,
+    /// Maximum work reserved for this block.
+    maximum_work_units: u64 = 1024 * 1024 * 1024,
+};
+
+/// Format, storage or work budget failure before encoding one block.
+pub const EncodeError = error{
+    /// The format requires the other source sample type.
+    UnsupportedFormat,
+    /// The input cannot supply all sixteen texels.
+    SourceTooSmall,
+    /// The destination cannot hold one encoded block.
+    DestinationTooSmall,
+    /// The used source and destination prefixes overlap.
+    OverlappingStorage,
+    /// The work reservation for this block exceeds the configured budget.
+    WorkBudgetExceeded,
+};
+
+/// Conservative work reservation for one stored block at the given effort. The reservation covers
+/// setup and palette scoring and stays the same if fitting finishes early.
+fn blockEncodeWorkUnits(format: Format, effort: Effort) u64 {
+    const color = ColorFit.workUnits(effort);
+    const scalar = ScalarFit.workUnits(effort);
+    return switch (format) {
+        .bc1_rgb, .bc1_rgba => color,
+        .bc2 => color + 16,
+        .bc3 => color + scalar,
+        .bc4_unorm, .bc4_snorm => scalar,
+        .bc5_unorm, .bc5_snorm => 2 * scalar,
+        .bc6h_ufloat, .bc6h_sfloat => unreachable,
+        .bc7 => Bc7Fit.workUnits(effort),
+    };
+}
+
+/// Fits the first sixteen row-major texels in the format's native byte layout into one block. BC4
+/// and BC5 preserve the native component count. Signed input uses two's-complement bytes and treats
+/// -128 as -127. Opaque BC1 ignores alpha. BC1 RGBA applies the threshold, BC2 rounds alpha to the
+/// nearest multiple of 17, and BC3 fits alpha as a separate scalar palette. BC7 fits all four
+/// components, including RGB at zero alpha. BC6H requires floating-point samples.
+///
+/// The used prefixes must be disjoint. Every error preserves the destination, and success preserves
+/// spare capacity. Allocates nothing.
+pub fn encodeBlock(
+    format: Format,
+    texels: []const u8,
+    destination: []u8,
+    options: EncodeOptions,
+) EncodeError!void {
+    if (format.decodedTexelLayout() == .rgb_f32) return error.UnsupportedFormat;
+    try admitEncodeStorage(format, texels, destination, options);
+    switch (format) {
+        .bc6h_ufloat, .bc6h_sfloat => unreachable,
+        inline else => |stored| fitBlock(
+            stored,
+            @ptrCast(texels.ptr),
+            0xffff,
+            @ptrCast(destination.ptr),
+            options,
+        ),
+    }
+}
+
+fn admitEncodeStorage(
+    format: Format,
+    source: []const u8,
+    destination: []u8,
+    options: EncodeOptions,
+) EncodeError!void {
+    if (blockEncodeWorkUnits(format, options.effort) > options.maximum_work_units) {
+        return error.WorkBudgetExceeded;
+    }
+    const source_bytes = 16 * format.decodedTexelLayout().byteCount();
+    const block_bytes = format.encodedBlockByteCount();
+    if (source.len < source_bytes) return error.SourceTooSmall;
+    if (destination.len < block_bytes) return error.DestinationTooSmall;
+    if (byte_ranges.overlaps(source[0..source_bytes], destination[0..block_bytes])) {
+        return error.OverlappingStorage;
+    }
+}
+
+pub fn sampleType(comptime format: Format) type {
+    return if (format.decodedTexelLayout() == .rgb_f32) f32 else u8;
+}
+
+/// Fits an admitted tile. Replicated edge texels still receive selectors.
+pub fn fitBlock(
+    comptime format: Format,
+    texels: *const [16][format.decodedTexelLayout().componentCount()]sampleType(format),
+    logical: u16,
+    destination: *[format.encodedBlockByteCount()]u8,
+    options: EncodeOptions,
+) void {
+    const components = comptime format.decodedTexelLayout().componentCount();
+    switch (format) {
+        .bc1_rgb, .bc1_rgba => {
+            const mode: ColorBlock.PaletteMode = if (format == .bc1_rgb) .bc1_rgb else .bc1_rgba;
+            std.mem.writeInt(
+                u64,
+                destination,
+                ColorFit.encode(mode, texels, logical, options),
+                .little,
+            );
+        },
+        .bc2, .bc3 => {
+            const alpha = if (format == .bc2) explicitAlpha(
+                texels,
+            ) else ScalarFit.encode(u8, 4, 3, texels, logical, options.effort);
+            fitWithAlpha(texels, logical, alpha, destination, options);
+        },
+        .bc4_unorm, .bc4_snorm, .bc5_unorm, .bc5_snorm => {
+            const Component = if (format == .bc4_snorm or format == .bc5_snorm) i8 else u8;
+            inline for (0..components) |channel| {
+                const wire = ScalarFit.encode(
+                    Component,
+                    components,
+                    channel,
+                    texels,
+                    logical,
+                    options.effort,
+                );
+                std.mem.writeInt(u64, destination[channel * 8 ..][0..8], wire, .little);
+            }
+        },
+        .bc6h_ufloat, .bc6h_sfloat => unreachable,
+        .bc7 => Bc7Fit.encode(destination, texels, logical, options.effort),
+    }
+}
+
+/// Fit the four-color palette and write a BC2 or BC3 block with its prepared alpha.
+pub fn fitWithAlpha(
+    texels: *const [16][4]u8,
+    logical: u16,
+    alpha: u64,
+    destination: *[16]u8,
+    options: EncodeOptions,
+) void {
+    const color = ColorFit.encode(.four_colors, texels, logical, options);
+    std.mem.writeInt(u64, destination[0..8], alpha, .little);
+    std.mem.writeInt(u64, destination[8..16], color, .little);
+}
+
+fn explicitAlpha(texels: *const [16][4]u8) u64 {
+    var bits: u64 = 0;
+    for (texels, 0..) |texel, index| {
+        const nibble: u64 = (@as(u16, texel[3]) + 8) / 17;
+        bits |= nibble << @intCast(index * 4);
+    }
+    return bits;
+}
 
 /// Decodes the first `format.encodedBlockByteCount()` bytes to sixteen tightly packed texels in
 /// row-major order. Each texel occupies `format.decodedTexelLayout().byteCount()` bytes. RGB565
@@ -119,6 +290,168 @@ test decodeBlockF32 {
     try std.testing.expectEqual([3]f32{ 65504, 0, 0 }, rgb[0..3].*);
 }
 
+test "BC7 encoding preserves the color under zero alpha" {
+    const texel = [4]u8{ 254, 40, 78, 0 };
+    const tile: [16][4]u8 = @splat(texel);
+    var output: [16]u8 = undefined;
+    var decoded: [16][4]u8 = undefined;
+    for ([_]Effort{ .fast, .balanced, .refined }) |effort| {
+        try encodeBlock(
+            .bc7,
+            std.mem.asBytes(&tile),
+            &output,
+            .{ .effort = effort, .alpha_threshold = 255 },
+        );
+        try decodeBlock(.bc7, &output, std.mem.asBytes(&decoded));
+        try std.testing.expectEqual(tile, decoded);
+    }
+}
+
+test encodeBlock {
+    var pixels: [16][4]u8 = @splat(.{ 128, 128, 128, 255 });
+    pixels[0][3] = 127;
+    pixels[1][3] = 128;
+    var wire: [8]u8 = undefined;
+    var decoded: [16][4]u8 = undefined;
+    try encodeBlock(.bc1_rgba, std.mem.asBytes(&pixels), &wire, .{ .alpha_threshold = 128 });
+    try decodeBlock(.bc1_rgba, &wire, std.mem.asBytes(&decoded));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, decoded[0]);
+    try std.testing.expectEqual(@as(u8, 255), decoded[1][3]);
+    const gray = [4]u8{ 128, 128, 128, 255 };
+    for ([_]Effort{ .fast, .balanced, .refined }) |effort| {
+        try encodeBlock(
+            .bc1_rgb,
+            std.mem.asBytes(&pixels),
+            &wire,
+            .{ .alpha_threshold = 255, .effort = effort },
+        );
+        try decodeBlock(.bc1_rgb, &wire, std.mem.asBytes(&decoded));
+        try std.testing.expectEqual(@as([16][4]u8, @splat(gray)), decoded);
+    }
+    try encodeBlock(.bc1_rgba, std.mem.asBytes(&pixels), &wire, .{ .alpha_threshold = 0 });
+    try decodeBlock(.bc1_rgba, &wire, std.mem.asBytes(&decoded));
+    try std.testing.expectEqual(@as([16][4]u8, @splat(gray)), decoded);
+}
+
+test "BC2 stores alpha nibbles and BC3 fits an independent alpha palette" {
+    var pixels: [16][4]u8 = @splat(.{ 255, 0, 0, 0 });
+    for (&pixels, 0..) |*texel, index| texel[3] = @intCast(17 * index);
+    var wire: [16]u8 = undefined;
+    var decoded: [16][4]u8 = undefined;
+    try encodeBlock(.bc2, std.mem.asBytes(&pixels), &wire, .{ .alpha_threshold = 255 });
+    try std.testing.expectEqual(
+        [8]u8{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe },
+        wire[0..8].*,
+    );
+    try decodeBlock(.bc2, &wire, std.mem.asBytes(&decoded));
+    try std.testing.expectEqual(pixels, decoded);
+
+    for (&pixels, 0..) |*texel, index| texel[3] = if (index % 2 == 0) 37 else 223;
+    try encodeBlock(.bc3, std.mem.asBytes(&pixels), &wire, .{ .alpha_threshold = 255 });
+    try decodeBlock(.bc3, &wire, std.mem.asBytes(&decoded));
+    try std.testing.expectEqual(pixels, decoded);
+}
+
+test "BC5 encodes the two native components and canonicalizes signed minus one" {
+    const unsigned: [16][2]u8 = @splat(.{ 23, 197 });
+    var signed: [16][2]u8 = @splat(.{ 0x80, 18 });
+    signed[5][0] = 0x81;
+    var wire: [16]u8 = undefined;
+    var decoded: [16][2]u8 = undefined;
+    try encodeBlock(.bc5_unorm, std.mem.asBytes(&unsigned), &wire, .{});
+    try decodeBlock(.bc5_unorm, &wire, std.mem.asBytes(&decoded));
+    try std.testing.expectEqual(unsigned, decoded);
+    try encodeBlock(.bc5_snorm, std.mem.asBytes(&signed), &wire, .{});
+    try decodeBlock(.bc5_snorm, &wire, std.mem.asBytes(&decoded));
+    try std.testing.expectEqual(@as([16][2]u8, @splat(.{ 0x81, 18 })), decoded);
+}
+
+test "BC3 retains earlier color and alpha candidates at wider efforts" {
+    const pixels = [16][4]u8{
+        .{ 0xd1, 0xe6, 0x45, 0x9d },
+        .{ 0x40, 0x50, 0x9c, 0x96 },
+        .{ 0x2c, 0xdc, 0xcb, 0xf2 },
+        .{ 0xd5, 0xa7, 0x2e, 0x4c },
+        .{ 0x73, 0xd8, 0x3b, 0xdf },
+        .{ 0x9b, 0xcf, 0xe2, 0x3f },
+        .{ 0x75, 0x8c, 0x18, 0x53 },
+        .{ 0x71, 0xf5, 0x17, 0xee },
+        .{ 0x25, 0x3f, 0xaf, 0xdf },
+        .{ 0x11, 0xf8, 0xc7, 0xfd },
+        .{ 0xdd, 0x09, 0x5d, 0x5a },
+        .{ 0x3d, 0x1a, 0x43, 0x20 },
+        .{ 0xbc, 0xd5, 0xd2, 0xf5 },
+        .{ 0xf2, 0xc8, 0x89, 0x30 },
+        .{ 0xe8, 0xd6, 0x1d, 0x04 },
+        .{ 0x82, 0x6e, 0xb5, 0x43 },
+    };
+    var wire: [16]u8 = undefined;
+    var decoded: [16][4]u8 = undefined;
+    var previous: u32 = std.math.maxInt(u32);
+    // Independent reconstruction of this tile establishes a ceiling for each search effort.
+    for (
+        [_]Effort{ .fast, .balanced, .refined },
+        [_]u32{ 182260, 158268, 158131 },
+    ) |effort, ceiling| {
+        try encodeBlock(.bc3, std.mem.asBytes(&pixels), &wire, .{ .effort = effort });
+        try decodeBlock(.bc3, &wire, std.mem.asBytes(&decoded));
+        var squared_error: u32 = 0;
+        for (std.mem.asBytes(&pixels), std.mem.asBytes(&decoded)) |source, result| {
+            const delta = @as(i32, source) - result;
+            squared_error += @intCast(delta * delta);
+        }
+        try std.testing.expect(squared_error <= @min(previous, ceiling));
+        previous = squared_error;
+    }
+}
+
+test "BC byte encoders check storage and work before writing" {
+    for (std.enums.values(Format)) |format| {
+        // Leave one spare byte even for a full RGBA tile and a 16-byte block.
+        const original: [64 + 16 + 1]u8 = @splat(0xa5);
+        var storage = original;
+        const layout = format.decodedTexelLayout();
+        if (layout == .rgb_f32) {
+            try std.testing.expectError(
+                error.UnsupportedFormat,
+                encodeBlock(format, &.{}, &storage, .{}),
+            );
+            try std.testing.expectEqual(original, storage);
+            continue;
+        }
+
+        const source_bytes = 16 * layout.byteCount();
+        const block_bytes = format.encodedBlockByteCount();
+        const source = storage[0..source_bytes];
+        const output = storage[source_bytes..];
+        const work = blockEncodeWorkUnits(format, .fast);
+        var options: EncodeOptions = .{ .effort = .fast, .maximum_work_units = work - 1 };
+        try std.testing.expectError(
+            error.WorkBudgetExceeded,
+            encodeBlock(format, source, output, options),
+        );
+        options.maximum_work_units = work;
+        try std.testing.expectError(
+            error.SourceTooSmall,
+            encodeBlock(format, source[0 .. source_bytes - 1], output, options),
+        );
+        try std.testing.expectError(
+            error.DestinationTooSmall,
+            encodeBlock(format, source, output[0 .. block_bytes - 1], options),
+        );
+        try std.testing.expectError(
+            error.OverlappingStorage,
+            encodeBlock(format, source, storage[source_bytes - 1 ..], options),
+        );
+        try std.testing.expectEqual(original, storage);
+
+        // Only the used prefixes must be disjoint. Spare input capacity can hold the result.
+        try encodeBlock(format, &storage, output, options);
+        try std.testing.expectEqualSlices(u8, original[0..source_bytes], source);
+        try std.testing.expect(std.mem.allEqual(u8, output[block_bytes..], 0xa5));
+    }
+}
+
 test "BC decode refuses short or overlapping used storage before writing" {
     for (std.enums.values(Format)) |format| {
         if (format.decodedTexelLayout() == .rgb_f32) continue;
@@ -199,8 +532,12 @@ test "BC6H validates used byte spans and counts output capacity in samples" {
 }
 
 test {
+    _ = texel_mask;
     _ = ColorBlock;
+    _ = ColorFit;
     _ = ScalarBlock;
+    _ = ScalarFit;
+    _ = Bc7Fit;
     _ = bc6h;
     _ = bc7;
     _ = bptc;

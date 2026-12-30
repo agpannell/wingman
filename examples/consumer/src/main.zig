@@ -862,6 +862,16 @@ test "KTX2 package exposes a BC1 mip without supercompression for raster decodin
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), decoded.samples);
 }
 
+test "BC7 encodes transparent color through the public package" {
+    var payload: [16]u8 = undefined;
+    const texels: [16][4]u8 = @splat(.{ 254, 40, 78, 0 });
+    const bytes = std.mem.asBytes(&texels);
+    try bc.encodeBlock(.bc7, bytes, &payload, .{});
+    var rgba: [64]u8 = undefined;
+    try bc.decodeBlock(.bc7, &payload, &rgba);
+    try std.testing.expectEqualSlices(u8, bytes, &rgba);
+}
+
 test "ETC and EAC compose split tiles and report refused work" {
     var pixels: [16][4]u8 = undefined;
     for (&pixels, 0..) |*pixel, index| {

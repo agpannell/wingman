@@ -243,7 +243,7 @@ into KTX2 and decoding a block-compressed image with uneven edges.
 | --- | --- | --- |
 | [`ktx2`](docs/ktx2.md) | Borrowed texture levels, metadata, descriptors and supplied-level writing | `ktx2-example` |
 | [`dds`](docs/dds.md) | DDS header ranges, borrowed mips and serialization into the final buffer | `dds-example` |
-| [`bc`](docs/bc.md) | Decode BC1–BC7 blocks and rasters | [Consumer tests](examples/consumer/src/main.zig) |
+| [`bc`](docs/bc.md) | Decode BC1–BC7 rasters and encode BC1–BC5 and BC7 blocks | [Consumer tests](examples/consumer/src/main.zig) |
 | [`etc`](docs/etc.md) | ETC1 color and unsigned EAC alpha8/R11 block encoding and decoding | `etc-example` |
 
 ### Font containers

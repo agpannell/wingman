@@ -2,7 +2,7 @@
 
 Block compression stores a texture as independent 4×4 tiles. Each texel, or texture pixel, selects
 a color or component value from a small palette constructed from the block's endpoints. Use
-`wingman.bc` to decode BC1–BC7 on the CPU.
+`wingman.bc` to decode BC1–BC7 rasters and encode BC1–BC5 and BC7 blocks on the CPU.
 
 For a complete example, see the [consumer tests](../examples/consumer/src/main.zig) that
 decode a BC1 mip directly from a KTX2 level.
@@ -82,6 +82,27 @@ On cancellation, `decodeIntoPartial` can leave any set of completed blocks visib
 It preserves row padding and spare capacity. Retry the entire image if you need a complete result.
 `decodeAlloc` can also stop between batches, releasing its unpublished output.
 Every submitted job retires before the call returns.
+
+## Encode one block
+
+Pass sixteen row-major texels to `bc.encodeBlock`, using the selected format's decoded byte
+layout from the table above. BC4 uses one byte per texel and BC5 uses two. Both accept
+signed codes in the same two's-complement representation returned by decoding. The writer
+treats −128 and −127 as the same signed component value.
+
+- `.bc1_rgb` ignores input alpha. `.bc1_rgba` makes alpha below `alpha_threshold` transparent
+  and excludes those texels from color fitting. The cutoff defaults to 128. A cutoff of zero
+  keeps every texel opaque.
+- BC2 rounds alpha to the nearest multiple of 17. BC3 fits a separate alpha palette. Both fit
+  RGB independently of alpha and preserve the caller's choice of alpha association.
+- BC7 fits RGBA8 with equal weights for all four components, including RGB where alpha is zero.
+  A uniform BC7 tile reconstructs each RGBA byte exactly. On other tiles, fitting can change
+  alpha even when every input texel is opaque.
+
+Use `.fast` for less work or `.refined` for a wider search than the default `.balanced`.
+
+If the work reservation exceeds `bc.EncodeOptions.maximum_work_units`, encoding returns
+`WorkBudgetExceeded` before writing output.
 
 ## Decode a mip from DDS or KTX2
 
